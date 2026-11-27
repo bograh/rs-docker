@@ -38,16 +38,12 @@ impl Reference {
             Some(i) => (&rest[..last_segment + i], Some(rest[last_segment + i + 1..].to_string())),
             None => (rest, None),
         };
-        let repo_ok = !repo.is_empty()
-            && !repo.starts_with('/')
-            && !repo.ends_with('/')
-            && !repo.contains("//")
-            && repo.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'/'));
+        let repo_ok = !repo.is_empty() && repo.split('/').all(is_valid_path_component);
         if !repo_ok {
             return Err(err("repository must be non-empty lowercase [a-z0-9._-/]"));
         }
         if let Some(t) = &tag {
-            let tag_ok = !t.is_empty()
+            let tag_ok = t.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && t.len() <= 128
                 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
             if !tag_ok {
@@ -99,6 +95,20 @@ impl Reference {
             s.push_str(&d.to_string());
         }
         s
+    }
+}
+
+/// A repository path component: `[a-z0-9._-]+`, starting and ending with `[a-z0-9]`.
+/// This rejects `.`, `..`, leading/trailing separators and empty components.
+fn is_valid_path_component(c: &str) -> bool {
+    let is_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    match (c.bytes().next(), c.bytes().last()) {
+        (Some(first), Some(last)) => {
+            is_edge(first)
+                && is_edge(last)
+                && c.bytes().all(|b| is_edge(b) || matches!(b, b'.' | b'_' | b'-'))
+        }
+        _ => false,
     }
 }
 
@@ -169,8 +179,30 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        for bad in ["", "Nginx", "nginx:", "nginx@sha256:short", "a//b", "/abs", "nginx:bad tag"] {
+        for bad in [
+            "",
+            "Nginx",
+            "nginx:",
+            "nginx@sha256:short",
+            "a//b",
+            "/abs",
+            "nginx:bad tag",
+            "a/../b",
+            "a/./b",
+            "-a",
+            "foo.",
+            "a/_b",
+            "nginx:.x",
+            "nginx:-x",
+        ] {
             assert!(Reference::parse(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn accepts_separators_inside_components() {
+        for good in ["my-app", "my_app/sub.repo", "a__b", "nginx:_tag", "nginx:1.25.3-alpine"] {
+            assert!(Reference::parse(good).is_ok(), "{good:?} should be accepted");
         }
     }
 }
