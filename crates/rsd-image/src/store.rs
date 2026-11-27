@@ -246,10 +246,10 @@ fn lookup<'a>(idx: &'a Index, name: &str) -> Result<(&'a ImageRecord, bool)> {
     if let Some(r) = idx.get(name) {
         return Ok((r, true));
     }
-    if let Ok(parsed) = Reference::parse(name) {
-        if let Some(r) = idx.get(&parsed.to_string()) {
-            return Ok((r, true));
-        }
+    if let Ok(parsed) = Reference::parse(name)
+        && let Some(r) = idx.get(&parsed.to_string())
+    {
+        return Ok((r, true));
     }
     let prefix = name.strip_prefix("sha256:").unwrap_or(name);
     if prefix.len() >= 4 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {

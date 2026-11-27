@@ -102,10 +102,10 @@ impl RegistryClient {
             resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         let body = read_capped(resp, MAX_MANIFEST_BYTES).await?;
         let digest = Digest::of(&body);
-        if let Ok(expected) = Digest::parse(object) {
-            if expected != digest {
-                return Err(ImageError::DigestMismatch { expected: expected.to_string(), actual: digest.to_string() });
-            }
+        if let Ok(expected) = Digest::parse(object)
+            && expected != digest
+        {
+            return Err(ImageError::DigestMismatch { expected: expected.to_string(), actual: digest.to_string() });
         }
         Ok((media_type, body, digest))
     }

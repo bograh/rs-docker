@@ -100,14 +100,17 @@ fn parse_header(h: &[u8; HEADER_LEN]) -> io::Result<(Stream, u64, usize)> {
 }
 
 /// Iterates the records of a log file or socket. A truncated final record (the writer died
-/// mid-write) ends the iteration like EOF.
+/// mid-write) is reported as EOF, so tailers (`logs -f`) must use [`decode`] on their own
+/// buffer instead. Callers of attach/exec streams must treat EOF without an `Exit` record
+/// as abnormal. After yielding an error the iterator is fused and returns `None` forever.
 pub struct Reader<R> {
     inner: R,
+    done: bool,
 }
 
 impl<R: Read> Reader<R> {
     pub fn new(inner: R) -> Self {
-        Self { inner }
+        Self { inner, done: false }
     }
 
     pub fn into_inner(self) -> R {
@@ -119,6 +122,19 @@ impl<R: Read> Iterator for Reader<R> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let item = self.next_record();
+        if !matches!(item, Some(Ok(_))) {
+            self.done = true;
+        }
+        item
+    }
+}
+
+impl<R: Read> Reader<R> {
+    fn next_record(&mut self) -> Option<io::Result<Record>> {
         let mut header = [0u8; HEADER_LEN];
         match read_full(&mut self.inner, &mut header) {
             Ok(n) if n < HEADER_LEN => return None,
@@ -220,5 +236,48 @@ mod tests {
         assert!(r.ts_nanos > 0);
         let not_exit = Record { stream: Stream::Stdout, ts_nanos: 0, data: 1i32.to_be_bytes().to_vec() };
         assert_eq!(not_exit.exit_code(), None);
+    }
+
+    #[test]
+    fn reader_is_fused_after_error() {
+        let mut bad = vec![9u8];
+        bad.extend_from_slice(&[0; 12]);
+        let mut r = Reader::new(&bad[..]);
+        assert!(r.next().unwrap().is_err());
+        assert!(r.next().is_none());
+        assert!(r.next().is_none());
+    }
+
+    struct Trickle {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted: bool,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted && self.pos == 3 {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn reader_handles_short_reads_and_eintr() {
+        let mut out = Vec::new();
+        encode(Stream::Stdout, 1, b"one", &mut out);
+        encode(Stream::Stderr, 2, b"two", &mut out);
+        let r = Reader::new(Trickle { data: out, pos: 0, interrupted: false });
+        let recs: Vec<Record> = r.map(Result::unwrap).collect();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].data, b"one");
+        assert_eq!(recs[1].stream, Stream::Stderr);
     }
 }

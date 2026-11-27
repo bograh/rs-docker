@@ -2,7 +2,7 @@
 //! from the image config plus CLI overrides after preparing the rootfs and cgroup, and hands
 //! it to `rsd-shim` as JSON on stdin.
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -171,6 +171,12 @@ impl RuntimeSpec {
             if !m.destination.starts_with('/') || m.destination.contains('\0') {
                 return invalid(format!("bind destination {:?} must be absolute", m.destination));
             }
+            let dest = Path::new(&m.destination);
+            if dest.components().any(|c| matches!(c, Component::ParentDir))
+                || !dest.components().any(|c| matches!(c, Component::Normal(_)))
+            {
+                return invalid(format!("bind destination {:?} must not contain `..` or be `/`", m.destination));
+            }
         }
         if let NetworkMode::Netns(p) = &self.network
             && (!p.is_absolute() || has_nul(p))
@@ -285,6 +291,9 @@ mod tests {
             ("env without =", Box::new(|s| s.process.env.push("FOO".into()))),
             ("relative cwd", Box::new(|s| s.process.cwd = "app".into())),
             ("relative bind dest", Box::new(|s| s.mounts[0].destination = "mnt".into())),
+            ("dotdot bind dest", Box::new(|s| s.mounts[0].destination = "/../../../etc/cron.d".into())),
+            ("embedded dotdot bind dest", Box::new(|s| s.mounts[0].destination = "/a/../b".into())),
+            ("root bind dest", Box::new(|s| s.mounts[0].destination = "/".into())),
             ("relative netns", Box::new(|s| s.network = NetworkMode::Netns("netns/x".into()))),
         ];
         for (name, mutate) in cases {
