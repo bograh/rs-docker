@@ -61,3 +61,42 @@ fn restores_xattrs_except_trusted_overlay() {
     assert_eq!(xattr::get(&d, "user.keep").unwrap().as_deref(), Some(&b"1"[..]));
     assert_eq!(xattr::get(&d, "trusted.overlay.opaque").unwrap(), None);
 }
+
+fn entry(b: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, path: &str, link: Option<&str>, data: &[u8]) {
+    let mut h = tar::Header::new_ustar();
+    h.set_entry_type(kind);
+    h.set_size(data.len() as u64);
+    h.set_mode(0o644);
+    h.set_uid(0);
+    h.set_gid(0);
+    match link {
+        Some(t) => b.append_link(&mut h, path, t).unwrap(),
+        None => b.append_data(&mut h, path, data).unwrap(),
+    }
+}
+
+#[test]
+fn xattrs_never_follow_symlinks_out_of_the_root() {
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("victim");
+    std::fs::write(&outside, b"host").unwrap();
+    let target = outside.to_str().unwrap();
+
+    let mut b = tar::Builder::new(Vec::new());
+    pax(&mut b, &[("SCHILY.xattr.user.rsd_test", b"evil")]);
+    entry(&mut b, tar::EntryType::Symlink, "x", Some(target), b"");
+    entry(&mut b, tar::EntryType::Symlink, "y", Some(target), b"");
+    pax(&mut b, &[("SCHILY.xattr.user.rsd_test", b"evil2")]);
+    entry(&mut b, tar::EntryType::Regular, "y", None, b"data");
+    pax(&mut b, &[("SCHILY.xattr.user.rsd_test", b"ok")]);
+    entry(&mut b, tar::EntryType::Regular, "good", None, b"data");
+    let data = b.into_inner().unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    rsd_image::unpack::unpack_layer(&data[..], dest.path(), &rsd_image::UnpackOptions::root(), &mut |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(xattr::get(&outside, "user.rsd_test").unwrap(), None);
+    assert_eq!(xattr::get(dest.path().join("good"), "user.rsd_test").unwrap().as_deref(), Some(&b"ok"[..]));
+    assert_eq!(xattr::get(dest.path().join("y"), "user.rsd_test").unwrap().as_deref(), Some(&b"evil2"[..]));
+    assert_eq!(std::fs::read(&outside).unwrap(), b"host");
+}

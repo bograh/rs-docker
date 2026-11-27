@@ -100,7 +100,12 @@ pub fn unpack_layer<R: Read>(
                 make_fifo(&resolve_inside(&root, &path, false)?, h.mode()? & 0o7777, owner)?;
                 continue;
             }
-            let xattrs = if opts.preserve_ownership { layer_xattrs(&mut entry)? } else { Vec::new() };
+            // Symlinks carry no xattrs we restore (and must never be followed to set them).
+            let xattrs = if opts.preserve_ownership && !kind.is_symlink() && !kind.is_hard_link() {
+                layer_xattrs(&mut entry)?
+            } else {
+                Vec::new()
+            };
             let file_size = if kind.is_file() { entry.size() } else { 0 };
             // unpack_in refuses symlink escapes itself, and returns Ok(false) (skipping the
             // entry) when the path contains `..`; treat that as a hard error.
@@ -110,7 +115,7 @@ pub fn unpack_layer<R: Read>(
             if !xattrs.is_empty() {
                 let dst = root.join(normal_components(&path));
                 for (name, value) in &xattrs {
-                    xattr::set(&dst, name, value)?;
+                    set_xattr_nofollow(&dst, name, value)?;
                 }
             }
             size += file_size;
@@ -141,6 +146,29 @@ fn layer_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(Strin
         }
     }
     Ok(out)
+}
+
+/// Whether `e` means the filesystem has no xattr support (such xattrs are skipped).
+fn is_xattr_unsupported(e: &io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are the same value on Linux.
+    e.raw_os_error() == Some(nix::libc::ENOTSUP) || e.raw_os_error() == Some(nix::libc::EOPNOTSUPP)
+}
+
+/// `lsetxattr(2)`: never follows a final symlink. Unsupported-xattr errors are ignored.
+fn set_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = |_| io::Error::new(io::ErrorKind::InvalidData, "xattr name or path contains NUL");
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(invalid)?;
+    let c_name = CString::new(name).map_err(invalid)?;
+    // SAFETY: both strings are valid NUL-terminated C strings that outlive the call, and
+    // `value` is a valid readable buffer of `value.len()` bytes.
+    let rc = unsafe { nix::libc::lsetxattr(c_path.as_ptr(), c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if is_xattr_unsupported(&err) { Ok(()) } else { Err(err) }
 }
 
 /// Create a FIFO at `dst` (replacing a non-directory already there) with exact `mode`.
@@ -305,6 +333,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fifo.permissions().mode() & 0o7777, 0o666);
         assert!(dest.path().join("keep").exists());
+    }
+
+    #[test]
+    fn unsupported_xattr_errors_are_ignored() {
+        assert!(is_xattr_unsupported(&io::Error::from_raw_os_error(nix::libc::ENOTSUP)));
+        assert!(is_xattr_unsupported(&io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP)));
+        assert!(!is_xattr_unsupported(&io::Error::from_raw_os_error(nix::libc::EPERM)));
+        assert!(!is_xattr_unsupported(&io::Error::other("x")));
     }
 
     #[test]
