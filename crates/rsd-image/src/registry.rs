@@ -21,6 +21,8 @@ const MAX_TOKEN_BYTES: u64 = 4 * 1024 * 1024;
 /// How much of a registry error body is read into the error message.
 const MAX_ERROR_BODY_BYTES: u64 = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-read idle timeout: a registry that stops sending (headers or body) for this long fails the request.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BearerChallenge {
@@ -86,6 +88,7 @@ impl RegistryClient {
         let http = Client::builder()
             .user_agent(concat!("rsd/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
             .build()?;
         Ok(Self { http, credentials, tokens: Mutex::default() })
     }
