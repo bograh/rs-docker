@@ -5,6 +5,7 @@ mod digest;
 mod error;
 pub mod oci;
 mod platform;
+pub mod registry;
 mod reference;
 mod store;
 
@@ -13,6 +14,7 @@ pub use digest::{Digest, Hasher, HashingReader};
 pub use error::{ImageError, Result};
 pub use platform::Platform;
 pub use reference::Reference;
+pub use registry::{Credentials, RegistryClient};
 pub use store::{GcReport, ImageRecord, LayerMeta, Store};
 
 pub mod unpack;
