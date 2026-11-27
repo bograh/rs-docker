@@ -1,0 +1,33 @@
+[package]
+name = "rsd-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Enables tests that must run as root (mknod, trusted.* xattrs).
+root-tests = []
+
+[dependencies]
+rsd-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures.workspace = true
+bytes.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+xattr.workspace = true
+nix.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
+axum.workspace = true
