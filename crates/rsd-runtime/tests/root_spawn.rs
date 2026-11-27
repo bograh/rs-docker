@@ -53,6 +53,14 @@ fn isolates_pid_uts_mounts_caps_and_network() {
     assert!(mount_line(mounts, "/dev/pts").unwrap().contains(" - devpts "));
     assert!(mount_line(mounts, "/dev/shm").is_some());
     assert!(mount_line(mounts, "/dev/mqueue").is_some());
+    let root = mount_line(mounts, "/").unwrap();
+    assert!(root.split(' ').nth(5).unwrap().split(',').any(|o| o == "nodev"), "rootfs nodev: {root}");
+    for m in ["/dev/shm", "/dev/mqueue"] {
+        let l = mount_line(mounts, m).unwrap();
+        assert!(l.split(' ').nth(5).unwrap().split(',').any(|o| o == "nodev"), "{l}");
+    }
+    let dev = mount_line(mounts, "/dev").unwrap();
+    assert!(!dev.split(' ').nth(5).unwrap().split(',').any(|o| o == "nodev"), "{dev}");
     let sys = mount_line(mounts, "/sys").unwrap();
     assert!(sys.split(' ').nth(5).unwrap().starts_with("ro"), "{sys}");
     assert!(mount_line(mounts, "/sys/fs/cgroup").unwrap().contains(" - cgroup2 "));
@@ -61,8 +69,12 @@ fn isolates_pid_uts_mounts_caps_and_network() {
     assert!(proc_sys.split(' ').nth(5).unwrap().starts_with("ro"), "{proc_sys}");
 
     let status = parts[2];
-    assert!(status.contains("CapEff:\t00000000a80425fb"), "{status}");
-    assert!(status.contains("CapBnd:\t00000000a80425fb"), "{status}");
+    // Docker's default set minus CAP_MKNOD (bit 27): there is no device cgroup filter yet.
+    assert!(status.contains("CapEff:\t00000000a00425fb"), "{status}");
+    assert!(status.contains("CapPrm:\t00000000a00425fb"), "{status}");
+    assert!(status.contains("CapBnd:\t00000000a00425fb"), "{status}");
+    assert!(status.contains("CapInh:\t0000000000000000"), "{status}");
+    assert!(status.contains("CapAmb:\t0000000000000000"), "{status}");
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
 
     let ifaces: Vec<&str> = parts[3].lines().skip(2).map(|l| l.split(':').next().unwrap().trim()).collect();
@@ -104,11 +116,16 @@ fn users_resolve_inside_the_container() {
     let o = run(&c.spec);
     let out = o.stdout();
     assert!(out.starts_with("4242\n4242\n"), "{out}");
-    assert!(out.contains("CapEff:\t0000000000000000"), "non-root has no effective caps: {out}");
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert!(out.contains(&format!("{set}:\t0000000000000000")), "non-root has no {set}: {out}");
+    }
 
-    let mut c = Ctr::new(&["sh", "-c", "id -u; id -G"]);
+    let mut c = Ctr::new(&["sh", "-c", "id -u; id -G; cat /proc/self/status"]);
     c.spec.process.user = "app".into();
     let o = run(&c.spec);
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert!(o.stdout().contains(&format!("{set}:\t0000000000000000")), "{set}: {}", o.stdout());
+    }
     let lines: Vec<&str> = o.stdout().lines().collect();
     assert_eq!(lines[0], "1000");
     let groups: Vec<&str> = lines[1].split(' ').collect();
@@ -184,4 +201,88 @@ fn spawn_is_placed_in_its_cgroup() {
     let c = Ctr::new(&["cat", "/proc/self/cgroup"]);
     // CLONE_NEWCGROUP makes the container's own cgroup its root.
     assert_eq!(run(&c.spec).stdout(), "0::/\n");
+
+    // Seen from the host: the process is in the spec's cgroup.
+    let c = Ctr::new(&["sleep", "30"]);
+    let cgroup = c.spec.cgroup.clone();
+    let out = in_child(|| {
+        let p = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let procs = fs::read_to_string(cgroup.join("cgroup.procs")).unwrap_or_default();
+        let host_view = fs::read_to_string(format!("/proc/{}/cgroup", p.pid)).unwrap_or_default();
+        let _ = p.signal(libc::SIGKILL);
+        let _ = p.wait();
+        let in_procs = procs.lines().any(|l| l == p.pid.to_string());
+        format!("{in_procs} {}", host_view.trim())
+    });
+    let rel = cgroup.strip_prefix("/sys/fs/cgroup").unwrap();
+    assert_eq!(out, format!("true 0::/{}", rel.display()));
+}
+
+#[test]
+fn cannot_create_device_nodes() {
+    // No CAP_MKNOD; the rootfs is nodev as well.
+    let c = Ctr::new(&[
+        "sh",
+        "-c",
+        "mknod /tmp/blk b 7 0 2>/dev/null && echo made || echo denied; \
+         while read k v; do [ \"$k\" = CapBnd: ] && echo $v; done < /proc/self/status; true",
+    ]);
+    let o = run(&c.spec);
+    let lines: Vec<&str> = o.stdout().lines().collect();
+    assert_eq!(lines[0], "denied", "{}", o.stdout());
+    let bnd = u64::from_str_radix(lines[1].trim(), 16).unwrap();
+    assert_eq!(bnd & (1 << 27), 0, "CAP_MKNOD in bounding set: {bnd:x}");
+}
+
+#[test]
+fn no_descriptors_leak_into_the_container() {
+    // The shell's glob may hold one directory fd (3) open while listing.
+    let c = Ctr::new(&["sh", "-c", "for f in /proc/self/fd/*; do echo ${f##*/}; done"]);
+    let out = in_child(|| {
+        // A descriptor deliberately left without close-on-exec in the spawning process.
+        // SAFETY: fcntl with integer arguments; duplicates stdin onto fd >= 900.
+        let leaked = unsafe { libc::fcntl(0, libc::F_DUPFD, 900) };
+        let o = support::outcome_of(spawn(&c.spec).map(support::collect));
+        format!("{leaked}\n{}", o.stdout())
+    });
+    let mut lines = out.lines();
+    let leaked = lines.next().unwrap();
+    assert!(leaked.parse::<i32>().unwrap() >= 900, "{out}");
+    let fds: Vec<&str> = lines.collect();
+    assert!(!fds.contains(&leaked), "leaked fd visible: {fds:?}");
+    assert!(fds.iter().all(|f| ["0", "1", "2", "3"].contains(f)), "{fds:?}");
+    assert!(fds.starts_with(&["0", "1", "2"]), "{fds:?}");
+}
+
+/// Lazily unmounts a host mount made by a test, even if the test panics.
+struct HostMount(std::path::PathBuf);
+
+impl Drop for HostMount {
+    fn drop(&mut self) {
+        let _ = rsd_runtime::overlay::unmount(&self.0);
+    }
+}
+
+#[test]
+fn readonly_binds_are_recursive() {
+    let host = tempfile::tempdir().unwrap();
+    let src = host.path().join("src");
+    let nested = src.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    rsd_runtime::sys::mount(Some("tmpfs".as_ref()), &nested, Some("tmpfs"), 0, Some("size=1m")).unwrap();
+    let _guard = HostMount(nested.clone());
+
+    let mut c = Ctr::new(&[
+        "sh",
+        "-c",
+        "(echo x > /mnt/ro/top) 2>/dev/null && echo top-rw || echo top-ro; \
+         (echo x > /mnt/ro/nested/f) 2>/dev/null && echo nested-rw || echo nested-ro",
+    ]);
+    c.spec.mounts = vec![BindMount { source: src.clone(), destination: "/mnt/ro".into(), readonly: true }];
+    let o = run(&c.spec);
+    assert_eq!(o.stdout(), "top-ro\nnested-ro\n");
+    assert!(!nested.join("f").exists());
 }

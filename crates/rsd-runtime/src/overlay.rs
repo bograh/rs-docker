@@ -40,7 +40,9 @@ pub fn mount_overlay(lowers_top_first: &[PathBuf], upper: &Path, work: &Path, ta
         .collect::<Result<Vec<File>>>()?;
     let fds: Vec<RawFd> = lowers.iter().map(|f| f.as_raw_fd()).collect();
     let options = build_options(&fds, upper, work)?;
-    sys::mount(Some(Path::new("overlay")), target, Some("overlay"), 0, Some(&options))
+    // nodev: there is no device cgroup filter, so device nodes in an image (or created by
+    // anyone) must not be usable from the rootfs.
+    sys::mount(Some(Path::new("overlay")), target, Some("overlay"), libc::MS_NODEV, Some(&options))
         .ctx(format!("mount overlay on {}", target.display()))
 }
 

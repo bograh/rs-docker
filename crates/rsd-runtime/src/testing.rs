@@ -18,7 +18,7 @@ use crate::spec::{Cleanup, NetworkMode, ProcessSpec, RuntimeSpec};
 pub const TEST_CGROUP_PARENT: &str = "/sys/fs/cgroup/rsd-test";
 pub const HOSTNAME: &str = "rsd-test";
 /// Copied from the host into the image's `/bin` (with their libraries).
-pub const BINARIES: [&str; 5] = ["sh", "cat", "sleep", "id", "dd"];
+pub const BINARIES: [&str; 6] = ["sh", "cat", "sleep", "id", "dd", "mknod"];
 /// The image's real passwd; `/etc/passwd` is an absolute symlink to it.
 pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
                           app:x:1000:1000:app:/home/app:/bin/sh\n\
@@ -34,7 +34,7 @@ pub fn unique_id(tag: &str) -> String {
 
 /// Commit the fixture image's layers to `store` (idempotent); returns layer dirs top-first.
 pub fn image_layers(store: &Store) -> io::Result<Vec<PathBuf>> {
-    let bin = commit(store, "rsd-test-layer-bin-v1", None, build_bin_layer)?;
+    let bin = commit(store, "rsd-test-layer-bin-v2", None, build_bin_layer)?;
     let etc = commit(store, "rsd-test-layer-etc-v1", Some(&bin), build_etc_layer)?;
     Ok(vec![store.layer_dir(&etc), store.layer_dir(&bin)])
 }

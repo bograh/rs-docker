@@ -291,3 +291,111 @@ pub fn move_mount_to(tree: BorrowedFd<'_>, target: &Path) -> io::Result<()> {
     };
     if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
+
+/// `pidfd_open(2)`: a (close-on-exec) pidfd for `pid`.
+pub fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open with integer arguments.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if r == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open returned a new descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) })
+}
+
+/// `MOUNT_ATTR_RDONLY` from `<linux/mount.h>`.
+pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
+/// `MOUNT_ATTR_NODEV` from `<linux/mount.h>`.
+pub const MOUNT_ATTR_NODEV: u64 = 0x4;
+
+/// `struct mount_attr` from `<linux/mount.h>` (`MOUNT_ATTR_SIZE_VER0`).
+#[repr(C)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+/// `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE)`: set `attrs` on every mount of the
+/// tree behind `tree` (e.g. a detached tree from `clone_tree`), leaving other flags alone.
+pub fn set_tree_attrs(tree: BorrowedFd<'_>, attrs: u64) -> io::Result<()> {
+    let attr = MountAttr { attr_set: attrs, attr_clr: 0, propagation: 0, userns_fd: 0 };
+    let flags = (libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as libc::c_uint;
+    // SAFETY: the path is a NUL-terminated literal and `attr` is a valid mount_attr of the
+    // size passed, both alive for the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            flags,
+            &attr as *const MountAttr,
+            mem::size_of::<MountAttr>(),
+        )
+    };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Mark every descriptor `>= first` close-on-exec: `close_range(CLOSE_RANGE_CLOEXEC)`, or,
+/// on kernels without it, `FD_CLOEXEC` on each descriptor below `RLIMIT_NOFILE`.
+/// Uses only async-signal-safe calls.
+pub fn cloexec_from(first: RawFd) -> io::Result<()> {
+    // SAFETY: close_range with integer arguments only.
+    let r = unsafe {
+        libc::close_range(first as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int)
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    // SAFETY: rlimit is plain old data; getrlimit fills it.
+    let mut lim: libc::rlimit = unsafe { mem::zeroed() };
+    // SAFETY: getrlimit writes into the rlimit we own.
+    cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) })?;
+    // The soft limit bounds every descriptor number this process can hold.
+    let end = lim.rlim_cur.min(i32::MAX as libc::rlim_t) as RawFd;
+    cloexec_range(first, end)
+}
+
+/// Set `FD_CLOEXEC` on each open descriptor in `first..end` (closed ones are skipped).
+pub fn cloexec_range(first: RawFd, end: RawFd) -> io::Result<()> {
+    for fd in first..end {
+        // SAFETY: fcntl on a descriptor number; no memory is passed.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(e);
+        }
+        if flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above.
+            cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloexec_range_marks_open_descriptors() {
+        let (r, w) = pipe().unwrap();
+        set_cloexec(r.as_raw_fd(), false).unwrap();
+        set_cloexec(w.as_raw_fd(), false).unwrap();
+        let (lo, hi) = (r.as_raw_fd().min(w.as_raw_fd()), r.as_raw_fd().max(w.as_raw_fd()));
+        // Only touch our own two descriptors (plus whatever sits between them).
+        cloexec_range(lo, hi + 1).unwrap();
+        for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+            // SAFETY: fcntl on a live descriptor we own.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_ne!(flags & libc::FD_CLOEXEC, 0, "fd {fd}");
+        }
+        // Closed descriptors are skipped, not errors.
+        let closed = hi + 1000;
+        cloexec_range(closed, closed + 1).unwrap();
+    }
+}

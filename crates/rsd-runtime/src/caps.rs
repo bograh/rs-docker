@@ -21,8 +21,13 @@ pub const CAP_MKNOD: u32 = 27;
 pub const CAP_AUDIT_WRITE: u32 = 29;
 pub const CAP_SETFCAP: u32 = 31;
 
-/// Docker's default capability set for containers.
-pub const DEFAULT_CAPS: [u32; 14] = [
+/// The default capability set for containers: Docker's defaults minus `CAP_MKNOD`.
+///
+/// This deliberately differs from Docker: Docker keeps `CAP_MKNOD` because a device cgroup
+/// (BPF program on cgroup v2) stops nodes from being *opened*. rsd has no device filter
+/// yet, so with `CAP_MKNOD` container root could create and open e.g. a host block device.
+/// Restore it only once a device-cgroup filter exists.
+pub const DEFAULT_CAPS: [u32; 13] = [
     CAP_CHOWN,
     CAP_DAC_OVERRIDE,
     CAP_FOWNER,
@@ -34,7 +39,6 @@ pub const DEFAULT_CAPS: [u32; 14] = [
     CAP_NET_BIND_SERVICE,
     CAP_NET_RAW,
     CAP_SYS_CHROOT,
-    CAP_MKNOD,
     CAP_AUDIT_WRITE,
     CAP_SETFCAP,
 ];
@@ -56,7 +60,7 @@ struct CapData {
     inheritable: u32,
 }
 
-/// `DEFAULT_CAPS` as a bit mask (`0xa80425fb`, as in a Docker container's `CapEff`).
+/// `DEFAULT_CAPS` as a bit mask: `0xa00425fb` (Docker's `0xa80425fb` without `CAP_MKNOD`).
 pub fn default_mask() -> u64 {
     DEFAULT_CAPS.iter().fold(0, |m, c| m | (1u64 << c))
 }
@@ -140,8 +144,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_mask_matches_docker() {
-        assert_eq!(default_mask(), 0xa804_25fb);
+    fn default_mask_is_docker_minus_mknod() {
+        assert_eq!(default_mask(), 0xa804_25fb & !(1 << CAP_MKNOD));
+        assert_eq!(default_mask(), 0xa004_25fb);
     }
 
     #[test]

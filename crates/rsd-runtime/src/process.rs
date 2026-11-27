@@ -11,7 +11,7 @@ use crate::spec::{NetworkMode, RuntimeSpec};
 use crate::sys;
 
 /// libc's `CLONE_INTO_CGROUP` constant overflows `c_int`; this is the kernel's value.
-const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+pub(crate) const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
 /// The shim's ends of a process's stdio.
 #[derive(Debug, Default)]
@@ -127,6 +127,8 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
     };
     let (child_io, io) = make_stdio(spec.process.tty, spec.process.stdin)?;
     let (sync_r, sync_w) = sys::pipe().ctx("sync pipe")?;
+    // SAFETY: getpid has no preconditions.
+    let parent = sys::pidfd_open(unsafe { libc::getpid() }).ctx("pidfd_open self")?;
 
     let mut flags = (libc::CLONE_NEWPID
         | libc::CLONE_NEWNS
@@ -150,7 +152,7 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
     let pid = unsafe { sys::clone3(&mut args) }.ctx("clone3")?;
     if pid == 0 {
         drop(sync_r);
-        setup::child_main(spec, &child_io, netns.as_ref(), sync_w);
+        setup::child_main(spec, &child_io, netns.as_ref(), &parent, sync_w);
     }
     // SAFETY: CLONE_PIDFD made the kernel store a new descriptor we now own.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
@@ -161,11 +163,19 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
 
 /// Wait for the child's verdict on the sync pipe: EOF without data means its `execve`
 /// succeeded (closing the close-on-exec write end); otherwise it sent a `SetupError`.
+/// If the pipe cannot be read, the child is killed and reaped before the error is returned.
 pub(crate) fn finish_start(process: Process, sync_r: OwnedFd) -> Result<Process> {
     let mut report = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
-        let n = sys::read(sync_r.as_fd(), &mut buf).ctx("read sync pipe")?;
+        let n = match sys::read(sync_r.as_fd(), &mut buf).ctx("read sync pipe") {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = process.signal(libc::SIGKILL);
+                let _ = process.wait();
+                return Err(e);
+            }
+        };
         if n == 0 {
             break;
         }
@@ -182,6 +192,8 @@ pub(crate) fn finish_start(process: Process, sync_r: OwnedFd) -> Result<Process>
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
     #[test]
@@ -190,5 +202,41 @@ mod tests {
         assert_eq!(wait_status(libc::CLD_KILLED, 9), Some(WaitStatus { code: 137, signal: Some(9) }));
         assert_eq!(wait_status(libc::CLD_DUMPED, 11), Some(WaitStatus { code: 139, signal: Some(11) }));
         assert_eq!(wait_status(libc::CLD_STOPPED, 19), None);
+    }
+
+    #[test]
+    fn finish_start_error_kills_and_reaps_the_child() {
+        // SAFETY: the child only calls pause() and _exit, both async-signal-safe.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: async-signal-safe calls only; never returns into the test harness.
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: pidfd_open with integer arguments.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(raw >= 0);
+        // SAFETY: pidfd_open returned a new descriptor we own.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+        // Reading from a pipe's write end fails (EBADF): a sync-pipe read error.
+        let (_r, w) = sys::pipe().unwrap();
+        let err = finish_start(Process { pid, pidfd, io: ContainerIo::default() }, w).unwrap_err();
+        assert!(err.to_string().contains("sync pipe"), "{err}");
+        let mut status = 0;
+        // SAFETY: waitpid on our own child; WNOHANG never blocks.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == 0 {
+            // SAFETY: clean up the still-running child before failing.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+            panic!("child left running after a finish_start error");
+        }
+        assert_eq!(r, -1, "child must already be reaped");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 }

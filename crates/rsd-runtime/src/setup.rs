@@ -60,7 +60,16 @@ fn step<T>(name: &str, r: io::Result<T>) -> Result<T, SetupError> {
 }
 
 /// Entry point of the container's init child. Never returns.
-pub(crate) fn child_main(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>, sync: OwnedFd) -> ! {
+pub(crate) fn child_main(
+    spec: &RuntimeSpec,
+    stdio: &ChildStdio,
+    netns: Option<&File>,
+    parent: &OwnedFd,
+    sync: OwnedFd,
+) -> ! {
+    if let Err(e) = die_with_parent(parent) {
+        report_and_exit(sync, &e);
+    }
     // A panic must not unwind out of here into the copy of the parent's stack.
     let err = match panic::catch_unwind(AssertUnwindSafe(|| init_container(spec, stdio, netns))) {
         Ok(Ok(never)) => match never {},
@@ -68,6 +77,30 @@ pub(crate) fn child_main(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&
         Err(_) => SetupError::msg("setup", "panic during container setup"),
     };
     report_and_exit(sync, &err)
+}
+
+/// Have the kernel SIGKILL this child if the spawning thread dies during setup, closing the
+/// race with a parent that died before the `prctl` by polling the parent's pidfd (opened
+/// before `clone3`). `getppid()` cannot detect that here: in a new PID namespace it is 0
+/// whether or not the parent is alive. The setting is cleared before `execve`.
+pub(crate) fn die_with_parent(parent: &OwnedFd) -> Result<(), SetupError> {
+    // SAFETY: prctl with integer arguments only.
+    let r = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) };
+    step("set parent death signal", sys::cvt(r))?;
+    let mut fds = [libc::pollfd { fd: parent.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    if step("poll parent pidfd", sys::poll(&mut fds, 0))? > 0 {
+        // SAFETY: the parent is gone; leave immediately.
+        unsafe { libc::_exit(125) };
+    }
+    Ok(())
+}
+
+/// Undo `die_with_parent` just before `execve`, so the container's lifetime does not depend
+/// on the user it runs as (the kernel resets the setting on credential changes).
+pub(crate) fn keep_after_parent() -> Result<(), SetupError> {
+    // SAFETY: prctl with integer arguments only.
+    let r = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong, 0, 0, 0) };
+    step("clear parent death signal", sys::cvt(r)).map(drop)
 }
 
 pub(crate) fn report_and_exit(sync: OwnedFd, err: &SetupError) -> ! {
@@ -100,6 +133,7 @@ fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) 
     let env = environ::finalize_env(&spec.process.env, &spec.hostname, &user.home, spec.process.tty);
     step("create working directory", fs::create_dir_all(&spec.process.cwd))?;
     drop_privileges(&user)?;
+    keep_after_parent()?;
     exec_process(&spec.process.args, &env, &spec.process.cwd)
 }
 
@@ -239,11 +273,13 @@ fn mount_binds(mounts: &[BindMount], sources: &[BindSource]) -> Result<(), Setup
     for (m, src) in mounts.iter().zip(sources) {
         let name = format!("bind mount {}", m.destination);
         let target = Path::new(&m.destination);
+        // Set attributes on the whole detached tree before attaching it: recursive (nested
+        // mounts in the source are covered too) and additive (the source's nosuid/noexec
+        // etc. are kept, unlike an MS_REMOUNT that resets them).
+        let attrs = sys::MOUNT_ATTR_NODEV | if m.readonly { sys::MOUNT_ATTR_RDONLY } else { 0 };
+        step(&name, sys::set_tree_attrs(src.tree.as_fd(), attrs))?;
         step(&name, ensure_target(target, src.is_dir))?;
         step(&name, sys::move_mount_to(src.tree.as_fd(), target))?;
-        if m.readonly {
-            step(&name, sys::mount(None, target, None, libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None))?;
-        }
     }
     Ok(())
 }
@@ -336,10 +372,10 @@ fn read_optional(path: impl AsRef<Path>) -> Result<Option<String>, SetupError> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Drop privileges in the order `caps` requires: bounding set → Docker defaults; permitted
-/// and effective → Docker defaults (still including CAP_SETUID/CAP_SETGID), inheritable →
-/// none; no ambient caps; switch IDs (leaving uid 0 clears every capability for non-root
-/// users); no_new_privs.
+/// Drop privileges in the order `caps` requires: bounding set → `caps::DEFAULT_CAPS`;
+/// permitted and effective → the same (still including CAP_SETUID/CAP_SETGID),
+/// inheritable → none; no ambient caps; switch IDs; for non-root users explicitly clear
+/// every capability; no_new_privs.
 pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
     let keep = caps::default_mask();
     step("drop bounding capabilities", caps::drop_bounding(keep, caps::last_cap()))?;
@@ -348,6 +384,11 @@ pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
     step("setgroups", sys::setgroups(&user.additional_gids))?;
     step("setgid", sys::setresgid(user.gid))?;
     step("setuid", sys::setresuid(user.uid))?;
+    if user.uid != 0 {
+        // The kernel already clears them on leaving uid 0 unless SECBIT_KEEP_CAPS or
+        // SECBIT_NO_SETUID_FIXUP is set; do not rely on the securebits.
+        step("clear capabilities", caps::set_caps(0))?;
+    }
     step("set no_new_privs", caps::set_no_new_privs())
 }
 
@@ -364,8 +405,7 @@ pub(crate) fn exec_process(args: &[String], env: &[String], cwd: &str) -> Result
     let envp: Vec<*const libc::c_char> = c_env.iter().map(|e| e.as_ptr()).chain([ptr::null()]).collect();
     // Everything above stderr becomes close-on-exec; that includes the sync pipe, so a
     // successful execve shows up in the parent as EOF.
-    // SAFETY: close_range with integer arguments only.
-    unsafe { libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) };
+    step("mark descriptors close-on-exec", sys::cloexec_from(3))?;
     // SAFETY: path, argv and envp are NUL-terminated (arrays of) C strings that outlive the call.
     unsafe { libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     Err(SetupError::exec(arg0, &io::Error::last_os_error()))
