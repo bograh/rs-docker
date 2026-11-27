@@ -65,7 +65,8 @@ pub fn unpack_layer<R: Read>(
     let mut archive = tar::Archive::new(tar_stream);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(opts.preserve_ownership);
-    archive.set_unpack_xattrs(opts.preserve_ownership);
+    // xattrs are applied by hand after each entry so `trusted.overlay.*` can be filtered out.
+    archive.set_unpack_xattrs(false);
     archive.set_overwrite(true);
 
     let mut size = 0u64;
@@ -86,16 +87,80 @@ pub fn unpack_layer<R: Read>(
             let p = resolve_inside(&root, &path.with_file_name(target), false)?;
             on_whiteout(&p, WhiteoutKind::File)?;
         } else {
-            let file_size = if entry.header().entry_type().is_file() { entry.size() } else { 0 };
+            let kind = entry.header().entry_type();
+            if kind.is_character_special() || kind.is_block_special() {
+                // Device nodes are dropped: containers get a fresh /dev, and an image-supplied
+                // device anywhere else would be a door to host hardware.
+                continue;
+            }
+            if kind.is_fifo() {
+                // The tar crate would write a FIFO as an empty regular file.
+                let h = entry.header();
+                let owner = if opts.preserve_ownership { Some((h.uid()? as u32, h.gid()? as u32)) } else { None };
+                make_fifo(&resolve_inside(&root, &path, false)?, h.mode()? & 0o7777, owner)?;
+                continue;
+            }
+            let xattrs = if opts.preserve_ownership { layer_xattrs(&mut entry)? } else { Vec::new() };
+            let file_size = if kind.is_file() { entry.size() } else { 0 };
             // unpack_in refuses symlink escapes itself, and returns Ok(false) (skipping the
             // entry) when the path contains `..`; treat that as a hard error.
             if !entry.unpack_in(&root)? {
                 return Err(unsafe_path(&path, "contains .."));
             }
+            if !xattrs.is_empty() {
+                let dst = root.join(normal_components(&path));
+                for (name, value) in &xattrs {
+                    xattr::set(&dst, name, value)?;
+                }
+            }
             size += file_size;
         }
     }
     Ok(size)
+}
+
+/// Whether an xattr from a layer tar may be restored. `trusted.overlay.*` is overlayfs's own
+/// metadata (opaque dirs, redirects, metacopy); honouring it from an image would let a layer
+/// forge whiteouts or redirect lookups into other layers.
+pub fn is_allowed_xattr(name: &str) -> bool {
+    !name.starts_with("trusted.overlay.")
+}
+
+/// The allowed `SCHILY.xattr.*` PAX records of `entry`.
+fn layer_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if let Some(exts) = entry.pax_extensions()? {
+        for ext in exts {
+            let ext = ext?;
+            let Ok(key) = ext.key() else { continue };
+            if let Some(name) = key.strip_prefix("SCHILY.xattr.")
+                && is_allowed_xattr(name)
+            {
+                out.push((name.to_string(), ext.value_bytes().to_vec()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Create a FIFO at `dst` (replacing a non-directory already there) with exact `mode`.
+fn make_fifo(dst: &Path, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::symlink_metadata(dst) {
+        Ok(m) if !m.is_dir() => fs::remove_file(dst)?,
+        _ => {}
+    }
+    nix::unistd::mkfifo(dst, nix::sys::stat::Mode::from_bits_truncate(mode))?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::lchown(dst, Some(uid), Some(gid))?;
+    }
+    // mkfifo applies the umask; set the mode from the tar header exactly.
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+}
+
+/// `rel` with `.`, `/` and other non-name components removed, as `unpack_in` writes it.
+fn normal_components(rel: &Path) -> PathBuf {
+    rel.components().filter(|c| matches!(c, Component::Normal(_))).collect()
 }
 
 /// Create an overlayfs whiteout at `path`.
@@ -209,6 +274,45 @@ mod tests {
             },
         );
         (dest, res, seen)
+    }
+
+    fn special(b: &mut B, path: &str, kind: tar::EntryType) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        h.set_mode(0o666);
+        h.set_device_major(1).unwrap();
+        h.set_device_minor(3).unwrap();
+        b.append_data(&mut h, path, io::empty()).unwrap();
+    }
+
+    #[test]
+    fn skips_device_nodes_but_keeps_fifos() {
+        let data = build(|b| {
+            dir(b, "dev/");
+            special(b, "dev/evil-null", tar::EntryType::Char);
+            special(b, "disk", tar::EntryType::Block);
+            special(b, "run/fifo", tar::EntryType::Fifo);
+            file(b, "keep", b"k");
+        });
+        let (dest, res, _) = unpack(&data);
+        res.unwrap();
+        assert!(fs::symlink_metadata(dest.path().join("dev/evil-null")).is_err());
+        assert!(fs::symlink_metadata(dest.path().join("disk")).is_err());
+        use std::os::unix::fs::FileTypeExt;
+        let fifo = fs::symlink_metadata(dest.path().join("run/fifo")).unwrap();
+        assert!(fifo.file_type().is_fifo());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fifo.permissions().mode() & 0o7777, 0o666);
+        assert!(dest.path().join("keep").exists());
+    }
+
+    #[test]
+    fn overlay_xattrs_are_not_allowed() {
+        assert!(!is_allowed_xattr("trusted.overlay.opaque"));
+        assert!(!is_allowed_xattr("trusted.overlay.redirect"));
+        assert!(is_allowed_xattr("user.comment"));
+        assert!(is_allowed_xattr("security.capability"));
     }
 
     #[test]
