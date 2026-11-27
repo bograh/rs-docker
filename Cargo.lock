@@ -942,6 +942,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsd-shim"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rsd-runtime",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

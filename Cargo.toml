@@ -35,3 +35,11 @@ axum = "0.8"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# rsd-shim runs once per container, so it is built small: `cargo build --profile shim -p rsd-shim`.
+# `panic` cannot be overridden per package, hence a dedicated profile rather than a
+# `[profile.release.package.rsd-shim]` section.
+[profile.shim]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
