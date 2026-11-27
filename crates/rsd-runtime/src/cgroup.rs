@@ -34,6 +34,11 @@ pub struct CgroupStats {
     pub io_write_bytes: u64,
 }
 
+/// Cgroup file value for a limit; 0 means unlimited (as in Docker).
+fn limit_value(v: u64) -> String {
+    if v == 0 { "max".to_string() } else { v.to_string() }
+}
+
 /// `cpu.max` contents for a `--cpus` value: quota over a 100 ms period (minimum 1 ms).
 pub fn cpu_max(cpus: f64) -> Result<String> {
     if !cpus.is_finite() || cpus <= 0.0 {
@@ -84,16 +89,16 @@ impl Cgroup {
     /// Docker) allows as much swap again as memory.
     pub fn apply(&self, limits: &Limits) -> Result<()> {
         if let Some(m) = limits.memory_bytes {
-            self.write("memory.max", &m.to_string())?;
+            self.write("memory.max", &limit_value(m))?;
             if self.path.join("memory.swap.max").exists() {
-                self.write("memory.swap.max", &m.to_string())?;
+                self.write("memory.swap.max", &limit_value(m))?;
             }
         }
         if let Some(c) = limits.cpus {
             self.write("cpu.max", &cpu_max(c)?)?;
         }
         if let Some(p) = limits.pids {
-            self.write("pids.max", &p.to_string())?;
+            self.write("pids.max", &limit_value(p))?;
         }
         Ok(())
     }
@@ -101,37 +106,42 @@ impl Cgroup {
     pub fn stats(&self) -> Result<CgroupStats> {
         let (io_read_bytes, io_write_bytes) = parse_io_stat(&self.read_optional("io.stat")?);
         Ok(CgroupStats {
-            memory_current: parse_u64(&self.read("memory.current")?),
-            memory_max: parse_max(&self.read("memory.max")?),
-            oom_kills: flat_keyed(&self.read("memory.events")?, "oom_kill"),
-            cpu_usage_usec: flat_keyed(&self.read("cpu.stat")?, "usage_usec"),
-            pids_current: parse_u64(&self.read("pids.current")?),
+            memory_current: parse_u64(&self.read_optional("memory.current")?),
+            memory_max: parse_max(&self.read_optional("memory.max")?),
+            oom_kills: flat_keyed(&self.read_optional("memory.events")?, "oom_kill"),
+            cpu_usage_usec: flat_keyed(&self.read_optional("cpu.stat")?, "usage_usec"),
+            pids_current: parse_u64(&self.read_optional("pids.current")?),
             io_read_bytes,
             io_write_bytes,
         })
     }
 
-    /// Whether the kernel OOM-killed any process in this cgroup.
+    /// Whether the kernel OOM-killed any process in this cgroup. Must be called before
+    /// `remove()`, which deletes the counters.
     pub fn oom_killed(&self) -> bool {
         self.read("memory.events").map(|t| flat_keyed(&t, "oom_kill") > 0).unwrap_or(false)
     }
 
-    /// SIGKILL every process in the cgroup, then remove it. Missing cgroups are fine.
+    /// SIGKILL every process in the cgroup and its descendants, then remove the descendant
+    /// directories bottom-up and the cgroup itself. Missing cgroups are fine.
     pub fn remove(&self) -> Result<()> {
-        if !self.path.exists() {
-            return Ok(());
+        match fs::symlink_metadata(&self.path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).ctx(format!("stat {}", self.path.display())),
         }
         // cgroup.kill (Linux 5.14+) kills the whole subtree atomically.
-        let _ = fs::write(self.path.join("cgroup.kill"), "1");
-        for _ in 0..200 {
-            match fs::remove_dir(&self.path) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => thread::sleep(Duration::from_millis(10)),
-                Err(e) => return Err(e).ctx(format!("remove {}", self.path.display())),
+        match fs::write(self.path.join("cgroup.kill"), "1") {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !self.path.exists() {
+                    return Ok(());
+                }
+                kill_procs(&self.path)?;
             }
+            Err(e) => return Err(e).ctx(format!("kill {}", self.path.display())),
         }
-        Err(io::Error::from_raw_os_error(libc::EBUSY)).ctx(format!("remove {}", self.path.display()))
+        remove_tree(&self.path)
     }
 
     fn write(&self, file: &str, value: &str) -> Result<()> {
@@ -168,6 +178,57 @@ fn ensure_parent(parent: &Path) -> Result<()> {
             .ctx(format!("enable controllers on {}", parent.display()))?;
     }
     Ok(())
+}
+
+/// SIGKILL every pid listed in `cgroup.procs` of `dir` and all its descendants (fallback
+/// for kernels without `cgroup.kill`).
+fn kill_procs(dir: &Path) -> Result<()> {
+    match fs::read_to_string(dir.join("cgroup.procs")) {
+        Ok(text) => {
+            for pid in text.lines().filter_map(|l| l.trim().parse::<libc::pid_t>().ok()) {
+                // SAFETY: kill(2) takes plain integers and touches no memory.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).ctx(format!("read {}/cgroup.procs", dir.display())),
+    }
+    for sub in subdirs(dir)? {
+        kill_procs(&sub)?;
+    }
+    Ok(())
+}
+
+fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).ctx(format!("read {}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.ctx(format!("read {}", dir.display()))?;
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Depth-first `rmdir`, retrying EBUSY (processes still exiting) for up to 2 s per directory.
+fn remove_tree(dir: &Path) -> Result<()> {
+    for sub in subdirs(dir)? {
+        remove_tree(&sub)?;
+    }
+    for _ in 0..200 {
+        match fs::remove_dir(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e).ctx(format!("remove {}", dir.display())),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::EBUSY)).ctx(format!("remove {}", dir.display()))
 }
 
 fn parse_u64(text: &str) -> u64 {
@@ -230,6 +291,27 @@ mod tests {
         assert_eq!(parse_io_stat(io), (105, 21));
         assert_eq!(parse_io_stat(""), (0, 0));
         assert_eq!(parse_u64("7\n"), 7);
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited() {
+        assert_eq!(limit_value(0), "max");
+        assert_eq!(limit_value(10), "10");
+    }
+
+    #[test]
+    fn apply_writes_max_for_zero_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = Cgroup::open(dir.path());
+        cg.apply(&Limits { memory_bytes: Some(0), cpus: None, pids: Some(0) }).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("memory.max")).unwrap(), "max");
+        assert_eq!(fs::read_to_string(dir.path().join("pids.max")).unwrap(), "max");
+    }
+
+    #[test]
+    fn stats_tolerates_missing_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Cgroup::open(dir.path()).stats().unwrap(), CgroupStats::default());
     }
 
     #[test]
