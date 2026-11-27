@@ -1,5 +1,5 @@
 //! The shim's event loop: one `poll()` over SIGCHLD, the control socket and its clients,
-//! the container's output and attach clients.
+//! the container's output, attach clients and exec sessions.
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::mem;
@@ -12,13 +12,14 @@ use rsd_runtime::cgroup::Cgroup;
 use rsd_runtime::logfmt::{self, Stream};
 use rsd_runtime::process::{self, ContainerIo, Process};
 use rsd_runtime::proto::{self, ExitStatus, Request, Response, ShimState, StartReply};
-use rsd_runtime::spec::RuntimeSpec;
+use rsd_runtime::spec::{ExecSpec, RuntimeSpec};
 use rsd_runtime::{IoContext, Result, RuntimeError, overlay, sys};
 
 use crate::log::LogFile;
 use crate::os;
 
-/// After the container exits, keep draining its output for at most this long.
+/// After the container (or an exec process) exits, keep draining its output for at most
+/// this long (a background process may keep the pipes or pty open).
 const DRAIN_GRACE: Duration = Duration::from_millis(2000);
 const BUF_SIZE: usize = 32 * 1024;
 /// Longest a control-socket reply may block before the connection is dropped.
@@ -134,6 +135,29 @@ struct Conn {
     buf: Vec<u8>,
 }
 
+/// One `Exec` request: the process, its stdio and the client's stream socket.
+struct ExecSession {
+    id: u32,
+    process: Process,
+    pipes: Pipes,
+    client: Option<Client>,
+    /// Exit code, once the process has been reaped.
+    code: Option<i32>,
+    exited_at: Option<Instant>,
+}
+
+impl ExecSession {
+    /// The client is gone: nobody can send more input, so close the process's stdin.
+    fn drop_client(&mut self) {
+        self.client = None;
+        self.pipes.end_input();
+    }
+
+    fn drained(&self) -> bool {
+        !self.pipes.outputs_open() || self.exited_at.is_some_and(|t| t.elapsed() >= DRAIN_GRACE)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Token {
     Signal,
@@ -144,6 +168,10 @@ enum Token {
     Conn(usize),
     Attach(usize),
     Waiter(usize),
+    ExecPidfd(usize),
+    ExecOut(usize, usize),
+    ExecIn(usize),
+    ExecClient(usize),
 }
 
 pub struct Shim {
@@ -160,6 +188,8 @@ pub struct Shim {
     /// Parked `Wait` connections, answered in `finish`.
     waiters: Vec<Option<UnixStream>>,
     attached: Vec<Option<Client>>,
+    execs: Vec<Option<ExecSession>>,
+    next_exec_id: u32,
     buf: Vec<u8>,
     /// The listener is not polled until then (after an accept error).
     accept_paused_until: Option<Instant>,
@@ -220,6 +250,8 @@ impl Shim {
             conns: Vec::new(),
             waiters: Vec::new(),
             attached: Vec::new(),
+            execs: Vec::new(),
+            next_exec_id: 1,
             buf: vec![0; BUF_SIZE],
             accept_paused_until: None,
             accept_failing: false,
@@ -249,17 +281,23 @@ impl Shim {
             for (token, revents) in ready {
                 self.dispatch(token, revents);
             }
+            // Sessions whose drain grace ran out finish on the timer, not on an event.
+            for i in 0..self.execs.len() {
+                self.maybe_finish_exec(i);
+            }
             self.conns.retain(Option::is_some);
             self.attached.retain(Option::is_some);
             self.waiters.retain(Option::is_some);
+            self.execs.retain(Option::is_some);
         }
         self.finish()
     }
 
-    /// Milliseconds for poll(): wake periodically while draining after exit, and when the
-    /// listener pause ends.
+    /// Milliseconds for poll(): wake periodically while draining after an exit (of the
+    /// container or an exec process), and when the listener pause ends.
     fn poll_timeout(&self) -> libc::c_int {
-        let mut timeout: libc::c_int = if self.exit.is_some() { 100 } else { -1 };
+        let draining_exec = self.execs.iter().flatten().any(|s| s.code.is_some());
+        let mut timeout: libc::c_int = if self.exit.is_some() || draining_exec { 100 } else { -1 };
         if let Some(until) = self.accept_paused_until {
             let ms = until.saturating_duration_since(Instant::now()).as_millis().min(1000) as libc::c_int + 1;
             timeout = if timeout < 0 { ms } else { timeout.min(ms) };
@@ -314,6 +352,24 @@ impl Shim {
                 add(w.as_raw_fd(), 0, Token::Waiter(i));
             }
         }
+        for (i, session) in self.execs.iter().enumerate() {
+            let Some(s) = session else { continue };
+            if s.code.is_none() {
+                add(s.process.pidfd.as_raw_fd(), POLLIN, Token::ExecPidfd(i));
+            }
+            for (k, out) in s.pipes.outputs.iter().enumerate() {
+                if let Some(fd) = out {
+                    add(fd.as_raw_fd(), POLLIN, Token::ExecOut(i, k));
+                }
+            }
+            if let (Some(fd), false) = (&s.pipes.input, s.pipes.pending.is_empty()) {
+                add(fd.as_raw_fd(), POLLOUT, Token::ExecIn(i));
+            }
+            if let Some(c) = &s.client {
+                let events = if c.input_open && s.pipes.pending.is_empty() { POLLIN } else { 0 };
+                add(c.sock.as_raw_fd(), events, Token::ExecClient(i));
+            }
+        }
         (fds, tokens)
     }
 
@@ -331,17 +387,29 @@ impl Shim {
                     self.waiters[i] = None;
                 }
             }
+            Token::ExecPidfd(i) => self.on_exec_exit(i),
+            Token::ExecOut(i, k) => self.read_exec_output(i, k),
+            Token::ExecIn(i) => {
+                if let Some(s) = self.execs[i].as_mut() {
+                    s.pipes.flush_input();
+                }
+            }
+            Token::ExecClient(i) => self.read_exec_client(i, revents),
         }
     }
 
-    /// Reap whatever exited: the init through its pidfd (to keep its status), anything
-    /// else (re-parented orphans) directly.
+    /// Reap whatever exited: the init and exec processes through their pidfds (to keep
+    /// their status), anything else (re-parented orphans) directly.
     fn on_sigchld(&mut self) {
         os::drain_signalfd(&self.sigfd);
         for _ in 0..1024 {
             let Some(pid) = os::peek_exited_child() else { break };
             if pid == self.init.pid && self.exit.is_none() {
                 self.on_init_exit();
+            } else if let Some(i) =
+                self.execs.iter().position(|s| s.as_ref().is_some_and(|s| s.process.pid == pid && s.code.is_none()))
+            {
+                self.on_exec_exit(i);
             } else {
                 os::reap(pid);
             }
@@ -494,8 +562,12 @@ impl Shim {
             // Parked in `read_conn` and answered in `finish`.
             Request::Wait => Err(RuntimeError::InvalidRequest("wait is answered on exit".into())),
             Request::Attach => return self.attach(),
-            Request::Exec { .. } | Request::ResizeExec { .. } => {
-                Err(RuntimeError::InvalidRequest("exec is not supported by this shim".into()))
+            Request::Exec { spec } => return self.exec(&spec),
+            Request::ResizeExec { exec_id, rows, cols } => {
+                match self.execs.iter().flatten().find(|s| s.id == exec_id && s.code.is_none()) {
+                    Some(s) => resize(s.pipes.tty_fd(), rows, cols),
+                    None => Err(RuntimeError::InvalidRequest(format!("no running exec session {exec_id}"))),
+                }
             }
         };
         (result.unwrap_or_else(|e| Response::from_error(&e)), Vec::new())
@@ -551,8 +623,135 @@ impl Shim {
         }
     }
 
-    fn finish(self) -> i32 {
+    /// Start an exec session. `exec_in` blocks until the child has exec'ed or failed, but
+    /// for at most `process::EXEC_SETUP_TIMEOUT` (then the child is killed and reaped).
+    fn exec(&mut self, spec: &ExecSpec) -> (Response, Vec<OwnedFd>) {
+        if self.exit.is_some() {
+            return (Response::from_error(&RuntimeError::NotRunning), Vec::new());
+        }
+        match self.start_exec(spec) {
+            Ok((session, theirs)) => {
+                let resp = Response::ExecStarted { exec_id: session.id, pid: session.process.pid };
+                self.next_exec_id = self.next_exec_id.wrapping_add(1).max(1);
+                self.execs.push(Some(session));
+                (resp, vec![theirs])
+            }
+            Err(e) => (Response::from_error(&e), Vec::new()),
+        }
+    }
+
+    fn start_exec(&mut self, spec: &ExecSpec) -> Result<(ExecSession, OwnedFd)> {
+        let (ours, theirs) = UnixStream::pair().ctx("socketpair")?;
+        let client = Client::new(ours).ctx("set exec socket non-blocking")?;
+        let mut process = process::exec_in(self.init.pidfd.as_fd(), &self.spec, spec)?;
+        let pipes = match Pipes::new(mem::take(&mut process.io), spec.stdin) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = process.signal(libc::SIGKILL);
+                let _ = process.wait();
+                return Err(e).ctx("configure exec stdio");
+            }
+        };
+        let session =
+            ExecSession { id: self.next_exec_id, process, pipes, client: Some(client), code: None, exited_at: None };
+        Ok((session, OwnedFd::from(theirs)))
+    }
+
+    fn on_exec_exit(&mut self, i: usize) {
+        if let Some(s) = self.execs[i].as_mut()
+            && s.code.is_none()
+        {
+            match s.process.try_wait() {
+                Ok(Some(ws)) => s.code = Some(ws.code),
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("rsd-shim: wait for exec {}: {e}", s.id);
+                    s.code = Some(255);
+                }
+            }
+            s.exited_at = Some(Instant::now());
+        }
+        self.maybe_finish_exec(i);
+    }
+
+    /// Exec output goes only to the exec's client, never to the container log.
+    fn read_exec_output(&mut self, i: usize, k: usize) {
+        let Some(s) = self.execs[i].as_mut() else { return };
+        let stream = if k == 0 { Stream::Stdout } else { Stream::Stderr };
+        let Some(fd) = &s.pipes.outputs[k] else { return };
+        match sys::read(fd.as_fd(), &mut self.buf) {
+            Ok(0) => s.pipes.outputs[k] = None,
+            Ok(n) => {
+                let mut rec = Vec::with_capacity(n + logfmt::HEADER_LEN);
+                logfmt::encode(stream, logfmt::now_nanos(), &self.buf[..n], &mut rec);
+                if s.client.as_ref().is_some_and(|c| !c.send(&rec)) {
+                    s.drop_client();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            // EIO: the pty's last slave descriptor closed.
+            Err(_) => s.pipes.outputs[k] = None,
+        }
+        self.maybe_finish_exec(i);
+    }
+
+    fn read_exec_client(&mut self, i: usize, revents: i16) {
+        let Some(s) = self.execs[i].as_mut() else { return };
+        let Some(client) = s.client.as_mut() else { return };
+        if revents & POLLIN != 0 && client.input_open {
+            match (&client.sock).read(&mut self.buf) {
+                Ok(0) => {
+                    client.input_open = false;
+                    s.pipes.end_input();
+                }
+                Ok(n) => s.pipes.queue_input(&self.buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => s.drop_client(),
+            }
+            return;
+        }
+        if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            s.drop_client();
+        }
+    }
+
+    /// Once an exec process has exited and its output is drained (or the drain grace ran
+    /// out), send the client the `Exit` record and drop the session.
+    fn maybe_finish_exec(&mut self, i: usize) {
+        let Some(s) = self.execs[i].as_ref() else { return };
+        let Some(code) = s.code else { return };
+        if !s.drained() {
+            return;
+        }
+        if let Some(c) = &s.client {
+            let mut rec = Vec::new();
+            logfmt::encode_exit(code, &mut rec);
+            c.send(&rec);
+        }
+        self.execs[i] = None;
+    }
+
+    /// Kill and reap exec processes that are still running (normally already gone with
+    /// the container's PID namespace), telling their clients how they ended.
+    fn end_execs(&mut self) {
+        for s in self.execs.iter_mut().flatten() {
+            if s.code.is_none() {
+                let _ = s.process.signal(libc::SIGKILL);
+                s.code = Some(s.process.wait().map(|ws| ws.code).unwrap_or(255));
+            }
+            if let (Some(c), Some(code)) = (&s.client, s.code) {
+                let mut rec = Vec::new();
+                logfmt::encode_exit(code, &mut rec);
+                c.send(&rec);
+            }
+        }
+        self.execs.clear();
+    }
+
+    fn finish(mut self) -> i32 {
         let exit = self.exit.clone().unwrap_or_else(|| ExitStatus::new(255, None, false, logfmt::now_nanos()));
+        // Before cleanup: the cgroup cannot be removed while exec processes live in it.
+        self.end_execs();
         if let Err(e) = proto::write_exit_file(&self.spec.exit_path(), &exit) {
             eprintln!("rsd-shim: write exit.json: {e}");
         }
@@ -642,24 +841,38 @@ mod tests {
         assert_eq!((error_message(resp), fds.len()), ("container is not running".to_string(), 0));
         let (resp, fds) = s.handle(Request::Attach);
         assert_eq!((error_message(resp), fds.len()), ("container is not running".to_string(), 0));
+        let (resp, fds) = s.handle(Request::Exec { spec: exec_spec() });
+        assert_eq!((error_message(resp), fds.len()), ("container is not running".to_string(), 0));
         let Response::State { state } = s.handle(Request::State).0 else { panic!() };
         assert_eq!(state.exit, s.exit);
     }
 
+    fn exec_spec() -> ExecSpec {
+        ExecSpec { args: vec!["true".into()], env: Vec::new(), cwd: None, user: None, tty: false, stdin: false }
+    }
+
     #[test]
-    fn resize_without_tty_and_exec_are_errors() {
+    fn resize_without_tty_or_session_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = shim(dir.path());
         assert!(error_message(s.handle(Request::Resize { rows: 24, cols: 80 }).0).contains("no tty"));
-        let exec = rsd_runtime::ExecSpec {
-            args: vec!["true".into()],
-            env: Vec::new(),
-            cwd: None,
-            user: None,
-            tty: false,
-            stdin: false,
-        };
-        assert!(error_message(s.handle(Request::Exec { spec: exec }).0).contains("exec"));
+        let (resp, fds) = s.handle(Request::ResizeExec { exec_id: 7, rows: 24, cols: 80 });
+        assert_eq!((error_message(resp), fds.len()), ("invalid request: no running exec session 7".to_string(), 0));
+    }
+
+    #[test]
+    fn failed_exec_returns_an_error_and_no_fds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = shim(dir.path());
+        // The test harness is multi-threaded (and the cgroup does not exist): exec_in refuses.
+        let (resp, fds) = s.handle(Request::Exec { spec: exec_spec() });
+        assert!(matches!(resp, Response::Error { setup: None, .. }), "{resp:?}");
+        assert!(fds.is_empty());
+        assert!(s.execs.is_empty());
+        assert_eq!(s.next_exec_id, 1);
+        // An invalid spec is rejected before anything is started.
+        let (resp, _) = s.handle(Request::Exec { spec: ExecSpec { args: Vec::new(), ..exec_spec() } });
+        assert!(error_message(resp).contains("invalid"));
     }
 
     #[test]

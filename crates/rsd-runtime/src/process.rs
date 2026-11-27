@@ -1,14 +1,21 @@
 //! Launching container processes with `clone3`, and waiting on / signalling them via pidfd.
 use std::fs::{File, OpenOptions};
+use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::error::{IoContext, Result, RuntimeError, SetupError};
 use crate::setup;
 use crate::spec::{ExecSpec, NetworkMode, RuntimeSpec};
 use crate::sys;
+
+/// How long `exec_in` waits for the exec child to `execve` or report a setup error. A root
+/// process in the container can SIGSTOP the child before it execs; without a bound that
+/// would block the (single-threaded) caller forever.
+pub const EXEC_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// libc's `CLONE_INTO_CGROUP` constant overflows `c_int`; this is the kernel's value.
 pub(crate) const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
@@ -158,7 +165,7 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     drop(child_io);
     drop(sync_w);
-    finish_start(Process { pid, pidfd, io }, sync_r)
+    finish_start(Process { pid, pidfd, io }, sync_r, None)
 }
 
 /// Start `exec` inside the running container whose init is `container` (its pidfd).
@@ -176,6 +183,8 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
 /// - A root process in the container can still stop or kill the exec child before its
 ///   `execve` (it is in the container's PID namespace); that only denies the exec, the
 ///   same as with runc.
+/// - The child must `execve` (or report an error) within [`EXEC_SETUP_TIMEOUT`];
+///   otherwise it is SIGKILLed, reaped, and an error is returned (e.g. if it was stopped).
 /// - In TTY mode the pty comes from the caller's (host) devpts, not the container's
 ///   `/dev/pts` instance, so e.g. `tty` inside the container cannot name it.
 ///
@@ -229,42 +238,59 @@ pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -
         let _ = process.wait();
         return Err(e).ctx("restore pid namespace");
     }
-    finish_start(process, sync_r)
+    finish_start(process, sync_r, Some(EXEC_SETUP_TIMEOUT))
 }
 
 /// Wait for the child's verdict on the sync pipe: EOF without data means its `execve`
 /// succeeded (closing the close-on-exec write end); otherwise it sent a `SetupError`.
-/// If the pipe cannot be read, the child is killed and reaped before the error is returned.
-pub(crate) fn finish_start(process: Process, sync_r: OwnedFd) -> Result<Process> {
-    let mut report = Vec::new();
-    let mut buf = [0u8; 1024];
-    loop {
-        let n = match sys::read(sync_r.as_fd(), &mut buf).ctx("read sync pipe") {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = process.signal(libc::SIGKILL);
-                let _ = process.wait();
-                return Err(e);
-            }
-        };
-        if n == 0 {
-            break;
+/// If the pipe cannot be read, or no verdict arrives within `timeout`, the child is killed
+/// and reaped before the error is returned.
+pub(crate) fn finish_start(process: Process, sync_r: OwnedFd, timeout: Option<Duration>) -> Result<Process> {
+    let report = match read_to_eof(sync_r.as_fd(), timeout.map(|t| Instant::now() + t)) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = process.signal(libc::SIGKILL);
+            let _ = process.wait();
+            return Err(e).ctx("read sync pipe");
         }
-        report.extend_from_slice(&buf[..n]);
-    }
+    };
     if report.is_empty() {
         return Ok(process);
     }
+    // The child _exits right after reporting; SIGKILL makes sure the wait cannot hang
+    // even if it was stopped in between.
+    let _ = process.signal(libc::SIGKILL);
     let _ = process.wait();
     let err = serde_json::from_slice::<SetupError>(&report)
         .unwrap_or_else(|_| SetupError::msg("setup", String::from_utf8_lossy(&report)));
     Err(RuntimeError::Setup(err))
 }
 
+/// Read `fd` until EOF. With a `deadline`, fail with `TimedOut` if EOF has not been seen
+/// by then (the descriptor may be blocking: it is only read after poll() reports it ready).
+pub fn read_to_eof(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Round up so a sub-millisecond remainder still waits.
+            let ms = left.as_micros().div_ceil(1000).min(libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            if ms == 0 || sys::poll(&mut pfd, ms)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the child"));
+            }
+        }
+        let n = sys::read(fd, &mut buf)?;
+        if n == 0 {
+            return Ok(data);
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use super::*;
 
     #[test]
@@ -275,8 +301,8 @@ mod tests {
         assert_eq!(wait_status(libc::CLD_STOPPED, 19), None);
     }
 
-    #[test]
-    fn finish_start_error_kills_and_reaps_the_child() {
+    /// Fork a child that just waits for a signal, with a pidfd for it.
+    fn paused_child() -> Process {
         // SAFETY: the child only calls pause() and _exit, both async-signal-safe.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
@@ -292,22 +318,70 @@ mod tests {
         assert!(raw >= 0);
         // SAFETY: pidfd_open returned a new descriptor we own.
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
-        // Reading from a pipe's write end fails (EBADF): a sync-pipe read error.
-        let (_r, w) = sys::pipe().unwrap();
-        let err = finish_start(Process { pid, pidfd, io: ContainerIo::default() }, w).unwrap_err();
-        assert!(err.to_string().contains("sync pipe"), "{err}");
+        Process { pid, pidfd, io: ContainerIo::default() }
+    }
+
+    /// Assert `pid` was already reaped; kill and reap it first if not.
+    fn assert_reaped(pid: i32) {
         let mut status = 0;
         // SAFETY: waitpid on our own child; WNOHANG never blocks.
         let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if r == 0 {
-            // SAFETY: clean up the still-running child before failing.
+        if r != -1 {
+            // SAFETY: clean up the still-running (or unreaped) child before failing.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
                 libc::waitpid(pid, &mut status, 0);
             }
-            panic!("child left running after a finish_start error");
+            panic!("child {pid} not reaped after a finish_start error (waitpid returned {r})");
         }
-        assert_eq!(r, -1, "child must already be reaped");
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn finish_start_error_kills_and_reaps_the_child() {
+        let child = paused_child();
+        let pid = child.pid;
+        // Reading from a pipe's write end fails (EBADF): a sync-pipe read error.
+        let (_r, w) = sys::pipe().unwrap();
+        let err = finish_start(child, w, None).unwrap_err();
+        assert!(err.to_string().contains("sync pipe"), "{err}");
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn read_to_eof_reads_until_eof_within_the_deadline() {
+        let (r, w) = sys::pipe().unwrap();
+        sys::write(w.as_fd(), b"verdict").unwrap();
+        drop(w);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_to_eof(r.as_fd(), Some(deadline)).unwrap(), b"verdict");
+    }
+
+    #[test]
+    fn read_to_eof_times_out_on_a_pipe_that_is_never_written() {
+        let (r, _w) = sys::pipe().unwrap();
+        let started = Instant::now();
+        let err = read_to_eof(r.as_fd(), Some(started + Duration::from_millis(200))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5), "{took:?}");
+        // An expired deadline fails without reading, even if data is ready.
+        let (r, w) = sys::pipe().unwrap();
+        sys::write(w.as_fd(), b"late").unwrap();
+        assert_eq!(read_to_eof(r.as_fd(), Some(Instant::now())).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn finish_start_timeout_kills_and_reaps_a_stopped_child() {
+        let child = paused_child();
+        let pid = child.pid;
+        // A stopped child never closes its end of the sync pipe (we hold `_w` open).
+        child.signal(libc::SIGSTOP).unwrap();
+        let (r, _w) = sys::pipe().unwrap();
+        let started = Instant::now();
+        let err = finish_start(child, r, Some(Duration::from_millis(200))).unwrap_err();
+        assert!(err.to_string().contains("sync pipe") && err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_reaped(pid);
     }
 }

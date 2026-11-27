@@ -946,9 +946,11 @@ name = "rsd-shim"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rsd-image",
  "rsd-runtime",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
