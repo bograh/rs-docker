@@ -15,6 +15,7 @@ use rsd_runtime::proto::{self, ExitStatus, Request, Response, ShimState, StartRe
 use rsd_runtime::spec::RuntimeSpec;
 use rsd_runtime::{IoContext, Result, RuntimeError, overlay, sys};
 
+use crate::log::LogFile;
 use crate::os;
 
 /// After the container exits, keep draining its output for at most this long.
@@ -22,6 +23,10 @@ const DRAIN_GRACE: Duration = Duration::from_millis(2000);
 const BUF_SIZE: usize = 32 * 1024;
 /// Longest a control-socket reply may block before the connection is dropped.
 const CONN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Control connections (including parked `Wait`s) served at once; more are closed.
+const MAX_CONNS: usize = 64;
+/// After an accept error such as EMFILE, stop polling the listener for this long.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const POLLIN: i16 = libc::POLLIN;
 const POLLOUT: i16 = libc::POLLOUT;
 
@@ -138,38 +143,51 @@ enum Token {
     InitIn,
     Conn(usize),
     Attach(usize),
+    Waiter(usize),
 }
 
 pub struct Shim {
     spec: RuntimeSpec,
     listener: UnixListener,
     sigfd: OwnedFd,
-    log: File,
+    log: LogFile<File>,
     init: Process,
     pipes: Pipes,
     started_at: u64,
     exit: Option<ExitStatus>,
     exited_at: Option<Instant>,
     conns: Vec<Option<Conn>>,
-    waiters: Vec<UnixStream>,
+    /// Parked `Wait` connections, answered in `finish`.
+    waiters: Vec<Option<UnixStream>>,
     attached: Vec<Option<Client>>,
     buf: Vec<u8>,
+    /// The listener is not polled until then (after an accept error).
+    accept_paused_until: Option<Instant>,
+    /// An accept error was reported and no accept has succeeded since.
+    accept_failing: bool,
 }
 
 impl Shim {
-    /// Open the log, bind `shim.sock`, and start the container.
+    /// Open the log, bind `shim.sock`, and start the container. If anything fails after
+    /// the container was spawned, it is killed and reaped before the error is returned.
     pub fn start(spec: RuntimeSpec) -> Result<Self> {
-        let log = os::open_log(&spec.log_path()).ctx("open container log")?;
+        let log = LogFile::open(&spec.log_path()).ctx("open container log")?;
         let sock_path = spec.socket_path();
         let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).ctx(format!("bind {}", sock_path.display()))?;
+        let listener = os::bind_private(&sock_path).ctx(format!("bind {}", sock_path.display()))?;
         let started = (|| -> Result<(OwnedFd, Process, Pipes)> {
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).ctx("chmod shim.sock")?;
             listener.set_nonblocking(true).ctx("set listener non-blocking")?;
             let sigfd = os::sigchld_fd().ctx("signalfd")?;
             let mut init = process::spawn(&spec)?;
-            let pipes = Pipes::new(mem::take(&mut init.io), spec.process.stdin).ctx("configure container stdio")?;
-            Ok((sigfd, init, pipes))
+            match Pipes::new(mem::take(&mut init.io), spec.process.stdin) {
+                Ok(pipes) => Ok((sigfd, init, pipes)),
+                Err(e) => {
+                    let _ = init.signal(libc::SIGKILL);
+                    let _ = init.wait();
+                    Err(e).ctx("configure container stdio")
+                }
+            }
         })();
         let (sigfd, init, pipes) = match started {
             Ok(v) => v,
@@ -178,7 +196,18 @@ impl Shim {
                 return Err(e);
             }
         };
-        Ok(Self {
+        Ok(Self::from_parts(spec, listener, sigfd, log, init, pipes))
+    }
+
+    fn from_parts(
+        spec: RuntimeSpec,
+        listener: UnixListener,
+        sigfd: OwnedFd,
+        log: LogFile<File>,
+        init: Process,
+        pipes: Pipes,
+    ) -> Self {
+        Self {
             spec,
             listener,
             sigfd,
@@ -192,7 +221,9 @@ impl Shim {
             waiters: Vec::new(),
             attached: Vec::new(),
             buf: vec![0; BUF_SIZE],
-        })
+            accept_paused_until: None,
+            accept_failing: false,
+        }
     }
 
     pub fn start_reply(&self) -> StartReply {
@@ -203,10 +234,14 @@ impl Shim {
     /// `exit.json`, clean up and answer waiters. Returns the shim's exit code.
     pub fn run(mut self) -> i32 {
         while !self.finished() {
+            if self.accept_paused_until.is_some_and(|t| t <= Instant::now()) {
+                self.accept_paused_until = None;
+            }
             let (mut fds, tokens) = self.poll_set();
-            let timeout = if self.exit.is_some() { 100 } else { -1 };
-            if let Err(e) = sys::poll(&mut fds, timeout) {
-                eprintln!("rsd-shim: poll: {e}");
+            if let Err(e) = sys::poll(&mut fds, self.poll_timeout()) {
+                // The loop cannot go on: stop the container and record its real status.
+                eprintln!("rsd-shim: poll: {e}; killing the container");
+                self.kill_and_reap();
                 break;
             }
             let ready: Vec<(Token, i16)> =
@@ -216,8 +251,20 @@ impl Shim {
             }
             self.conns.retain(Option::is_some);
             self.attached.retain(Option::is_some);
+            self.waiters.retain(Option::is_some);
         }
         self.finish()
+    }
+
+    /// Milliseconds for poll(): wake periodically while draining after exit, and when the
+    /// listener pause ends.
+    fn poll_timeout(&self) -> libc::c_int {
+        let mut timeout: libc::c_int = if self.exit.is_some() { 100 } else { -1 };
+        if let Some(until) = self.accept_paused_until {
+            let ms = until.saturating_duration_since(Instant::now()).as_millis().min(1000) as libc::c_int + 1;
+            timeout = if timeout < 0 { ms } else { timeout.min(ms) };
+        }
+        timeout
     }
 
     fn finished(&self) -> bool {
@@ -233,7 +280,9 @@ impl Shim {
             tokens.push(token);
         };
         add(self.sigfd.as_raw_fd(), POLLIN, Token::Signal);
-        add(self.listener.as_raw_fd(), POLLIN, Token::Listener);
+        if self.accept_paused_until.is_none() {
+            add(self.listener.as_raw_fd(), POLLIN, Token::Listener);
+        }
         if self.exit.is_none() {
             add(self.init.pidfd.as_raw_fd(), POLLIN, Token::InitPidfd);
         }
@@ -259,6 +308,12 @@ impl Shim {
                 add(c.sock.as_raw_fd(), events, Token::Attach(i));
             }
         }
+        // Parked waiters: events = 0 reports only hang-ups, so they can be pruned.
+        for (i, w) in self.waiters.iter().enumerate() {
+            if let Some(w) = w {
+                add(w.as_raw_fd(), 0, Token::Waiter(i));
+            }
+        }
         (fds, tokens)
     }
 
@@ -271,6 +326,11 @@ impl Shim {
             Token::InitIn => self.pipes.flush_input(),
             Token::Conn(i) => self.read_conn(i),
             Token::Attach(i) => self.read_attach(i, revents),
+            Token::Waiter(i) => {
+                if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    self.waiters[i] = None;
+                }
+            }
         }
     }
 
@@ -300,19 +360,61 @@ impl Shim {
                 (255, None)
             }
         };
+        self.record_exit(status);
+    }
+
+    /// SIGKILL the container (if still running) and block until it is reaped.
+    fn kill_and_reap(&mut self) {
+        if self.exit.is_some() {
+            return;
+        }
+        let _ = self.init.signal(libc::SIGKILL);
+        let status = match self.init.wait() {
+            Ok(ws) => (ws.code, ws.signal),
+            Err(e) => {
+                eprintln!("rsd-shim: wait for container: {e}");
+                (255, None)
+            }
+        };
+        self.record_exit(status);
+    }
+
+    /// Record the exit; the OOM counter is read now, before `finish` removes the cgroup.
+    fn record_exit(&mut self, (code, signal): (i32, Option<i32>)) {
         let oom = Cgroup::open(&self.spec.cgroup).oom_killed();
-        self.exit = Some(ExitStatus::new(status.0, status.1, oom, logfmt::now_nanos()));
+        self.exit = Some(ExitStatus::new(code, signal, oom, logfmt::now_nanos()));
         self.exited_at = Some(Instant::now());
     }
 
     fn accept(&mut self) {
-        while let Ok((sock, _)) = self.listener.accept() {
-            // Accepted sockets are blocking (as `send_frame` requires); bound each reply
-            // write so a client that never reads cannot stall the loop.
-            if sock.set_write_timeout(Some(CONN_WRITE_TIMEOUT)).is_err() {
-                continue;
+        loop {
+            match self.listener.accept() {
+                Ok((sock, _)) => {
+                    self.accept_failing = false;
+                    let open = self.conns.iter().flatten().count() + self.waiters.iter().flatten().count();
+                    if open >= MAX_CONNS {
+                        continue; // dropping `sock` closes it
+                    }
+                    // Accepted sockets are blocking (as `send_frame` requires); bound each
+                    // reply write so a client that never reads cannot stall the loop.
+                    if sock.set_write_timeout(Some(CONN_WRITE_TIMEOUT)).is_err() {
+                        continue;
+                    }
+                    self.conns.push(Some(Conn { sock, buf: Vec::new() }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
+                Err(e) => {
+                    // E.g. EMFILE: the connection stays queued, so polling the listener
+                    // again right away would spin.
+                    if !self.accept_failing {
+                        eprintln!("rsd-shim: accept: {e}");
+                        self.accept_failing = true;
+                    }
+                    self.accept_paused_until = Some(Instant::now() + ACCEPT_BACKOFF);
+                    return;
+                }
             }
-            self.conns.push(Some(Conn { sock, buf: Vec::new() }));
         }
     }
 
@@ -324,8 +426,9 @@ impl Shim {
             Ok(n) => {
                 let mut rec = Vec::with_capacity(n + logfmt::HEADER_LEN);
                 logfmt::encode(stream, logfmt::now_nanos(), &self.buf[..n], &mut rec);
-                if let Err(e) = self.log.write_all(&rec) {
-                    eprintln!("rsd-shim: write log: {e}");
+                // A record that cannot be written in full is dropped (and rolled back).
+                if let Some(e) = self.log.append(&rec) {
+                    eprintln!("rsd-shim: write container log: {e}");
                 }
                 for slot in self.attached.iter_mut() {
                     if slot.as_ref().is_some_and(|c| !c.send(&rec)) {
@@ -366,7 +469,7 @@ impl Shim {
             // can rely on both.
             if req == Request::Wait {
                 if let Some(c) = self.conns[i].take() {
-                    self.waiters.push(c.sock);
+                    self.waiters.push(Some(c.sock));
                 }
                 return;
             }
@@ -453,7 +556,7 @@ impl Shim {
         if let Err(e) = proto::write_exit_file(&self.spec.exit_path(), &exit) {
             eprintln!("rsd-shim: write exit.json: {e}");
         }
-        let _ = self.log.sync_all();
+        let _ = self.log.sync();
         if self.spec.cleanup.remove_cgroup
             && let Err(e) = Cgroup::open(&self.spec.cgroup).remove()
         {
@@ -466,7 +569,7 @@ impl Shim {
         }
         let _ = fs::remove_file(self.spec.socket_path());
         if let Ok(frame) = proto::encode_frame(&Response::Exited { exit: exit.clone() }) {
-            for w in &self.waiters {
+            for w in self.waiters.iter().flatten() {
                 let _ = proto::send_frame(w.as_fd(), &frame, &[]);
             }
         }
@@ -483,4 +586,87 @@ fn resize(fd: Option<&OwnedFd>, rows: u16, cols: u16) -> Result<Response> {
     let fd = fd.ok_or_else(|| RuntimeError::InvalidRequest("process has no tty".into()))?;
     sys::set_winsize(fd.as_fd(), rows, cols).ctx("resize tty")?;
     Ok(Response::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use rsd_runtime::spec::{Cleanup, NetworkMode, ProcessSpec};
+
+    use super::*;
+
+    /// A shim around this test process itself (never signalled), with no container stdio.
+    fn shim(dir: &Path) -> Shim {
+        let spec = RuntimeSpec {
+            id: "unit".into(),
+            state_dir: dir.to_path_buf(),
+            rootfs: dir.join("merged"),
+            cgroup: dir.join("no-cgroup"),
+            hostname: "unit".into(),
+            process: ProcessSpec {
+                args: vec!["true".into()],
+                env: Vec::new(),
+                cwd: "/".into(),
+                user: String::new(),
+                tty: false,
+                stdin: false,
+            },
+            mounts: Vec::new(),
+            network: NetworkMode::Host,
+            cleanup: Cleanup { unmount_rootfs: false, remove_cgroup: false },
+        };
+        let listener = os::bind_private(&spec.socket_path()).unwrap();
+        let log = LogFile::open(&spec.log_path()).unwrap();
+        let (sigfd, _) = sys::pipe().unwrap();
+        // SAFETY: getpid has no preconditions.
+        let pidfd = sys::pidfd_open(unsafe { libc::getpid() }).unwrap();
+        let init = Process { pid: std::process::id() as i32, pidfd, io: ContainerIo::default() };
+        let pipes = Pipes::new(ContainerIo::default(), false).unwrap();
+        Shim::from_parts(spec, listener, sigfd, log, init, pipes)
+    }
+
+    fn error_message(resp: Response) -> String {
+        match resp {
+            Response::Error { message, .. } => message,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requests_after_exit_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = shim(dir.path());
+        s.exit = Some(ExitStatus::new(0, None, false, 1));
+        let (resp, fds) = s.handle(Request::Kill { signal: libc::SIGKILL });
+        assert_eq!((error_message(resp), fds.len()), ("container is not running".to_string(), 0));
+        let (resp, fds) = s.handle(Request::Attach);
+        assert_eq!((error_message(resp), fds.len()), ("container is not running".to_string(), 0));
+        let Response::State { state } = s.handle(Request::State).0 else { panic!() };
+        assert_eq!(state.exit, s.exit);
+    }
+
+    #[test]
+    fn resize_without_tty_and_exec_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = shim(dir.path());
+        assert!(error_message(s.handle(Request::Resize { rows: 24, cols: 80 }).0).contains("no tty"));
+        let exec = rsd_runtime::ExecSpec {
+            args: vec!["true".into()],
+            env: Vec::new(),
+            cwd: None,
+            user: None,
+            tty: false,
+            stdin: false,
+        };
+        assert!(error_message(s.handle(Request::Exec { spec: exec }).0).contains("exec"));
+    }
+
+    #[test]
+    fn control_socket_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shim(dir.path());
+        let mode = fs::metadata(s.spec.socket_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "bound with umask 077: {mode:o}");
+    }
 }

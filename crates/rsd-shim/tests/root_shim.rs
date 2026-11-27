@@ -3,6 +3,7 @@ mod support;
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::thread;
@@ -35,6 +36,10 @@ fn state_kill_and_pid1_signal_semantics() {
     let (resp, _) = c.request(Request::State);
     let Response::State { state } = resp else { panic!("{resp:?}") };
     assert_eq!((state.pid, state.shim_pid, state.exit), (c.pid, c.shim_pid, None));
+    let mode = fs::metadata(c.spec.socket_path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "shim.sock mode {mode:o}");
+    let resp = c.request(Request::Resize { rows: 24, cols: 80 }).0;
+    assert!(matches!(resp, Response::Error { .. }), "resize without a tty: {resp:?}");
 
     // PID 1 ignores signals it has no handler for, so SIGTERM does not stop `sleep`.
     assert_eq!(c.request(Request::Kill { signal: libc::SIGTERM }).0, Response::Ok);
@@ -153,12 +158,70 @@ fn attach_streams_output_and_forwards_stdin() {
 }
 
 #[test]
-fn attach_after_exit_is_refused() {
-    let c = start(&["sh", "-c", "exit 0"], Limits::default(), |_| {});
-    c.wait();
-    // The shim is gone once Wait returned, so connecting fails or Attach is refused.
-    if let Ok(mut client) = ShimClient::connect(&c.spec.socket_path()) {
-        let r = client.request(&Request::Attach);
-        assert!(!matches!(r, Ok((Response::Attached, _))));
+fn attached_client_gets_the_exit_record_at_exit() {
+    let c = start(&["sh", "-c", "read x; echo \"got $x\"; exit 4"], Limits::default(), |s| s.process.stdin = true);
+    let (resp, mut fds) = c.request(Request::Attach);
+    assert_eq!(resp, Response::Attached);
+    let fd = fds.remove(0);
+    // Stdin stays open: the container exits on its own and the Exit record ends the stream.
+    let mut sock = UnixStream::from(fd.try_clone().unwrap());
+    sock.write_all(b"hi\n").unwrap();
+    let (out, err, code) = read_stream(fd);
+    assert_eq!((out.as_str(), err.as_str(), code), ("got hi\n", "", Some(4)));
+    assert_eq!(c.wait().code, 4);
+}
+
+#[test]
+fn unwritable_shim_log_still_replies_promptly() {
+    let base = tempfile::tempdir().unwrap();
+    let id = rsd_runtime::testing::unique_id("shimlog");
+    let spec = rsd_runtime::testing::prepare(base.path(), &id, &["sh", "-c", "echo ok; sleep 30"], &Limits::default())
+        .unwrap();
+    // A directory where shim.log should be: the shim cannot open its stderr log.
+    fs::create_dir_all(spec.shim_log_path()).unwrap();
+    let t = Instant::now();
+    let reply = proto::launch_shim(shim_bin(), &spec);
+    let elapsed = t.elapsed();
+    let Ok(StartReply::Started { pid, shim_pid, .. }) = reply else {
+        rsd_runtime::testing::teardown(&spec);
+        panic!("{reply:?}");
+    };
+    let c = Ctr::adopt(base, spec, pid, shim_pid);
+    // The reply must not wait for the container to exit (the launcher's pipe is closed).
+    assert!(elapsed < Duration::from_secs(5), "launch took {elapsed:?}");
+    let Response::State { state } = c.request(Request::State).0 else { panic!() };
+    assert_eq!(state.exit, None);
+    c.request(Request::Kill { signal: libc::SIGKILL });
+    assert_eq!(c.wait().signal, Some(libc::SIGKILL));
+    assert_eq!(c.output(Stream::Stdout), "ok\n");
+}
+
+#[test]
+fn control_connections_are_capped_and_hung_up_waiters_pruned() {
+    let c = start(&["sleep", "30"], Limits::default(), |_| {});
+    let wait = proto::encode_frame(&Request::Wait).unwrap();
+    let parked: Vec<UnixStream> = (0..64)
+        .map(|_| {
+            let mut s = UnixStream::connect(c.spec.socket_path()).unwrap();
+            s.write_all(&wait).unwrap();
+            s
+        })
+        .collect();
+    let mut extra = ShimClient::connect(&c.spec.socket_path()).unwrap();
+    extra.set_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(extra.request(&Request::State).is_err(), "connection beyond the cap is refused");
+
+    drop(parked);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut client = ShimClient::connect(&c.spec.socket_path()).unwrap();
+        client.set_timeout(Some(Duration::from_secs(5))).unwrap();
+        if let Ok((Response::State { .. }, _)) = client.request(&Request::State) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "hung-up waiters were not pruned");
+        thread::sleep(Duration::from_millis(50));
     }
+    c.request(Request::Kill { signal: libc::SIGKILL });
+    c.wait();
 }

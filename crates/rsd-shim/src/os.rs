@@ -4,6 +4,7 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::ptr;
 
@@ -33,14 +34,40 @@ pub fn detach() -> io::Result<()> {
     std::env::set_current_dir("/")
 }
 
-/// Point stdin/stdout at /dev/null (closing the launcher's pipe, which is how it learns the
-/// reply is complete) and stderr at `stderr_path`.
-pub fn redirect_stdio(stderr_path: &Path) -> io::Result<()> {
-    let null = OpenOptions::new().read(true).write(true).open("/dev/null")?;
-    let log = OpenOptions::new().create(true).append(true).mode(0o640).open(stderr_path)?;
-    sys::dup_onto(null.as_raw_fd(), 0)?;
-    sys::dup_onto(null.as_raw_fd(), 1)?;
-    sys::dup_onto(log.as_raw_fd(), 2)
+/// Open /dev/null for `redirect_stdio`. Done before the start reply, so that failing to
+/// open it can still be reported to the launcher.
+pub fn open_null() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("/dev/null")
+}
+
+/// Point stdin/stdout at `null` (closing the launcher's pipe, which is how it learns the
+/// reply is complete) and stderr at `stderr_path`. Stdin/stdout are always detached from the
+/// launcher, even if a dup fails (the descriptor is then closed); if the stderr log cannot be
+/// opened, stderr goes to `null` and the error is returned.
+pub fn redirect_stdio(null: &File, stderr_path: &Path) -> io::Result<()> {
+    for fd in [0, 1] {
+        if sys::dup_onto(null.as_raw_fd(), fd).is_err() {
+            // SAFETY: closing our own stdin/stdout; nothing else holds them as owned fds.
+            unsafe { libc::close(fd) };
+        }
+    }
+    match OpenOptions::new().create(true).append(true).mode(0o640).open(stderr_path) {
+        Ok(log) => sys::dup_onto(log.as_raw_fd(), 2),
+        Err(e) => {
+            let _ = sys::dup_onto(null.as_raw_fd(), 2);
+            Err(e)
+        }
+    }
+}
+
+/// Bind a unix socket with umask 077, so it is never accessible to others, even briefly.
+pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    // SAFETY: umask only swaps this (single-threaded) process's file-creation mask.
+    let old = unsafe { libc::umask(0o077) };
+    let res = UnixListener::bind(path);
+    // SAFETY: as above; restores the previous mask.
+    unsafe { libc::umask(old) };
+    res
 }
 
 /// Block SIGCHLD and return a non-blocking signalfd for it.
@@ -82,12 +109,4 @@ pub fn reap(pid: i32) {
     let mut status = 0;
     // SAFETY: waitpid writes the status integer we own.
     unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-}
-
-/// Open the container log for appending.
-pub fn open_log(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    OpenOptions::new().create(true).append(true).mode(0o640).open(path)
 }

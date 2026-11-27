@@ -1,6 +1,7 @@
 //! rsd-shim: one per container. Reads a `RuntimeSpec` (JSON) on stdin, detaches, starts the
 //! container, prints one `StartReply` line on stdout, then serves `shim.sock` and writes
 //! the container's log until it exits. Single-threaded, no async runtime.
+mod log;
 mod os;
 mod shim;
 
@@ -30,12 +31,21 @@ fn run() -> i32 {
         reply(&StartReply::Failed { error: format!("detach: {e}"), setup: None });
         return 1;
     }
+    let null = match os::open_null() {
+        Ok(f) => f,
+        Err(e) => {
+            reply(&StartReply::Failed { error: format!("open /dev/null: {e}"), setup: None });
+            return 1;
+        }
+    };
     match shim::Shim::start(spec.clone()) {
         Ok(shim) => {
             reply(&shim.start_reply());
-            if let Err(e) = os::redirect_stdio(&spec.shim_log_path()) {
-                eprintln!("rsd-shim: redirect stdio: {e}");
+            // Never fails to release the launcher's stdout; only the stderr log is optional.
+            if let Err(e) = os::redirect_stdio(&null, &spec.shim_log_path()) {
+                eprintln!("rsd-shim: open {}: {e}", spec.shim_log_path().display());
             }
+            drop(null);
             shim.run()
         }
         Err(e) => {
