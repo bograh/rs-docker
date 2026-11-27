@@ -3,6 +3,7 @@
 //! Has no async runtime and no daemon knowledge; `rsd-shim` and `rsdd` both build on it.
 pub mod error;
 pub mod logfmt;
+pub mod proto;
 pub mod spec;
 
 pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
