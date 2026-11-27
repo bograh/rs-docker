@@ -141,6 +141,26 @@ async fn blob_larger_than_declared_size_is_rejected() {
 }
 
 #[tokio::test]
+async fn huge_manifest_is_rejected_at_cap() {
+    let (res, store, dir, fx) = pull_with(Mode::HugeManifest).await;
+    match &res {
+        Err(ImageError::Registry(msg)) => assert!(msg.contains("exceeds 4194304 bytes"), "{msg}"),
+        other => panic!("expected body-cap Registry error, got {other:?}"),
+    }
+    assert_failed_cleanly(&store, &dir, &fx);
+}
+
+#[tokio::test]
+async fn missing_blob_is_registry_error_not_image_not_found() {
+    let (res, store, dir, fx) = pull_with(Mode::MissingBlob).await;
+    match &res {
+        Err(ImageError::Registry(msg)) => assert!(msg.contains("not found in test/app"), "{msg}"),
+        other => panic!("expected blob-404 Registry error, got {other:?}"),
+    }
+    assert_failed_cleanly(&store, &dir, &fx);
+}
+
+#[tokio::test]
 async fn no_manifest_for_platform() {
     let fx = support::serve(Mode::Ok).await;
     let dir = tempfile::tempdir().unwrap();

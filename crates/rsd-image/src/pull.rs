@@ -2,7 +2,9 @@
 //! HTTP → sha256 → decompress → untar into staging → atomic commit.
 use std::io::{self, Read};
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -16,7 +18,7 @@ use crate::error::{ImageError, Result};
 use crate::oci::{self, Descriptor, ImageConfigFile, ImageManifest, Manifest};
 use crate::platform::Platform;
 use crate::reference::Reference;
-use crate::registry::RegistryClient;
+use crate::registry::{RegistryClient, read_capped};
 use crate::store::{ImageRecord, LayerMeta, Store};
 use crate::unpack::{self, UnpackOptions, WhiteoutKind};
 
@@ -24,6 +26,10 @@ use crate::unpack::{self, UnpackOptions, WhiteoutKind};
 const PROGRESS_STEP: u64 = 512 * 1024;
 /// Chunks buffered between the downloader and the unpack thread.
 const PIPE_DEPTH: usize = 8;
+/// Largest image config blob accepted.
+const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+/// A layer download fails if the registry sends nothing for this long.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type ProgressTx = mpsc::UnboundedSender<PullProgress>;
 
@@ -61,7 +67,14 @@ impl Puller {
     pub async fn pull(&self, reference: &Reference, progress: &ProgressTx) -> Result<ImageRecord> {
         let (manifest_bytes, manifest_digest, manifest) = self.resolve_manifest(reference).await?;
 
-        let cfg_bytes = self.client.fetch_blob(reference, &manifest.config.digest).await?.bytes().await?;
+        let cfg_size = manifest.config.size;
+        if cfg_size > MAX_CONFIG_BYTES {
+            return Err(ImageError::Registry(format!(
+                "config blob declares {cfg_size} bytes, more than the {MAX_CONFIG_BYTES} byte limit"
+            )));
+        }
+        let cfg_resp = self.client.fetch_blob(reference, &manifest.config.digest).await?;
+        let cfg_bytes = read_capped(cfg_resp, cfg_size).await?;
         verify(&manifest.config.digest, &Digest::of(&cfg_bytes))?;
         let config: ImageConfigFile = serde_json::from_slice(&cfg_bytes)?;
         let diff_ids = &config.rootfs.diff_ids;
@@ -157,7 +170,11 @@ impl Puller {
             let mut hasher = Hasher::new();
             let (mut current, mut reported) = (0u64, 0u64);
             let mut forwarding = true;
-            while let Some(chunk) = body.next().await {
+            loop {
+                let next = tokio::time::timeout(IDLE_TIMEOUT, body.next()).await.map_err(|_| {
+                    ImageError::Registry(format!("registry stalled: no data for {}s", IDLE_TIMEOUT.as_secs()))
+                })?;
+                let Some(chunk) = next else { break };
                 let chunk = chunk?;
                 hasher.update(&chunk);
                 current += chunk.len() as u64;
@@ -184,17 +201,36 @@ impl Puller {
         };
         let downloaded = download.await;
         drop(tx); // EOF for the unpack thread; must happen before awaiting it
-        let unpacked = unpack_task.await;
+        let (staging, unpacked) = match unpack_task.await.map_err(io::Error::other).and_then(|r| r) {
+            Ok((tmp, diff_id, size)) => {
+                let staged = tmp.path().join("diff");
+                (Some(tmp), Ok((staged, diff_id, size)))
+            }
+            Err(e) => (None, Err(e)),
+        };
+        let committed = self.verify_and_commit(job, downloaded, unpacked);
+        // After a failed verification the staging dir holds a whole unpacked layer: delete it
+        // off the async runtime.
+        if let Some(tmp) = staging {
+            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+        }
+        let meta = committed?;
+        let _ = progress.send(PullProgress::LayerDone { digest: label });
+        Ok(meta)
+    }
 
+    fn verify_and_commit(
+        &self,
+        job: LayerJob,
+        downloaded: Result<Digest>,
+        unpacked: io::Result<(PathBuf, Digest, u64)>,
+    ) -> Result<LayerMeta> {
         // Precedence: download error, compressed digest, unpack error, diff_id.
         verify(&job.desc.digest, &downloaded?)?;
-        let (tmp, diff_id, size) = unpacked.map_err(io::Error::other)??;
+        let (staged, diff_id, size) = unpacked?;
         verify(&job.diff_id, &diff_id)?;
-
         let meta = LayerMeta { chain_id: job.chain_id, diff_id, parent: job.parent, size };
-        self.store.commit_layer(&tmp.path().join("diff"), &meta)?;
-        drop(tmp);
-        let _ = progress.send(PullProgress::LayerDone { digest: label });
+        self.store.commit_layer(&staged, &meta)?;
         Ok(meta)
     }
 }

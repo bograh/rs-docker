@@ -80,7 +80,14 @@ pub enum Mode {
     WrongDiffId,
     /// The manifest declares the second layer one byte smaller than the served blob.
     Oversized,
+    /// Tag `v1` serves a manifest body larger than the client's 4 MiB cap.
+    HugeManifest,
+    /// The second layer blob is listed in the manifest but the registry returns 404 for it.
+    MissingBlob,
 }
+
+/// Larger than the client's manifest cap (4 MiB).
+pub const HUGE_MANIFEST_BYTES: usize = 4 * 1024 * 1024 + 1;
 
 pub async fn serve(mode: Mode) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -146,16 +153,27 @@ pub async fn serve(mode: Mode) -> Fixture {
     });
 
     let mut objects = HashMap::new();
+    let tag_body = if mode == Mode::HugeManifest {
+        // Valid JSON prefix padded with whitespace; never parsed if the cap works.
+        let mut b = serde_json::to_vec(&index).unwrap();
+        b.resize(HUGE_MANIFEST_BYTES, b' ');
+        b
+    } else {
+        serde_json::to_vec(&index).unwrap()
+    };
     objects.insert(
         "test/app/manifests/v1".to_string(),
-        ("application/vnd.oci.image.index.v1+json".to_string(), serde_json::to_vec(&index).unwrap()),
+        ("application/vnd.oci.image.index.v1+json".to_string(), tag_body),
     );
     objects.insert(
         format!("test/app/manifests/{manifest_digest}"),
         ("application/vnd.oci.image.manifest.v1+json".to_string(), manifest_bytes),
     );
     objects.insert(format!("test/app/blobs/{config_digest}"), ("application/octet-stream".to_string(), config_bytes));
-    for (body, d) in served.into_iter().zip(&layer_digests) {
+    for (i, (body, d)) in served.into_iter().zip(&layer_digests).enumerate() {
+        if mode == Mode::MissingBlob && i == 1 {
+            continue;
+        }
         objects.insert(format!("test/app/blobs/{d}"), ("application/octet-stream".to_string(), body));
     }
 

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -54,9 +55,18 @@ impl Store {
     ///
     /// Must not be called while another pull is using the same root: its in-flight staging
     /// directories would be deleted from under it.
+    ///
+    /// The root, `layers/` and `tmp/` are forced to mode 0700: unpacked layers hold setuid
+    /// binaries and private files that must not be reachable by other local users.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        for d in ["blobs/sha256", "layers", "images", "tmp"] {
+        if let Some(parent) = root.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        private_dir(&root)?;
+        private_dir(&root.join("layers"))?;
+        private_dir(&root.join("tmp"))?;
+        for d in ["blobs/sha256", "images"] {
             fs::create_dir_all(root.join(d))?;
         }
         for entry in fs::read_dir(root.join("tmp"))? {
@@ -133,7 +143,12 @@ impl Store {
             fs::remove_dir_all(&layer_root)?;
         }
         fs::create_dir_all(&layer_root)?;
-        fs::rename(staged, layer_root.join("diff"))?;
+        let diff = layer_root.join("diff");
+        fs::rename(staged, &diff)?;
+        // meta.json marks the layer as complete, so the unpacked contents and the rename must
+        // be on disk before it is. syncfs flushes the whole tree in one call.
+        nix::unistd::syncfs(fs::File::open(&diff)?).map_err(io::Error::from)?;
+        fs::File::open(&layer_root)?.sync_all()?;
         write_atomic(&self.layer_meta_path(&meta.chain_id), &serde_json::to_vec_pretty(meta)?)?;
         Ok(())
     }
@@ -253,12 +268,24 @@ fn not_found_or(e: io::Error, what: String) -> ImageError {
     if e.kind() == io::ErrorKind::NotFound { ImageError::NotFound(what) } else { e.into() }
 }
 
+/// Create `path` (non-recursively) with mode 0700, or tighten it to 0700 if it exists.
+fn private_dir(path: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("path has no parent"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
+    // Make the rename itself durable.
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -389,6 +416,21 @@ mod tests {
 
         let s = Store::open(d.path()).unwrap();
         assert_eq!(fs::read_dir(s.root().join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_restricts_root_layers_and_tmp_to_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        // Pre-existing world-readable dirs must be tightened too.
+        fs::create_dir_all(root.join("layers")).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("layers"), fs::Permissions::from_mode(0o755)).unwrap();
+        let s = Store::open(&root).unwrap();
+        for d in ["", "layers", "tmp"] {
+            let mode = fs::metadata(s.root().join(d)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{d:?} has mode {mode:o}");
+        }
     }
 
     #[test]
