@@ -11,9 +11,11 @@ use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -144,7 +146,17 @@ pub fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)
 }
 
 /// Write `frame` to a stream socket, attaching `fds` (SCM_RIGHTS) to its first bytes.
+///
+/// `sock` must be in blocking mode: a partial write on a non-blocking socket cannot be
+/// resumed here. More than `MAX_FDS` descriptors, or descriptors with an empty frame (there
+/// would be no byte to carry them), are rejected with `InvalidInput`.
 pub fn send_frame(sock: BorrowedFd<'_>, frame: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+    if fds.len() > MAX_FDS {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"));
+    }
+    if !fds.is_empty() && frame.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "descriptors need a non-empty frame"));
+    }
     let mut sent = 0;
     if !fds.is_empty() {
         let raw: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
@@ -247,6 +259,8 @@ pub fn recv_with_fds(sock: BorrowedFd<'_>, buf: &mut [u8], fds: &mut Vec<OwnedFd
 pub struct ShimClient {
     sock: UnixStream,
     buf: Vec<u8>,
+    /// Set after any failed request: the stream may be desynchronised, so reconnect.
+    broken: bool,
 }
 
 impl ShimClient {
@@ -256,7 +270,7 @@ impl ShimClient {
     }
 
     pub fn from_stream(sock: UnixStream) -> Self {
-        Self { sock, buf: Vec::new() }
+        Self { sock, buf: Vec::new(), broken: false }
     }
 
     /// Bound each read and write (None = block forever, the default).
@@ -266,7 +280,22 @@ impl ShimClient {
     }
 
     /// Send `req` and wait for its response and any descriptors passed with it.
+    ///
+    /// Any error (I/O, timeout, decode) makes the client unusable; later calls fail fast and
+    /// the caller must reconnect.
     pub fn request(&mut self, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
+        if self.broken {
+            return Err(RuntimeError::Protocol("shim connection is unusable after an earlier error; reconnect".into()));
+        }
+        let res = self.request_inner(req);
+        if res.is_err() {
+            self.broken = true;
+            self.buf.clear();
+        }
+        res
+    }
+
+    fn request_inner(&mut self, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
         let frame = encode_frame(req)?;
         send_frame(self.sock.as_fd(), &frame, &[]).ctx("send request")?;
         let mut fds = Vec::new();
@@ -285,14 +314,24 @@ impl ShimClient {
     }
 }
 
-/// Atomically write `exit.json`.
+/// Atomically write `exit.json` (temp file, fsync, rename, fsync of the directory).
 pub fn write_exit_file(path: &Path, exit: &ExitStatus) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
+    let res = write_exit_tmp(&tmp, path, exit);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(dir)?.sync_all()
+}
+
+fn write_exit_tmp(tmp: &Path, path: &Path, exit: &ExitStatus) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(exit).map_err(io::Error::other)?;
-    let mut f = File::create(&tmp)?;
+    let mut f = File::create(tmp)?;
     f.write_all(&data)?;
     f.sync_all()?;
-    fs::rename(&tmp, path)
+    fs::rename(tmp, path)
 }
 
 /// Read `exit.json`; `None` if it does not exist (the container has not exited).
@@ -304,30 +343,101 @@ pub fn read_exit_file(path: &Path) -> Result<Option<ExitStatus>> {
     }
 }
 
+/// Longest start reply accepted from the shim.
+const MAX_REPLY: u64 = 64 * 1024;
+/// How long `launch_shim` waits for the shim's reply.
+const LAUNCH_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Kills and reaps the child on drop unless disarmed.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn child(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+    fn disarm(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 /// Run the shim binary with `spec` on its stdin and return its start reply. Returns once
 /// the shim has detached and reported; the container keeps running under it.
+///
+/// The shim must close or redirect its stdout before detaching: the reply ends at EOF, and a
+/// container inheriting the pipe would stall the launch until the deadline.
 pub fn launch_shim(shim_bin: &Path, spec: &RuntimeSpec) -> Result<StartReply> {
     launch_shim_with(Command::new(shim_bin), spec)
 }
 
 /// `launch_shim` with a caller-built command (tests substitute a fake shim).
-pub fn launch_shim_with(mut cmd: Command, spec: &RuntimeSpec) -> Result<StartReply> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ctx("spawn shim")?;
+pub fn launch_shim_with(cmd: Command, spec: &RuntimeSpec) -> Result<StartReply> {
+    launch_shim_deadline(cmd, spec, LAUNCH_DEADLINE)
+}
+
+fn launch_shim_deadline(mut cmd: Command, spec: &RuntimeSpec, deadline: Duration) -> Result<StartReply> {
     let json = serde_json::to_vec(spec)?;
-    let mut stdin = child.stdin.take().ok_or_else(|| RuntimeError::Protocol("shim stdin missing".into()))?;
-    stdin.write_all(&json).ctx("write spec to shim")?;
-    drop(stdin);
-    let mut out = Vec::new();
-    let mut stdout = child.stdout.take().ok_or_else(|| RuntimeError::Protocol("shim stdout missing".into()))?;
+    let start = Instant::now();
+    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ctx("spawn shim")?;
+    let mut guard = ChildGuard(Some(child));
+    let (stdin, stdout) = match guard.child() {
+        Some(c) => (c.stdin.take(), c.stdout.take()),
+        None => (None, None),
+    };
+    let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
+        return Err(RuntimeError::Protocol("shim stdio missing".into()));
+    };
+    // The shim may reply and exit without reading its stdin (EPIPE here); its reply wins.
+    // Writing off-thread also keeps a shim that never reads from blocking us.
+    thread::spawn(move || {
+        let _ = stdin.write_all(&json);
+    });
     // EOF arrives once the detached shim closes its copy of stdout after replying.
-    stdout.read_to_end(&mut out).ctx("read shim reply")?;
-    let status = child.wait().ctx("wait for shim launcher")?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let r = stdout.take(MAX_REPLY + 1).read_to_end(&mut out).map(|_| out);
+        let _ = tx.send(r);
+    });
+    let out = match rx.recv_timeout(deadline.saturating_sub(start.elapsed())) {
+        Ok(r) => r.ctx("read shim reply")?,
+        Err(_) => return Err(RuntimeError::Protocol(format!("no start reply from shim within {deadline:?}"))),
+    };
+    if out.len() as u64 > MAX_REPLY {
+        return Err(RuntimeError::Protocol("shim start reply too large".into()));
+    }
     let line = String::from_utf8_lossy(&out);
     let line = line.trim();
     if line.is_empty() {
+        // No reply: the launcher should be exiting; reap it, killing it at the deadline.
+        let status = loop {
+            if let Some(st) = guard.child().map(|c| c.try_wait().ctx("wait for shim launcher")).transpose()?.flatten() {
+                break st;
+            }
+            if start.elapsed() >= deadline {
+                return Err(RuntimeError::Protocol("shim closed stdout without a start reply and did not exit".into()));
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         return Err(RuntimeError::Protocol(format!("shim exited ({status}) without a start reply")));
     }
-    Ok(serde_json::from_str(line)?)
+    let reply = serde_json::from_str(line)?;
+    // A valid reply: never kill the shim (it may be the detached process itself); just reap
+    // the launcher whenever it exits.
+    if let Some(mut child) = guard.disarm() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -427,5 +537,86 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat >/dev/null; exit 3"]);
         assert!(matches!(launch_shim_with(cmd, &spec()), Err(RuntimeError::Protocol(_))));
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn wait_gone(pid: &str) -> bool {
+        for _ in 0..200 {
+            if !alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn launch_prefers_reply_over_epipe_and_leaves_no_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidf = dir.path().join("pid");
+        let mut big = spec();
+        big.hostname = "h".repeat(512 * 1024);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!(r#"echo $$ > {}; echo '{{"result":"failed","error":"boom","setup":null}}'"#, pidf.display()));
+        let reply = launch_shim_with(cmd, &big).unwrap();
+        assert_eq!(reply, StartReply::Failed { error: "boom".into(), setup: None });
+        let pid = fs::read_to_string(&pidf).unwrap();
+        assert!(wait_gone(pid.trim()), "launcher left a zombie");
+    }
+
+    #[test]
+    fn launch_times_out_kills_and_reaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidf = dir.path().join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!("echo $$ > {}; sleep 60 & wait", pidf.display()));
+        let t = Instant::now();
+        let r = launch_shim_deadline(cmd, &spec(), Duration::from_millis(300));
+        assert!(matches!(r, Err(RuntimeError::Protocol(_))));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let pid = fs::read_to_string(&pidf).unwrap();
+        assert!(wait_gone(pid.trim()), "launcher left a zombie");
+    }
+
+    #[test]
+    fn launch_rejects_oversized_reply() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat >/dev/null; head -c 200000 /dev/zero | tr '\\0' a"]);
+        assert!(matches!(launch_shim_with(cmd, &spec()), Err(RuntimeError::Protocol(_))));
+    }
+
+    #[test]
+    fn client_is_poisoned_after_timeout() {
+        let (client_end, server_end) = UnixStream::pair().unwrap();
+        let mut client = ShimClient::from_stream(client_end);
+        client.set_timeout(Some(Duration::from_millis(50))).unwrap();
+        assert!(client.request(&Request::State).is_err());
+        let frame = encode_frame(&Response::Ok).unwrap();
+        send_frame(server_end.as_fd(), &frame, &[]).unwrap();
+        let err = client.request(&Request::State).unwrap_err();
+        assert!(err.to_string().contains("unusable"), "{err}");
+    }
+
+    #[test]
+    fn send_frame_rejects_bad_fd_usage() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let e = send_frame(a.as_fd(), &[], &[b.as_fd()]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let many = vec![b.as_fd(); MAX_FDS + 1];
+        let e = send_frame(a.as_fd(), b"x", &many).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn failed_exit_write_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("exit.json");
+        fs::create_dir(&p).unwrap(); // rename onto a directory fails
+        assert!(write_exit_file(&p, &ExitStatus::new(1, None, false, 1)).is_err());
+        assert!(!dir.path().join("exit.json.tmp").exists());
     }
 }
