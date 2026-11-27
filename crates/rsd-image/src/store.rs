@@ -170,6 +170,11 @@ impl Store {
     }
 
     /// Delete layers and blobs not referenced by any image nor listed in `in_use`.
+    ///
+    /// `in_use` must contain the *complete* chain (every chain ID from bottom to top) of each
+    /// layer stack still needed by containers: overlayfs needs every lower layer, and `gc`
+    /// does not follow `LayerMeta.parent`. Callers (the daemon) pass each container's full
+    /// image `chain_ids`.
     pub fn gc(&self, in_use: &HashSet<Digest>) -> Result<GcReport> {
         let idx = self.load_index()?;
         let mut keep_layers = in_use.clone();
@@ -358,5 +363,21 @@ mod tests {
         assert_eq!(report.bytes_freed, 3 + 5);
         assert!(s.has_layer(&kept) && s.has_layer(&used) && !s.has_layer(&orphan));
         assert!(s.get_blob(&cfg).is_ok());
+    }
+
+    #[test]
+    fn commit_layer_recovers_from_partial_previous_commit() {
+        let (_d, s) = store();
+        let chain = hexd('b');
+        // Simulate a crash between rename and meta write: diff/ exists, meta.json does not.
+        let partial = s.root().join("layers").join(chain.hex()).join("diff");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("stale"), b"old").unwrap();
+        assert!(!s.has_layer(&chain));
+
+        add_layer(&s, &chain, 1);
+        assert!(s.has_layer(&chain));
+        assert_eq!(fs::read(s.layer_dir(&chain).join("f")).unwrap(), b"x");
+        assert!(!s.layer_dir(&chain).join("stale").exists());
     }
 }
