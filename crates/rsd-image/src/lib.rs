@@ -6,12 +6,14 @@ mod error;
 pub mod oci;
 mod platform;
 mod reference;
+mod store;
 
 pub use chain::chain_ids;
 pub use digest::{Digest, Hasher, HashingReader};
 pub use error::{ImageError, Result};
 pub use platform::Platform;
 pub use reference::Reference;
+pub use store::{GcReport, ImageRecord, LayerMeta, Store};
 
 pub mod unpack;
 pub use unpack::{UnpackOptions, WhiteoutKind};
