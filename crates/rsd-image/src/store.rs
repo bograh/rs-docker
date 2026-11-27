@@ -49,10 +49,23 @@ pub struct Store {
 type Index = BTreeMap<String, ImageRecord>;
 
 impl Store {
+    /// Open (creating if needed) the store at `root`, and delete everything left in `tmp/`
+    /// by crashed or cancelled pulls.
+    ///
+    /// Must not be called while another pull is using the same root: its in-flight staging
+    /// directories would be deleted from under it.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         for d in ["blobs/sha256", "layers", "images", "tmp"] {
             fs::create_dir_all(root.join(d))?;
+        }
+        for entry in fs::read_dir(root.join("tmp"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
         }
         Ok(Self { root })
     }
@@ -363,6 +376,19 @@ mod tests {
         assert_eq!(report.bytes_freed, 3 + 5);
         assert!(s.has_layer(&kept) && s.has_layer(&used) && !s.has_layer(&orphan));
         assert!(s.get_blob(&cfg).is_ok());
+    }
+
+    #[test]
+    fn open_clears_stale_tmp_entries() {
+        let (d, s) = store();
+        let stale = s.root().join("tmp/pull-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("x"), b"partial").unwrap();
+        fs::write(s.root().join("tmp/loose-file"), b"y").unwrap();
+        drop(s);
+
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!(fs::read_dir(s.root().join("tmp")).unwrap().count(), 0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use rsd_api::image::PullProgress;
 use rsd_image::{ImageError, Platform, PullOptions, Puller, Reference, RegistryClient, Store, UnpackOptions};
+use support::Mode;
 use tokio::sync::mpsc;
 
 fn puller(store: Arc<Store>, platform: Platform) -> Puller {
@@ -32,7 +33,7 @@ async fn pull_collect(p: &Puller, r: &Reference) -> (Result<rsd_image::ImageReco
 
 #[tokio::test]
 async fn pulls_multi_arch_image_with_token_auth() {
-    let fx = support::serve(false).await;
+    let fx = support::serve(Mode::Ok).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let reference = Reference::parse(&fx.reference("v1")).unwrap();
@@ -54,11 +55,24 @@ async fn pulls_multi_arch_image_with_token_auth() {
     assert!(matches!(events.first(), Some(PullProgress::Resolved { layers: 2, .. })));
     assert!(matches!(events.last(), Some(PullProgress::Done { .. })));
     assert_eq!(events.iter().filter(|e| matches!(e, PullProgress::LayerDone { .. })).count(), 2);
+
+    // Every downloaded layer reports progress, and its last event reaches the full size.
+    let mut last: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    for e in &events {
+        if let PullProgress::LayerDownloading { digest, current, total } = e {
+            last.insert(digest.clone(), (*current, *total));
+        }
+    }
+    assert_eq!(last.len(), 2, "one LayerDownloading stream per layer: {events:?}");
+    for (digest, (current, total)) in last {
+        assert!(total > 0);
+        assert_eq!(current, total, "last progress for {digest} must reach the full size");
+    }
 }
 
 #[tokio::test]
 async fn second_pull_skips_existing_layers() {
-    let fx = support::serve(false).await;
+    let fx = support::serve(Mode::Ok).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let reference = Reference::parse(&fx.reference("v1")).unwrap();
@@ -74,21 +88,61 @@ async fn second_pull_skips_existing_layers() {
 
 #[tokio::test]
 async fn corrupted_layer_fails_and_is_not_committed() {
-    let fx = support::serve(true).await;
+    let fx = support::serve(Mode::CorruptStream).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let reference = Reference::parse(&fx.reference("v1")).unwrap();
 
     let (res, _) = pull_collect(&puller(store.clone(), amd64()), &reference).await;
-    assert!(res.is_err());
-    assert!(!store.has_layer(&fx.chain_ids[1]));
-    assert!(store.list_images().unwrap().is_empty());
+    // The compressed digest is checked before the decode error is surfaced.
+    assert!(matches!(res, Err(ImageError::DigestMismatch { .. })), "{res:?}");
+    assert_failed_cleanly(&store, &dir, &fx);
+}
+
+fn assert_failed_cleanly(store: &Store, dir: &tempfile::TempDir, fx: &support::Fixture) {
+    assert!(!store.has_layer(&fx.chain_ids[1]), "bad layer must not be committed");
+    assert!(store.list_images().unwrap().is_empty(), "no image recorded");
     assert_eq!(std::fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0, "staging cleaned up");
+}
+
+type PullOutcome = (Result<rsd_image::ImageRecord, ImageError>, Arc<Store>, tempfile::TempDir, support::Fixture);
+
+async fn pull_with(mode: Mode) -> PullOutcome {
+    let fx = support::serve(mode).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let reference = Reference::parse(&fx.reference("v1")).unwrap();
+    let (res, _) = pull_collect(&puller(store.clone(), amd64()), &reference).await;
+    (res, store, dir, fx)
+}
+
+#[tokio::test]
+async fn layer_blob_digest_mismatch() {
+    let (res, store, dir, fx) = pull_with(Mode::WrongBlobDigest).await;
+    assert!(matches!(res, Err(ImageError::DigestMismatch { .. })), "{res:?}");
+    assert_failed_cleanly(&store, &dir, &fx);
+}
+
+#[tokio::test]
+async fn diff_id_mismatch() {
+    let (res, store, dir, fx) = pull_with(Mode::WrongDiffId).await;
+    assert!(matches!(res, Err(ImageError::DigestMismatch { .. })), "{res:?}");
+    assert_failed_cleanly(&store, &dir, &fx);
+}
+
+#[tokio::test]
+async fn blob_larger_than_declared_size_is_rejected() {
+    let (res, store, dir, fx) = pull_with(Mode::Oversized).await;
+    match &res {
+        Err(ImageError::Registry(msg)) => assert!(msg.contains("exceeds declared size"), "{msg}"),
+        other => panic!("expected size-cap Registry error, got {other:?}"),
+    }
+    assert_failed_cleanly(&store, &dir, &fx);
 }
 
 #[tokio::test]
 async fn no_manifest_for_platform() {
-    let fx = support::serve(false).await;
+    let fx = support::serve(Mode::Ok).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let reference = Reference::parse(&fx.reference("v1")).unwrap();
@@ -98,7 +152,7 @@ async fn no_manifest_for_platform() {
 
 #[tokio::test]
 async fn unknown_tag_is_not_found() {
-    let fx = support::serve(false).await;
+    let fx = support::serve(Mode::Ok).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let reference = Reference::parse(&fx.reference("nope")).unwrap();

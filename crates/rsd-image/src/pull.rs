@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::{Buf, Bytes};
 use futures::{StreamExt, TryStreamExt, stream};
 use rsd_api::image::PullProgress;
+use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use crate::chain::chain_ids;
@@ -130,43 +131,54 @@ impl Puller {
             return self.store.layer_meta(&job.chain_id);
         }
 
+        // The unpack thread cannot be cancelled, so it owns the staging dir for its whole
+        // life: on error the dir is dropped inside the thread (after it stopped writing), on
+        // success it is handed back and kept alive here until after the commit. If this
+        // future is dropped mid-flight, the thread sees EOF, finishes and drops it itself.
         let tmp = self.store.temp_dir()?;
-        let staged = tmp.path().join("diff");
-        std::fs::create_dir(&staged)?;
-
         let (tx, rx) = mpsc::channel::<Bytes>(PIPE_DEPTH);
         let opts = self.opts.unpack;
-        let target = staged.clone();
-        let unpack_task = tokio::task::spawn_blocking(move || -> io::Result<(Digest, u64)> {
+        let unpack_task = tokio::task::spawn_blocking(move || -> io::Result<(TempDir, Digest, u64)> {
+            let staged = tmp.path().join("diff");
+            std::fs::create_dir(&staged)?;
             let mut tar = HashingReader::new(unpack::decompressed(ChannelReader::new(rx))?);
             let mut on_whiteout = |p: &Path, k: WhiteoutKind| {
                 if opts.overlay_whiteouts { unpack::overlay_whiteout(p, k) } else { Ok(()) }
             };
-            let size = unpack::unpack_layer(&mut tar, &target, &opts, &mut on_whiteout)?;
+            let size = unpack::unpack_layer(&mut tar, &staged, &opts, &mut on_whiteout)?;
             // Hash the tar's trailing padding too, so the digest covers the whole stream.
             io::copy(&mut tar, &mut io::sink())?;
-            Ok((tar.finish(), size))
+            Ok((tmp, tar.finish(), size))
         });
 
+        let total = job.desc.size;
         let download = async {
             let mut body = self.client.fetch_blob(r, &job.desc.digest).await?.bytes_stream();
             let mut hasher = Hasher::new();
             let (mut current, mut reported) = (0u64, 0u64);
+            let mut forwarding = true;
             while let Some(chunk) = body.next().await {
                 let chunk = chunk?;
                 hasher.update(&chunk);
                 current += chunk.len() as u64;
+                if current > total {
+                    return Err(ImageError::Registry(format!(
+                        "blob {} exceeds declared size {}",
+                        job.desc.digest, total
+                    )));
+                }
                 if current - reported >= PROGRESS_STEP {
                     reported = current;
-                    let _ = progress.send(PullProgress::LayerDownloading {
-                        digest: label.clone(),
-                        current,
-                        total: job.desc.size,
-                    });
+                    let _ = progress.send(PullProgress::LayerDownloading { digest: label.clone(), current, total });
                 }
-                if tx.send(chunk).await.is_err() {
-                    break; // unpack thread failed; its error is reported below
+                // If the unpack thread failed, keep hashing the rest of the body so a corrupt
+                // blob is reported as a digest mismatch rather than as a decode error.
+                if forwarding && tx.send(chunk).await.is_err() {
+                    forwarding = false;
                 }
+            }
+            if current != reported {
+                let _ = progress.send(PullProgress::LayerDownloading { digest: label.clone(), current, total });
             }
             Ok::<Digest, ImageError>(hasher.finish())
         };
@@ -174,13 +186,14 @@ impl Puller {
         drop(tx); // EOF for the unpack thread; must happen before awaiting it
         let unpacked = unpack_task.await;
 
-        let compressed_digest = downloaded?;
-        let (diff_id, size) = unpacked.map_err(io::Error::other)??;
-        verify(&job.desc.digest, &compressed_digest)?;
+        // Precedence: download error, compressed digest, unpack error, diff_id.
+        verify(&job.desc.digest, &downloaded?)?;
+        let (tmp, diff_id, size) = unpacked.map_err(io::Error::other)??;
         verify(&job.diff_id, &diff_id)?;
 
         let meta = LayerMeta { chain_id: job.chain_id, diff_id, parent: job.parent, size };
-        self.store.commit_layer(&staged, &meta)?;
+        self.store.commit_layer(&tmp.path().join("diff"), &meta)?;
+        drop(tmp);
         let _ = progress.send(PullProgress::LayerDone { digest: label });
         Ok(meta)
     }

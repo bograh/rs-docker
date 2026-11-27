@@ -52,13 +52,37 @@ pub fn layer_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 pub fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut e = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip_with(data, Compression::fast())
+}
+
+pub fn gzip_best(data: &[u8]) -> Vec<u8> {
+    gzip_with(data, Compression::best())
+}
+
+fn gzip_with(data: &[u8], level: Compression) -> Vec<u8> {
+    let mut e = GzEncoder::new(Vec::new(), level);
     e.write_all(data).unwrap();
     e.finish().unwrap()
 }
 
-/// `corrupt`: serve the second layer blob with its first byte after the gzip header flipped.
-pub async fn serve(corrupt: bool) -> Fixture {
+/// How the fixture misbehaves for the second layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Everything is consistent.
+    Ok,
+    /// Serve the second layer blob with its first byte after the gzip header flipped.
+    CorruptStream,
+    /// Serve a valid gzip of the same tar (`gzip_best`) whose bytes differ from the blob
+    /// the manifest digest describes (`gzip`, i.e. fast): decodes fine, compressed digest
+    /// mismatches.
+    WrongBlobDigest,
+    /// The config lists a wrong diff_id for the second layer; blobs are correct.
+    WrongDiffId,
+    /// The manifest declares the second layer one byte smaller than the served blob.
+    Oversized,
+}
+
+pub async fn serve(mode: Mode) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -67,8 +91,26 @@ pub async fn serve(corrupt: bool) -> Fixture {
         layer_tar(&[("app/hello.txt", b"hello\n")]),
     ];
     let blobs: Vec<Vec<u8>> = tars.iter().map(|t| gzip(t)).collect();
-    let diff_ids: Vec<Digest> = tars.iter().map(|t| Digest::of(t)).collect();
+    let mut diff_ids: Vec<Digest> = tars.iter().map(|t| Digest::of(t)).collect();
+    if mode == Mode::WrongDiffId {
+        diff_ids[1] = Digest::of(b"wrong");
+    }
     let layer_digests: Vec<Digest> = blobs.iter().map(|b| Digest::of(b)).collect();
+    // What is actually served for each layer.
+    let mut served: Vec<Vec<u8>> = blobs.clone();
+    match mode {
+        Mode::CorruptStream => served[1][12] ^= 0xff, // inside the deflate stream, past the 10-byte gzip header
+        Mode::WrongBlobDigest => {
+            served[1] = gzip_best(&tars[1]);
+            assert_ne!(served[1], blobs[1]);
+        }
+        _ => {}
+    }
+    // Declared sizes match what is served, except in `Oversized`.
+    let mut sizes: Vec<usize> = served.iter().map(Vec::len).collect();
+    if mode == Mode::Oversized {
+        sizes[1] -= 1;
+    }
 
     let config = serde_json::json!({
         "architecture": "amd64", "os": "linux", "created": "2026-01-01T00:00:00Z",
@@ -83,9 +125,9 @@ pub async fn serve(corrupt: bool) -> Fixture {
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "config": { "mediaType": "application/vnd.oci.image.config.v1+json",
                     "digest": config_digest.to_string(), "size": config_bytes.len() },
-        "layers": blobs.iter().zip(&layer_digests).map(|(b, d)| serde_json::json!({
+        "layers": sizes.iter().zip(&layer_digests).map(|(n, d)| serde_json::json!({
             "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-            "digest": d.to_string(), "size": b.len() })).collect::<Vec<_>>()
+            "digest": d.to_string(), "size": n })).collect::<Vec<_>>()
     });
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let manifest_digest = Digest::of(&manifest_bytes);
@@ -113,11 +155,7 @@ pub async fn serve(corrupt: bool) -> Fixture {
         ("application/vnd.oci.image.manifest.v1+json".to_string(), manifest_bytes),
     );
     objects.insert(format!("test/app/blobs/{config_digest}"), ("application/octet-stream".to_string(), config_bytes));
-    for (i, (b, d)) in blobs.iter().zip(&layer_digests).enumerate() {
-        let mut body = b.clone();
-        if corrupt && i == 1 {
-            body[12] ^= 0xff; // inside the deflate stream, past the 10-byte gzip header
-        }
+    for (body, d) in served.into_iter().zip(&layer_digests) {
         objects.insert(format!("test/app/blobs/{d}"), ("application/octet-stream".to_string(), body));
     }
 
