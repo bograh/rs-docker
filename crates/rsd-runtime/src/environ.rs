@@ -10,10 +10,10 @@ fn key(entry: &str) -> &str {
 }
 
 /// `base` overridden by `overrides`: later entries replace earlier ones with the same key,
-/// keeping the position of the first occurrence.
+/// keeping the position of the first occurrence. Entries without `=` are dropped.
 pub fn merge_env(base: &[String], overrides: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(base.len() + overrides.len());
-    for e in base.iter().chain(overrides) {
+    for e in base.iter().chain(overrides).filter(|e| e.contains('=')) {
         match out.iter_mut().find(|x| key(x) == key(e)) {
             Some(slot) => *slot = e.clone(),
             None => out.push(e.clone()),
@@ -75,6 +75,12 @@ mod tests {
     fn merge_overrides_in_place() {
         let merged = merge_env(&v(&["A=1", "B=2", "A=3"]), &v(&["B=x", "C=4"]));
         assert_eq!(merged, v(&["A=3", "B=x", "C=4"]));
+    }
+
+    #[test]
+    fn merge_drops_entries_without_equals() {
+        assert_eq!(merge_env(&v(&["A=1", "JUNK"]), &v(&["OTHER", "B="])), v(&["A=1", "B="]));
+        assert_eq!(finalize_env(&v(&["JUNK"]), "", "/", false), v(&[&format!("PATH={DEFAULT_PATH}"), "HOME=/"]));
     }
 
     #[test]

@@ -1,4 +1,8 @@
 //! Linux capabilities: Docker's default set, bounding-set drop, capset, no_new_privs.
+//!
+//! Required order when launching a container process: `drop_bounding` -> `set_caps` (keeping
+//! `CAP_SETUID`/`CAP_SETGID`) -> `clear_ambient` -> `setgroups`/`setgid`/`setuid` ->
+//! `set_no_new_privs` -> `exec`.
 use std::fs;
 use std::io;
 
@@ -59,7 +63,22 @@ pub fn default_mask() -> u64 {
 
 /// The highest capability number this kernel knows.
 pub fn last_cap() -> u32 {
-    fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(40)
+    fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or_else(probe_last_cap)
+}
+
+/// Find the highest capability the kernel knows by probing `PR_CAPBSET_READ`.
+fn probe_last_cap() -> u32 {
+    (0..=63u32)
+        .rev()
+        .find(|&n| {
+            // SAFETY: prctl with integer arguments only.
+            let r = unsafe { libc::prctl(libc::PR_CAPBSET_READ, n as libc::c_ulong, 0, 0, 0) };
+            r != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
+        })
+        .unwrap_or(0)
 }
 
 /// Drop every capability not in `keep` from the bounding set (needs CAP_SETPCAP).
@@ -123,6 +142,36 @@ mod tests {
     #[test]
     fn default_mask_matches_docker() {
         assert_eq!(default_mask(), 0xa804_25fb);
+    }
+
+    #[test]
+    fn probed_last_cap_matches_proc() {
+        let probed = probe_last_cap();
+        assert!(probed >= 40, "{probed}");
+        if let Some(p) =
+            fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok().and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            assert_eq!(probed, p);
+            assert_eq!(last_cap(), p);
+        }
+    }
+
+    #[test]
+    fn no_new_privs_is_set_in_child() {
+        // SAFETY: the child only calls async-signal-safe-ish std/libc functions then _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let ok = set_no_new_privs().is_ok()
+                && fs::read_to_string("/proc/self/status")
+                    .is_ok_and(|s| s.lines().any(|l| l.trim() == "NoNewPrivs:\t1"));
+            // SAFETY: terminate the forked child without running the test harness.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: waiting on our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status}");
     }
 
     #[test]

@@ -28,6 +28,11 @@ pub struct ExecUser {
     pub home: String,
 }
 
+/// A numeric id, rejecting `u32::MAX` (`(uid_t)-1`, which `setres*id` treats as "unchanged").
+fn valid_id(s: &str) -> Option<u32> {
+    s.parse().ok().filter(|&id| id != u32::MAX)
+}
+
 /// Parse `/etc/passwd`, skipping comments and malformed lines.
 pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
     text.lines()
@@ -42,8 +47,8 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             }
             Some(PasswdEntry {
                 name: f[0].to_string(),
-                uid: f[2].parse().ok()?,
-                gid: f[3].parse().ok()?,
+                uid: valid_id(f[2])?,
+                gid: valid_id(f[3])?,
                 home: f.get(5).copied().unwrap_or_default().to_string(),
             })
         })
@@ -66,7 +71,7 @@ pub fn parse_group(text: &str) -> Vec<GroupEntry> {
                 .get(3)
                 .map(|m| m.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
                 .unwrap_or_default();
-            Some(GroupEntry { name: f[0].to_string(), gid: f[2].parse().ok()?, members })
+            Some(GroupEntry { name: f[0].to_string(), gid: valid_id(f[2])?, members })
         })
         .collect()
 }
@@ -74,7 +79,10 @@ pub fn parse_group(text: &str) -> Vec<GroupEntry> {
 /// Resolve `spec` (`""`, `name`, `uid`, `name:group`, `uid:gid`, ...) the way runc does:
 /// numeric IDs need no passwd entry (gid defaults to 0, or the entry's gid if one exists);
 /// names must exist. Supplementary groups come from `/etc/group` membership, and only
-/// when no group was given explicitly.
+/// when no group was given explicitly. `u32::MAX` is rejected as a uid or gid everywhere.
+///
+/// Callers must read `/etc/passwd` and `/etc/group` only after `pivot_root` (or after joining
+/// the container's mount namespace), from regular files only, and with a size cap.
 pub fn resolve_user(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Result<ExecUser, String> {
     let users = passwd.map(parse_passwd).unwrap_or_default();
     let groups = group.map(parse_group).unwrap_or_default();
@@ -87,6 +95,9 @@ pub fn resolve_user(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Re
     let entry = if user_part.is_empty() {
         users.iter().find(|u| u.uid == 0)
     } else if let Ok(uid) = user_part.parse::<u32>() {
+        if uid == u32::MAX {
+            return Err(format!("invalid user id {user_part}"));
+        }
         out.uid = uid;
         users.iter().find(|u| u.uid == uid)
     } else {
@@ -105,6 +116,7 @@ pub fn resolve_user(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Re
     match group_part.filter(|g| !g.is_empty()) {
         Some(g) => {
             out.gid = match g.parse::<u32>() {
+                Ok(u32::MAX) => return Err(format!("invalid group id {g}")),
                 Ok(gid) => gid,
                 Err(_) => groups
                     .iter()
@@ -181,6 +193,18 @@ mod tests {
     #[test]
     fn missing_home_defaults_to_root_dir() {
         assert_eq!(resolve("nohome").unwrap().home, "/");
+    }
+
+    #[test]
+    fn rejects_uid_t_minus_one() {
+        assert!(resolve("4294967295").is_err());
+        assert!(resolve("0:4294967295").is_err());
+        assert!(resolve("4294967295:0").is_err());
+        let passwd = "ghost:x:4294967295:0:::\nbadgid:x:5:4294967295:::\n";
+        assert!(parse_passwd(passwd).is_empty());
+        assert!(resolve_user("ghost", Some(passwd), None).is_err());
+        assert!(parse_group("g:x:4294967295:\n").is_empty());
+        assert!(resolve_user("0:g", None, Some("g:x:4294967295:")).is_err());
     }
 
     #[test]
