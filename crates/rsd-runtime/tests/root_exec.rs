@@ -1,0 +1,159 @@
+#![cfg(feature = "root-tests")]
+mod support;
+
+use std::fs;
+use std::os::fd::AsFd;
+
+use rsd_runtime::cgroup::Limits;
+use rsd_runtime::spec::{ExecSpec, RuntimeSpec};
+use rsd_runtime::{exec_in, spawn, testing};
+use support::{Outcome, collect, in_child, outcome_of, read_pty};
+
+struct Ctr {
+    spec: RuntimeSpec,
+    _base: tempfile::TempDir,
+}
+
+impl Ctr {
+    fn new(args: &[&str]) -> Self {
+        let base = tempfile::tempdir().unwrap();
+        let spec = testing::prepare(base.path(), &testing::unique_id("exec"), args, &Limits::default()).unwrap();
+        Ctr { spec, _base: base }
+    }
+}
+
+impl Drop for Ctr {
+    fn drop(&mut self) {
+        testing::teardown(&self.spec);
+    }
+}
+
+fn exec_spec(args: &[&str]) -> ExecSpec {
+    ExecSpec {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        env: vec!["EXTRA=1".into()],
+        cwd: None,
+        user: None,
+        tty: false,
+        stdin: false,
+    }
+}
+
+#[test]
+fn exec_joins_the_running_container() {
+    let c = Ctr::new(&["sleep", "30"]);
+    let json = in_child(|| {
+        let init = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let pidns_before = fs::read_link("/proc/self/ns/pid_for_children").unwrap();
+        let mut e = exec_spec(&[
+            "sh",
+            "-c",
+            "echo $$; cat /proc/sys/kernel/hostname; id -u; cat /proc/1/cmdline; echo; echo $EXTRA; cat /proc/self/cgroup",
+        ]);
+        e.user = Some("app".into());
+        let out = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &e).map(collect));
+        let missing = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &exec_spec(&["nope"])).map(collect));
+        let pidns_after = fs::read_link("/proc/self/ns/pid_for_children").unwrap();
+        init.signal(libc::SIGKILL).unwrap();
+        init.wait().unwrap();
+        serde_json::to_string(&(out, missing, pidns_before == pidns_after)).unwrap()
+    });
+    let (out, missing, restored): (Outcome, Outcome, bool) =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    let lines: Vec<&str> = out.stdout().lines().collect();
+    assert_ne!(lines[0], "1", "exec is not the container's init");
+    assert!(lines[0].parse::<u32>().unwrap() < 100, "pid is from the container's namespace: {}", lines[0]);
+    assert_eq!(&lines[1..], ["rsd-test", "1000", "sleep\u{0}30\u{0}", "1", "0::/"]);
+    match missing {
+        Outcome::Setup(e) => assert_eq!(e.exit_code(), 127),
+        other => panic!("{other:?}"),
+    }
+    assert!(restored, "pid_for_children restored after exec");
+}
+
+#[test]
+fn tty_mode_gives_a_terminal() {
+    let mut c = Ctr::new(&["sh", "-c", "[ -t 0 ] && [ -t 1 ] && echo is-a-tty; echo TERM=$TERM"]);
+    c.spec.process.tty = true;
+    let json = in_child(|| {
+        let mut p = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let out = read_pty(p.io.pty_master.take());
+        let st = p.wait().unwrap();
+        format!("{}|{out}", st.code)
+    });
+    let (code, out) = json.split_once('|').unwrap();
+    assert_eq!(code, "0", "{json}");
+    assert!(out.contains("is-a-tty"), "{out}");
+    assert!(out.contains("TERM=xterm"), "{out}");
+}
+
+#[test]
+fn stdin_pipe_reaches_the_container() {
+    let mut c = Ctr::new(&["cat"]);
+    c.spec.process.stdin = true;
+    let json = in_child(|| {
+        let mut p = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let stdin = p.io.stdin.take().unwrap();
+        std::io::Write::write_all(&mut fs::File::from(stdin), b"piped\n").unwrap();
+        serde_json::to_string(&collect(p)).unwrap()
+    });
+    let o: Outcome = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(o.stdout(), "piped\n");
+}
+
+#[test]
+fn exec_requires_single_threaded_caller() {
+    // The test harness itself is multi-threaded.
+    let c = Ctr::new(&["sleep", "1"]);
+    let dummy = fs::File::open("/proc/self/ns/pid").unwrap();
+    let t = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(500)));
+    let r = exec_in(dummy.as_fd(), &c.spec, &exec_spec(&["true"]));
+    t.join().unwrap();
+    assert!(matches!(r, Err(rsd_runtime::RuntimeError::NotSingleThreaded)), "{r:?}");
+}
+
+#[test]
+fn exec_drops_privileges_and_leaks_no_descriptors() {
+    let c = Ctr::new(&["sleep", "30"]);
+    let json = in_child(|| {
+        let init = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        // A descriptor deliberately left without close-on-exec in the calling process.
+        // SAFETY: fcntl with integer arguments; duplicates stdin onto fd >= 900.
+        let leaked = unsafe { libc::fcntl(0, libc::F_DUPFD, 900) };
+        let script = "for f in /proc/self/fd/*; do echo fd=${f##*/}; done; \
+                      while read k v; do case $k in CapEff:|CapBnd:|NoNewPrivs:) echo \"$k $v\";; esac; \
+                      done < /proc/self/status";
+        let root = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &exec_spec(&["sh", "-c", script])).map(collect));
+        let mut e = exec_spec(&["sh", "-c", script]);
+        e.user = Some("app".into());
+        let app = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &e).map(collect));
+        init.signal(libc::SIGKILL).unwrap();
+        init.wait().unwrap();
+        serde_json::to_string(&(leaked, root, app)).unwrap()
+    });
+    let (leaked, root, app): (i32, Outcome, Outcome) =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert!(leaked >= 900, "{json}");
+    for o in [&root, &app] {
+        let out = o.stdout();
+        let fds: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("fd=")).collect();
+        assert!(fds.starts_with(&["0", "1", "2"]), "{fds:?}");
+        assert!(fds.iter().all(|f| ["0", "1", "2", "3"].contains(f)), "leaked fds: {fds:?}");
+        assert!(out.contains("CapBnd: 00000000a00425fb"), "{out}");
+        assert!(out.contains("NoNewPrivs: 1"), "{out}");
+    }
+    assert!(root.stdout().contains("CapEff: 00000000a00425fb"), "{root:?}");
+    assert!(app.stdout().contains("CapEff: 0000000000000000"), "{app:?}");
+}

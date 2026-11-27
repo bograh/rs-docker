@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
@@ -19,7 +19,7 @@ use crate::caps;
 use crate::environ;
 use crate::error::SetupError;
 use crate::process::ChildStdio;
-use crate::spec::{BindMount, NetworkMode, RuntimeSpec};
+use crate::spec::{BindMount, ExecSpec, NetworkMode, RuntimeSpec};
 use crate::sys;
 use crate::user::{self, ExecUser};
 
@@ -135,6 +135,51 @@ fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) 
     drop_privileges(&user)?;
     keep_after_parent()?;
     exec_process(&spec.process.args, &env, &spec.process.cwd)
+}
+
+/// Entry point of an exec child (already in the container's PID namespace and cgroup).
+/// Never returns.
+pub(crate) fn exec_child_main(
+    container: BorrowedFd<'_>,
+    spec: &RuntimeSpec,
+    exec: &ExecSpec,
+    stdio: &ChildStdio,
+    parent: &OwnedFd,
+    sync: OwnedFd,
+) -> ! {
+    if let Err(e) = die_with_parent(parent) {
+        report_and_exit(sync, &e);
+    }
+    // A panic must not unwind out of here into the copy of the parent's stack.
+    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_exec(container, spec, exec, stdio))) {
+        Ok(Ok(never)) => match never {},
+        Ok(Err(e)) => e,
+        Err(_) => SetupError::msg("exec", "panic during exec setup"),
+    };
+    report_and_exit(sync, &err)
+}
+
+fn init_exec(
+    container: BorrowedFd<'_>,
+    spec: &RuntimeSpec,
+    exec: &ExecSpec,
+    stdio: &ChildStdio,
+) -> Result<Infallible, SetupError> {
+    reset_signals();
+    setup_stdio(stdio)?;
+    let mut namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
+    if spec.network != NetworkMode::Host {
+        namespaces |= libc::CLONE_NEWNET;
+    }
+    // Joining the mount namespace also moves our root and cwd to the container's root.
+    step("join container namespaces", sys::setns(container, namespaces))?;
+    let user = resolve_container_user(exec.user.as_deref().unwrap_or(&spec.process.user))?;
+    let env = environ::merge_env(&spec.process.env, &exec.env);
+    let env = environ::finalize_env(&env, &spec.hostname, &user.home, exec.tty);
+    let cwd = exec.cwd.as_deref().unwrap_or(&spec.process.cwd);
+    drop_privileges(&user)?;
+    keep_after_parent()?;
+    exec_process(&exec.args, &env, cwd)
 }
 
 /// Unblock all signals and restore default dispositions (the shim blocks SIGCHLD and Rust

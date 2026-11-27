@@ -1,13 +1,13 @@
 //! Launching container processes with `clone3`, and waiting on / signalling them via pidfd.
 use std::fs::{File, OpenOptions};
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::error::{IoContext, Result, RuntimeError, SetupError};
 use crate::setup;
-use crate::spec::{NetworkMode, RuntimeSpec};
+use crate::spec::{ExecSpec, NetworkMode, RuntimeSpec};
 use crate::sys;
 
 /// libc's `CLONE_INTO_CGROUP` constant overflows `c_int`; this is the kernel's value.
@@ -159,6 +159,63 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
     drop(child_io);
     drop(sync_w);
     finish_start(Process { pid, pidfd, io }, sync_r)
+}
+
+/// Start `exec` inside the running container whose init is `container` (its pidfd).
+///
+/// The new process is born in the container's PID namespace (this process temporarily
+/// joins it for children with `setns(CLONE_NEWPID)`, restored right after `clone3`) and in
+/// its cgroup; the child then joins the mount, UTS, IPC, cgroup and network namespaces,
+/// resolves the user from the container's files, drops privileges and execs.
+///
+/// The caller must be single-threaded (rsd-shim is).
+pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -> Result<Process> {
+    exec.validate()?;
+    if !sys::is_single_threaded() {
+        return Err(RuntimeError::NotSingleThreaded);
+    }
+    let cgroup = open_dir(&spec.cgroup)?;
+    let own_pidns = File::open("/proc/self/ns/pid").ctx("open own pid namespace")?;
+    let (child_io, io) = make_stdio(exec.tty, exec.stdin)?;
+    let (sync_r, sync_w) = sys::pipe().ctx("sync pipe")?;
+    // SAFETY: getpid has no preconditions.
+    let parent = sys::pidfd_open(unsafe { libc::getpid() }).ctx("pidfd_open self")?;
+
+    sys::setns(container, libc::CLONE_NEWPID).ctx("join container pid namespace")?;
+    let mut pidfd: libc::c_int = -1;
+    // SAFETY: clone_args is plain old data; all-zero is valid (no stack, no tls).
+    let mut args: libc::clone_args = unsafe { mem::zeroed() };
+    args.flags = libc::CLONE_PIDFD as u64 | CLONE_INTO_CGROUP;
+    args.pidfd = &mut pidfd as *mut libc::c_int as u64;
+    args.exit_signal = libc::SIGCHLD as u64;
+    args.cgroup = cgroup.as_raw_fd() as u64;
+    // SAFETY: single-threaded (checked above); the child branch never returns:
+    // `exec_child_main` ends in execve or _exit.
+    let cloned = unsafe { sys::clone3(&mut args) };
+    if let Ok(0) = cloned {
+        drop(sync_r);
+        setup::exec_child_main(container, spec, exec, &child_io, &parent, sync_w);
+    }
+    // Restore pid_for_children whatever happened, so later children are born here again.
+    let restored = sys::setns(own_pidns.as_fd(), libc::CLONE_NEWPID);
+    let pid = match cloned {
+        Ok(pid) => pid,
+        Err(e) => {
+            restored.ctx("restore pid namespace")?;
+            return Err(e).ctx("clone3");
+        }
+    };
+    // SAFETY: CLONE_PIDFD made the kernel store a new descriptor we now own.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    drop(child_io);
+    drop(sync_w);
+    let process = Process { pid, pidfd, io };
+    if let Err(e) = restored {
+        let _ = process.signal(libc::SIGKILL);
+        let _ = process.wait();
+        return Err(e).ctx("restore pid namespace");
+    }
+    finish_start(process, sync_r)
 }
 
 /// Wait for the child's verdict on the sync pipe: EOF without data means its `execve`

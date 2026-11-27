@@ -17,5 +17,5 @@ pub mod testing;
 pub mod user;
 
 pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
-pub use process::{ContainerIo, Process, WaitStatus, spawn};
+pub use process::{ContainerIo, Process, WaitStatus, exec_in, spawn};
 pub use spec::{BindMount, Cleanup, ExecSpec, NetworkMode, ProcessSpec, RuntimeSpec};
