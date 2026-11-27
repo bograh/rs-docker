@@ -19,3 +19,6 @@ pub use store::{GcReport, ImageRecord, LayerMeta, Store};
 
 pub mod unpack;
 pub use unpack::{UnpackOptions, WhiteoutKind};
+
+mod pull;
+pub use pull::{ProgressTx, PullOptions, Puller};

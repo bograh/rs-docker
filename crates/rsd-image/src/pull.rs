@@ -1,0 +1,222 @@
+//! Pull = resolve manifest → fetch config → fetch layers in parallel, each streamed
+//! HTTP → sha256 → decompress → untar into staging → atomic commit.
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::{Buf, Bytes};
+use futures::{StreamExt, TryStreamExt, stream};
+use rsd_api::image::PullProgress;
+use tokio::sync::mpsc;
+
+use crate::chain::chain_ids;
+use crate::digest::{Digest, Hasher, HashingReader};
+use crate::error::{ImageError, Result};
+use crate::oci::{self, Descriptor, ImageConfigFile, ImageManifest, Manifest};
+use crate::platform::Platform;
+use crate::reference::Reference;
+use crate::registry::RegistryClient;
+use crate::store::{ImageRecord, LayerMeta, Store};
+use crate::unpack::{self, UnpackOptions, WhiteoutKind};
+
+/// Emit a `LayerDownloading` event at most every this many bytes.
+const PROGRESS_STEP: u64 = 512 * 1024;
+/// Chunks buffered between the downloader and the unpack thread.
+const PIPE_DEPTH: usize = 8;
+
+pub type ProgressTx = mpsc::UnboundedSender<PullProgress>;
+
+#[derive(Debug, Clone)]
+pub struct PullOptions {
+    pub platform: Platform,
+    pub concurrency: usize,
+    pub unpack: UnpackOptions,
+}
+
+impl PullOptions {
+    pub fn for_host() -> Self {
+        Self { platform: Platform::host(), concurrency: 4, unpack: UnpackOptions::root() }
+    }
+}
+
+pub struct Puller {
+    store: Arc<Store>,
+    client: Arc<RegistryClient>,
+    opts: PullOptions,
+}
+
+struct LayerJob {
+    desc: Descriptor,
+    diff_id: Digest,
+    chain_id: Digest,
+    parent: Option<Digest>,
+}
+
+impl Puller {
+    pub fn new(store: Arc<Store>, client: Arc<RegistryClient>, opts: PullOptions) -> Self {
+        Self { store, client, opts }
+    }
+
+    pub async fn pull(&self, reference: &Reference, progress: &ProgressTx) -> Result<ImageRecord> {
+        let (manifest_bytes, manifest_digest, manifest) = self.resolve_manifest(reference).await?;
+
+        let cfg_bytes = self.client.fetch_blob(reference, &manifest.config.digest).await?.bytes().await?;
+        verify(&manifest.config.digest, &Digest::of(&cfg_bytes))?;
+        let config: ImageConfigFile = serde_json::from_slice(&cfg_bytes)?;
+        let diff_ids = &config.rootfs.diff_ids;
+        if diff_ids.len() != manifest.layers.len() {
+            return Err(ImageError::Registry(format!(
+                "manifest lists {} layers but config lists {} diff_ids",
+                manifest.layers.len(),
+                diff_ids.len()
+            )));
+        }
+        let chains = chain_ids(diff_ids);
+        let _ = progress.send(PullProgress::Resolved {
+            reference: reference.to_string(),
+            manifest_digest: manifest_digest.to_string(),
+            layers: manifest.layers.len(),
+        });
+
+        let jobs = manifest.layers.iter().enumerate().map(|(i, desc)| LayerJob {
+            desc: desc.clone(),
+            diff_id: diff_ids[i].clone(),
+            chain_id: chains[i].clone(),
+            parent: i.checked_sub(1).map(|p| chains[p].clone()),
+        });
+        let metas: Vec<LayerMeta> = stream::iter(jobs)
+            .map(|job| self.fetch_layer(reference, job, progress))
+            .buffered(self.opts.concurrency.max(1))
+            .try_collect()
+            .await?;
+
+        self.store.put_blob(&cfg_bytes)?;
+        self.store.put_blob(&manifest_bytes)?;
+        let record = ImageRecord {
+            reference: reference.to_string(),
+            manifest_digest,
+            config_digest: manifest.config.digest.clone(),
+            chain_ids: chains,
+            size: metas.iter().map(|m| m.size).sum(),
+            created: config.created.clone(),
+        };
+        self.store.put_image(record.clone())?;
+        let _ = progress.send(PullProgress::Done { image_id: record.config_digest.to_string() });
+        Ok(record)
+    }
+
+    async fn resolve_manifest(&self, r: &Reference) -> Result<(Bytes, Digest, ImageManifest)> {
+        let (mt, body, digest) = self.client.fetch_manifest(r, &r.object()).await?;
+        let index = match oci::parse_manifest(&mt, &body)? {
+            Manifest::Image(m) => return Ok((body, digest, m)),
+            Manifest::Index(index) => index,
+        };
+        let desc = index
+            .manifests
+            .iter()
+            .find(|d| d.platform.as_ref().is_some_and(|p| self.opts.platform.matches(p)))
+            .ok_or_else(|| ImageError::NoMatchingPlatform(self.opts.platform.to_string()))?;
+        let (mt, body, digest) = self.client.fetch_manifest(r, &desc.digest.to_string()).await?;
+        match oci::parse_manifest(&mt, &body)? {
+            Manifest::Image(m) => Ok((body, digest, m)),
+            Manifest::Index(_) => Err(ImageError::UnsupportedMediaType("nested image index".into())),
+        }
+    }
+
+    async fn fetch_layer(&self, r: &Reference, job: LayerJob, progress: &ProgressTx) -> Result<LayerMeta> {
+        let label = job.desc.digest.to_string();
+        if self.store.has_layer(&job.chain_id) {
+            let _ = progress.send(PullProgress::LayerExists { digest: label });
+            return self.store.layer_meta(&job.chain_id);
+        }
+
+        let tmp = self.store.temp_dir()?;
+        let staged = tmp.path().join("diff");
+        std::fs::create_dir(&staged)?;
+
+        let (tx, rx) = mpsc::channel::<Bytes>(PIPE_DEPTH);
+        let opts = self.opts.unpack;
+        let target = staged.clone();
+        let unpack_task = tokio::task::spawn_blocking(move || -> io::Result<(Digest, u64)> {
+            let mut tar = HashingReader::new(unpack::decompressed(ChannelReader::new(rx))?);
+            let mut on_whiteout = |p: &Path, k: WhiteoutKind| {
+                if opts.overlay_whiteouts { unpack::overlay_whiteout(p, k) } else { Ok(()) }
+            };
+            let size = unpack::unpack_layer(&mut tar, &target, &opts, &mut on_whiteout)?;
+            // Hash the tar's trailing padding too, so the digest covers the whole stream.
+            io::copy(&mut tar, &mut io::sink())?;
+            Ok((tar.finish(), size))
+        });
+
+        let download = async {
+            let mut body = self.client.fetch_blob(r, &job.desc.digest).await?.bytes_stream();
+            let mut hasher = Hasher::new();
+            let (mut current, mut reported) = (0u64, 0u64);
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk?;
+                hasher.update(&chunk);
+                current += chunk.len() as u64;
+                if current - reported >= PROGRESS_STEP {
+                    reported = current;
+                    let _ = progress.send(PullProgress::LayerDownloading {
+                        digest: label.clone(),
+                        current,
+                        total: job.desc.size,
+                    });
+                }
+                if tx.send(chunk).await.is_err() {
+                    break; // unpack thread failed; its error is reported below
+                }
+            }
+            Ok::<Digest, ImageError>(hasher.finish())
+        };
+        let downloaded = download.await;
+        drop(tx); // EOF for the unpack thread; must happen before awaiting it
+        let unpacked = unpack_task.await;
+
+        let compressed_digest = downloaded?;
+        let (diff_id, size) = unpacked.map_err(io::Error::other)??;
+        verify(&job.desc.digest, &compressed_digest)?;
+        verify(&job.diff_id, &diff_id)?;
+
+        let meta = LayerMeta { chain_id: job.chain_id, diff_id, parent: job.parent, size };
+        self.store.commit_layer(&staged, &meta)?;
+        let _ = progress.send(PullProgress::LayerDone { digest: label });
+        Ok(meta)
+    }
+}
+
+fn verify(expected: &Digest, actual: &Digest) -> Result<()> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(ImageError::DigestMismatch { expected: expected.to_string(), actual: actual.to_string() })
+    }
+}
+
+/// Adapts an async chunk channel into a blocking `Read` for the unpack thread.
+struct ChannelReader {
+    rx: mpsc::Receiver<Bytes>,
+    buf: Bytes,
+}
+
+impl ChannelReader {
+    fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self { rx, buf: Bytes::new() }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.buf.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(b) => self.buf = b,
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf.advance(n);
+        Ok(n)
+    }
+}
