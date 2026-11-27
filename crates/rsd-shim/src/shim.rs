@@ -198,9 +198,14 @@ pub struct Shim {
 }
 
 impl Shim {
-    /// Open the log, bind `shim.sock`, and start the container. If anything fails after
+    /// Remove a stale `exit.json`, open the log, bind `shim.sock`, and start the container. If anything fails after
     /// the container was spawned, it is killed and reaped before the error is returned.
     pub fn start(spec: RuntimeSpec) -> Result<Self> {
+        // An exit.json left by a previous run of this container would make it look exited.
+        match fs::remove_file(spec.exit_path()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).ctx("remove stale exit.json"),
+            _ => {}
+        }
         let log = LogFile::open(&spec.log_path()).ctx("open container log")?;
         let sock_path = spec.socket_path();
         let _ = fs::remove_file(&sock_path);

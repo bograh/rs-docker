@@ -11,6 +11,9 @@ use crate::error::{Result, RuntimeError};
 /// `PATH` for processes whose environment does not set one (Docker's default).
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Where the cgroup v2 hierarchy is mounted.
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
 /// `sun_path` is 108 bytes including the trailing NUL.
 const MAX_SOCKET_PATH: usize = 107;
 
@@ -22,7 +25,8 @@ pub struct RuntimeSpec {
     pub state_dir: PathBuf,
     /// The mounted rootfs (the overlay's `merged/`).
     pub rootfs: PathBuf,
-    /// The prepared cgroup directory the container is cloned into.
+    /// The prepared cgroup directory the container is cloned into:
+    /// `/sys/fs/cgroup/<parent>/<id>` (canonical; the leaf must be `id`).
     pub cgroup: PathBuf,
     pub hostname: String,
     pub process: ProcessSpec,
@@ -151,6 +155,7 @@ impl RuntimeSpec {
                 return invalid(format!("{what} must be an absolute path"));
             }
         }
+        check_cgroup(&self.cgroup, &self.id)?;
         if self.socket_path().as_os_str().len() > MAX_SOCKET_PATH {
             return invalid("state_dir is too long for a unix socket path".into());
         }
@@ -219,6 +224,22 @@ fn check_process(args: &[String], env: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The container's cgroup must be a canonical path at least two levels below the cgroup v2
+/// mount (`<root>/<parent>/<id>`, never the parent itself) whose leaf is the container id,
+/// so a bad spec can neither escape the cgroupfs nor make the shim kill and remove a parent
+/// (or another container's) cgroup on cleanup.
+fn check_cgroup(cgroup: &Path, id: &str) -> Result<()> {
+    let root = Path::new(CGROUP_ROOT);
+    let rebuilt: PathBuf = cgroup.components().collect();
+    let canonical = rebuilt.as_os_str() == cgroup.as_os_str()
+        && cgroup.components().skip(1).all(|c| matches!(c, Component::Normal(_)));
+    let below = cgroup.strip_prefix(root).map(|rest| rest.components().count()).unwrap_or(0);
+    if !canonical || below < 2 || cgroup.file_name() != Some(std::ffi::OsStr::new(id)) {
+        return invalid(format!("cgroup {} must be a canonical path {CGROUP_ROOT}/<parent>/{id}", cgroup.display()));
+    }
+    Ok(())
+}
+
 fn has_nul(p: &Path) -> bool {
     p.as_os_str().as_bytes().contains(&0)
 }
@@ -270,7 +291,7 @@ mod tests {
 
     #[test]
     fn optional_fields_default() {
-        let json = r#"{"id":"a","state_dir":"/s","rootfs":"/r","cgroup":"/c","hostname":"h",
+        let json = r#"{"id":"a","state_dir":"/s","rootfs":"/r","cgroup":"/sys/fs/cgroup/rsd/a","hostname":"h",
             "process":{"args":["true"],"cwd":"/"},"network":{"mode":"host"}}"#;
         let s: RuntimeSpec = serde_json::from_str(json).unwrap();
         assert_eq!(s.cleanup, Cleanup { unmount_rootfs: true, remove_cgroup: true });
@@ -295,11 +316,31 @@ mod tests {
             ("embedded dotdot bind dest", Box::new(|s| s.mounts[0].destination = "/a/../b".into())),
             ("root bind dest", Box::new(|s| s.mounts[0].destination = "/".into())),
             ("relative netns", Box::new(|s| s.network = NetworkMode::Netns("netns/x".into()))),
+            ("cgroup outside cgroupfs", Box::new(|s| s.cgroup = "/tmp/rsd/abc123".into())),
+            ("cgroupfs root", Box::new(|s| s.cgroup = "/sys/fs/cgroup".into())),
+            ("cgroup is the default parent", Box::new(|s| s.cgroup = crate::cgroup::DEFAULT_PARENT.into())),
+            ("cgroup directly under the root", Box::new(|s| s.cgroup = "/sys/fs/cgroup/abc123".into())),
+            ("cgroup leaf is not the id", Box::new(|s| s.cgroup = "/sys/fs/cgroup/rsd/other".into())),
+            ("cgroup with dotdot", Box::new(|s| s.cgroup = "/sys/fs/cgroup/rsd/../abc123".into())),
+            ("cgroup escaping with dotdot", Box::new(|s| s.cgroup = "/sys/fs/cgroup/../../abc123".into())),
+            ("cgroup with dot", Box::new(|s| s.cgroup = "/sys/fs/cgroup/rsd/./abc123".into())),
+            ("cgroup with double slash", Box::new(|s| s.cgroup = "/sys/fs/cgroup//rsd/abc123".into())),
+            ("cgroup with trailing slash", Box::new(|s| s.cgroup = "/sys/fs/cgroup/rsd/abc123/".into())),
+            ("cgroup prefix lookalike", Box::new(|s| s.cgroup = "/sys/fs/cgroupx/rsd/abc123".into())),
         ];
         for (name, mutate) in cases {
             let mut s = sample();
             mutate(&mut s);
             assert!(matches!(s.validate(), Err(RuntimeError::InvalidSpec(_))), "{name} should be rejected");
+        }
+    }
+
+    #[test]
+    fn accepts_nested_cgroups_named_after_the_id() {
+        let mut s = sample();
+        for ok in ["/sys/fs/cgroup/rsd/abc123", "/sys/fs/cgroup/rsd-test/abc123", "/sys/fs/cgroup/a/b/abc123"] {
+            s.cgroup = ok.into();
+            s.validate().unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
     }
 

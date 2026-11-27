@@ -130,7 +130,7 @@ pub fn prepare_with_layers(
     let rootfs = state_dir.join("merged");
     overlay::mount_overlay(layers, &state_dir.join("upper"), &state_dir.join("work"), &rootfs)
         .map_err(io::Error::other)?;
-    let cgroup = match Cgroup::create(Path::new(TEST_CGROUP_PARENT), id, limits) {
+    let cgroup = match create_cgroup(id, limits) {
         Ok(cg) => cg,
         Err(e) => {
             let _ = overlay::unmount(&rootfs);
@@ -157,10 +157,26 @@ pub fn prepare_with_layers(
     })
 }
 
-/// Best-effort: kill everything in the cgroup, remove it, unmount the rootfs.
+/// `Cgroup::create` under `TEST_CGROUP_PARENT`, retried when a concurrent `teardown`
+/// removed the (then empty) parent between its creation and the child's.
+fn create_cgroup(id: &str, limits: &Limits) -> crate::Result<Cgroup> {
+    let mut attempt = 0;
+    loop {
+        match Cgroup::create(Path::new(TEST_CGROUP_PARENT), id, limits) {
+            Err(crate::RuntimeError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound && attempt < 5 => {
+                attempt += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Best-effort: kill everything in the cgroup, remove it, unmount the rootfs, and remove
+/// `TEST_CGROUP_PARENT` once no test cgroup is left in it (EBUSY while others are).
 pub fn teardown(spec: &RuntimeSpec) {
     let _ = Cgroup::open(&spec.cgroup).remove();
     let _ = overlay::unmount(&spec.rootfs);
+    let _ = fs::remove_dir(TEST_CGROUP_PARENT);
 }
 
 #[cfg(test)]

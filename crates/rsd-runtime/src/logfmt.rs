@@ -80,12 +80,14 @@ fn push_record(stream: Stream, ts_nanos: u64, data: &[u8], out: &mut Vec<u8>) {
 /// Decode the first record in `buf`. `Ok(None)` means more bytes are needed.
 pub fn decode(buf: &[u8]) -> io::Result<Option<(Record, usize)>> {
     let Some(header) = buf.first_chunk::<HEADER_LEN>() else { return Ok(None) };
-    let (stream, ts_nanos, len) = parse_header(header)?;
+    let (stream, ts_nanos, len) = decode_header(header)?;
     let Some(data) = buf.get(HEADER_LEN..HEADER_LEN + len) else { return Ok(None) };
     Ok(Some((Record { stream, ts_nanos, data: data.to_vec() }, HEADER_LEN + len)))
 }
 
-fn parse_header(h: &[u8; HEADER_LEN]) -> io::Result<(Stream, u64, usize)> {
+/// Parse a record header: `(stream, ts_nanos, payload length)`. Rejects unknown stream
+/// bytes and payloads over `MAX_RECORD_LEN`.
+pub fn decode_header(h: &[u8; HEADER_LEN]) -> io::Result<(Stream, u64, usize)> {
     let stream = Stream::from_u8(h[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad log stream byte {}", h[0])))?;
     let mut ts = [0u8; 8];
@@ -141,7 +143,7 @@ impl<R: Read> Reader<R> {
             Ok(_) => {}
             Err(e) => return Some(Err(e)),
         }
-        let (stream, ts_nanos, len) = match parse_header(&header) {
+        let (stream, ts_nanos, len) = match decode_header(&header) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };

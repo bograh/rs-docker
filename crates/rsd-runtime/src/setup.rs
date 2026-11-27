@@ -129,6 +129,7 @@ pub(crate) fn report_and_exit(sync: OwnedFd, err: &SetupError) -> ! {
 fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) -> Result<Infallible, SetupError> {
     reset_signals();
     setup_stdio(stdio)?;
+    process_defaults()?;
     match (&spec.network, netns) {
         (NetworkMode::Netns(_), Some(f)) => step("join network namespace", sys::setns(f.as_fd(), libc::CLONE_NEWNET))?,
         (NetworkMode::None, _) => step("bring up lo", loopback_up())?,
@@ -192,6 +193,7 @@ fn init_exec(
     let mut keep = [container.as_raw_fd(), sync];
     keep.sort_unstable();
     step("close inherited descriptors", sys::close_fds_except(3, &keep))?;
+    process_defaults()?;
     let mut namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
     if spec.network != NetworkMode::Host {
         namespaces |= libc::CLONE_NEWNET;
@@ -206,6 +208,16 @@ fn init_exec(
     drop_privileges(&user)?;
     keep_after_parent()?;
     exec_process(&exec.args, &env, cwd)
+}
+
+/// Docker's defaults for container processes, instead of whatever the shim inherited from
+/// the daemon: umask 022 and an OOM score adjustment of 0 (a daemon that protects itself
+/// with a negative score must not pass that on). Runs before pivot_root/setns, through
+/// the host's `/proc`.
+pub(crate) fn process_defaults() -> Result<(), SetupError> {
+    // SAFETY: umask only replaces this process's file mode creation mask.
+    unsafe { libc::umask(0o022) };
+    step("reset oom_score_adj", fs::write("/proc/self/oom_score_adj", "0"))
 }
 
 /// Unblock all signals and restore default dispositions (the shim blocks SIGCHLD and Rust
@@ -356,7 +368,14 @@ fn mount_binds(mounts: &[BindMount], sources: &[BindSource]) -> Result<(), Setup
 }
 
 /// Create a bind target matching its source's type. Runs after pivot_root, so symlinks in
-/// the path resolve inside the container.
+/// the path resolve inside the container and nothing here can touch a host path.
+///
+/// A file bind whose destination is itself a symlink (images commonly ship
+/// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`, dangling in the container)
+/// lands on the destination path, as with Docker: the symlink is replaced by an empty
+/// regular file in the container's rootfs (its overlay upper dir) and the bind is mounted
+/// there. Directory destinations that are symlinks are still followed (inside the
+/// container), so e.g. a volume at `/var/run -> /run` lands in `/run`.
 fn ensure_target(target: &Path, is_dir: bool) -> io::Result<()> {
     if is_dir {
         return fs::create_dir_all(target);
@@ -364,8 +383,11 @@ fn ensure_target(target: &Path, is_dir: bool) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::symlink_metadata(target).is_ok() {
-        return Ok(());
+    match fs::symlink_metadata(target) {
+        Ok(m) if m.file_type().is_symlink() => fs::remove_file(target)?,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     OpenOptions::new().write(true).create_new(true).mode(0o644).open(target).map(drop)
 }
@@ -455,6 +477,9 @@ pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
     step("setgroups", sys::setgroups(&user.additional_gids))?;
     step("setgid", sys::setresgid(user.gid))?;
     step("setuid", sys::setresuid(user.uid))?;
+    // Changing credentials resets the dumpable flag to fs.suid_dumpable; keep this child
+    // undumpable until execve, as `make_undumpable` explains.
+    make_undumpable()?;
     if user.uid != 0 {
         // The kernel already clears them on leaving uid 0 unless SECBIT_KEEP_CAPS or
         // SECBIT_NO_SETUID_FIXUP is set; do not rely on the securebits.
@@ -550,5 +575,17 @@ mod tests {
             let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")).unwrap();
             assert!(first.starts_with("if let Err(e) = make_undumpable()"), "{entry}: {first}");
         }
+    }
+
+    #[test]
+    fn drop_privileges_stays_undumpable_after_switching_ids() {
+        // Code-level ordering check: a credential change resets the dumpable flag to
+        // fs.suid_dumpable, so it is cleared again after setresuid.
+        let src = include_str!("setup.rs");
+        let body = &src[src.find("pub(crate) fn drop_privileges(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let setuid = body.find("sys::setresuid(").unwrap();
+        let undump = body.rfind("make_undumpable()").expect("make_undumpable in drop_privileges");
+        assert!(undump > setuid, "make_undumpable must follow setresuid");
     }
 }

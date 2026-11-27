@@ -225,3 +225,22 @@ fn control_connections_are_capped_and_hung_up_waiters_pruned() {
     c.request(Request::Kill { signal: libc::SIGKILL });
     c.wait();
 }
+
+#[test]
+fn stale_exit_file_is_removed_on_start() {
+    let base = tempfile::tempdir().unwrap();
+    let id = rsd_runtime::testing::unique_id("restart");
+    let spec = rsd_runtime::testing::prepare(base.path(), &id, &["sleep", "30"], &Limits::default()).unwrap();
+    // Left by a previous run of the same container.
+    let old = proto::ExitStatus::new(3, None, false, 1);
+    proto::write_exit_file(&spec.exit_path(), &old).unwrap();
+    let c = support::start_spec(base, spec);
+
+    assert!(!c.spec.exit_path().exists(), "stale exit.json still present while running");
+    let Response::State { state } = c.request(Request::State).0 else { panic!() };
+    assert_eq!(state.exit, None);
+    assert_eq!(c.request(Request::Kill { signal: libc::SIGKILL }).0, Response::Ok);
+    let exit = c.wait();
+    assert_eq!((exit.code, exit.signal), (137, Some(libc::SIGKILL)));
+    assert_eq!(proto::read_exit_file(&c.spec.exit_path()).unwrap(), Some(exit));
+}

@@ -26,6 +26,17 @@ pub enum RuntimeError {
     Json(#[from] serde_json::Error),
 }
 
+impl RuntimeError {
+    /// The exit code `rsd run`/`rsd exec` reports for this failure, as Docker does: 127 or
+    /// 126 when the command could not be executed, 125 for every other runtime error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Setup(e) => e.exit_code(),
+            _ => 125,
+        }
+    }
+}
+
 pub type Result<T, E = RuntimeError> = std::result::Result<T, E>;
 
 /// Attach a description of the failed operation to an `io::Error`.
@@ -122,6 +133,25 @@ mod tests {
         assert_eq!(SetupError::exec("x", &einval).exit_code(), 125);
         assert_eq!(SetupError::not_found("x").exit_code(), 127);
         assert_eq!(SetupError::new("mount /proc", &einval).exit_code(), 125);
+    }
+
+    #[test]
+    fn runtime_error_exit_codes() {
+        let not_found = SetupError::not_found("x");
+        assert_eq!(RuntimeError::Setup(not_found).exit_code(), 127);
+        let perm = SetupError::exec("x", &io::Error::from_raw_os_error(libc::EACCES));
+        assert_eq!(RuntimeError::Setup(perm).exit_code(), 126);
+        let setup = SetupError::msg("mount /proc", "nope");
+        assert_eq!(RuntimeError::Setup(setup).exit_code(), 125);
+        for e in [
+            RuntimeError::NotRunning,
+            RuntimeError::InvalidSpec("x".into()),
+            RuntimeError::Protocol("x".into()),
+            RuntimeError::NotSingleThreaded,
+            RuntimeError::Io { context: "x".into(), source: io::Error::from_raw_os_error(libc::ENOENT) },
+        ] {
+            assert_eq!(e.exit_code(), 125, "{e}");
+        }
     }
 
     #[test]

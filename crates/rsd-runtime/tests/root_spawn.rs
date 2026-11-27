@@ -286,3 +286,73 @@ fn readonly_binds_are_recursive() {
     assert_eq!(o.stdout(), "top-ro\nnested-ro\n");
     assert!(!nested.join("f").exists());
 }
+
+/// Give the calling (forked) process a restrictive umask and a lowered OOM score, as a
+/// daemon might have; returns the score it now has.
+fn lower_defaults() -> String {
+    // SAFETY: umask only replaces this process's file mode creation mask.
+    unsafe { libc::umask(0o077) };
+    fs::write("/proc/self/oom_score_adj", "-100").unwrap();
+    fs::read_to_string("/proc/self/oom_score_adj").unwrap()
+}
+
+#[test]
+fn container_gets_default_umask_and_oom_score() {
+    let c = Ctr::new(&["sh", "-c", "umask; cat /proc/self/oom_score_adj"]);
+    // Runs in a forked child, so the lowered score never reaches the test process.
+    let json = in_child(|| {
+        let own = lower_defaults();
+        let o = support::outcome_of(spawn(&c.spec).map(support::collect));
+        serde_json::to_string(&(own, o)).unwrap()
+    });
+    let (own, o): (String, Outcome) = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(own.trim(), "-100");
+    assert_eq!(o.stdout(), "0022\n0\n");
+}
+
+#[test]
+fn file_binds_land_on_symlinked_destinations() {
+    let host = tempfile::tempdir().unwrap();
+    // Decoys: where the image's symlinks would point if they were resolved on the host.
+    let decoy_abs = host.path().join("decoy-resolv");
+    let decoy_rel = host.path().join("decoy-hostname");
+    fs::write(&decoy_abs, "HOST-ORIGINAL\n").unwrap();
+    fs::write(&decoy_rel, "HOST-ORIGINAL\n").unwrap();
+    let resolv = host.path().join("resolv.conf");
+    let hostname = host.path().join("hostname");
+    fs::write(&resolv, "nameserver 192.0.2.1\n").unwrap();
+    fs::write(&hostname, "bound-hostname\n").unwrap();
+
+    let mut c = Ctr::new(&[
+        "sh",
+        "-c",
+        "cat /etc/resolv.conf /etc/hostname; \
+         while read a b c d mp rest; do case $mp in /etc/resolv.conf|/etc/hostname) echo \"mounted $mp\";; esac; \
+         done < /proc/self/mountinfo",
+    ]);
+    let etc = c.spec.rootfs.join("etc");
+    // Absolute and dangling inside the container (but present on the host).
+    std::os::unix::fs::symlink(&decoy_abs, etc.join("resolv.conf")).unwrap();
+    // Relative and dangling inside the container; from merged/etc on the host it climbs to
+    // the host root and reaches the other decoy.
+    let rel = format!("{}{}", "../".repeat(32), decoy_rel.strip_prefix("/").unwrap().display());
+    std::os::unix::fs::symlink(&rel, etc.join("hostname")).unwrap();
+    assert!(etc.join("hostname").exists(), "relative symlink reaches the host decoy from outside");
+    c.spec.mounts = vec![
+        BindMount { source: resolv.clone(), destination: "/etc/resolv.conf".into(), readonly: true },
+        BindMount { source: hostname.clone(), destination: "/etc/hostname".into(), readonly: false },
+    ];
+    let o = run(&c.spec);
+    assert_eq!(o.stdout(), "nameserver 192.0.2.1\nbound-hostname\nmounted /etc/resolv.conf\nmounted /etc/hostname\n");
+    // The symlinks were replaced by empty files in the container's rootfs (not followed).
+    for name in ["resolv.conf", "hostname"] {
+        let m = fs::symlink_metadata(etc.join(name)).unwrap();
+        assert!(m.file_type().is_file() && m.len() == 0, "{name}: {m:?}");
+    }
+    assert_eq!(fs::read_to_string(&decoy_abs).unwrap(), "HOST-ORIGINAL\n");
+    assert_eq!(fs::read_to_string(&decoy_rel).unwrap(), "HOST-ORIGINAL\n");
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    for d in [&decoy_abs, &decoy_rel] {
+        assert!(mount_line(&mountinfo, d.to_str().unwrap()).is_none(), "host decoy {} mounted", d.display());
+    }
+}

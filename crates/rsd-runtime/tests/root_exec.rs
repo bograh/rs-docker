@@ -230,3 +230,28 @@ fn exec_drops_privileges_and_leaks_no_descriptors() {
     assert!(root.stdout().contains("CapEff: 00000000a00425fb"), "{root:?}");
     assert!(app.stdout().contains("CapEff: 0000000000000000"), "{app:?}");
 }
+
+#[test]
+fn exec_gets_default_umask_and_oom_score() {
+    let c = Ctr::new(&["sleep", "30"]);
+    // Runs in a forked child (the shim's stand-in), so the lowered score never reaches the
+    // test process.
+    let json = in_child(|| {
+        // SAFETY: umask only replaces this process's file mode creation mask.
+        unsafe { libc::umask(0o077) };
+        fs::write("/proc/self/oom_score_adj", "-100").unwrap();
+        let own = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let init = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let script = "umask; cat /proc/self/oom_score_adj /proc/1/oom_score_adj";
+        let o = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &exec_spec(&["sh", "-c", script])).map(collect));
+        init.signal(libc::SIGKILL).unwrap();
+        init.wait().unwrap();
+        serde_json::to_string(&(own, o)).unwrap()
+    });
+    let (own, o): (String, Outcome) = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(own.trim(), "-100");
+    assert_eq!(o.stdout(), "0022\n0\n0\n");
+}

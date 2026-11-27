@@ -1,10 +1,13 @@
 //! The container log file, kept record-aligned: a record that cannot be written in full
-//! (e.g. ENOSPC) is rolled back so it cannot corrupt the records after it.
+//! (e.g. ENOSPC) is rolled back so it cannot corrupt the records after it, and a torn tail
+//! left by a writer that died mid-record is cut off when the log is reopened.
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use rsd_runtime::logfmt::{self, Stream};
 
 /// Report write errors at most this often while they keep happening.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
@@ -38,14 +41,41 @@ impl LogFile<File> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new().create(true).append(true).mode(0o640).open(path)?;
-        let len = file.metadata()?.len();
+        let file = OpenOptions::new().create(true).read(true).append(true).mode(0o640).open(path)?;
+        let size = file.metadata()?.len();
+        let len = valid_prefix(&file, size)?;
+        if len < size {
+            // A previous writer died mid-record (or the tail is garbage): cut it off, or
+            // every record appended after it would be unreadable.
+            file.set_len(len)?;
+        }
         Ok(Self::new(file, len))
     }
 
     pub fn sync(&self) -> io::Result<()> {
         self.inner.sync_all()
     }
+}
+
+/// Length of the longest prefix of `file` (`size` bytes) made of complete, valid log
+/// records. Only the headers are read; payloads are skipped.
+fn valid_prefix(file: &File, size: u64) -> io::Result<u64> {
+    let mut pos = 0u64;
+    let mut header = [0u8; logfmt::HEADER_LEN];
+    while size - pos >= logfmt::HEADER_LEN as u64 {
+        file.read_exact_at(&mut header, pos)?;
+        let len = match logfmt::decode_header(&header) {
+            // Exit records only exist on attach/exec sockets, never in the log.
+            Ok((Stream::Exit, ..)) | Err(_) => break,
+            Ok((_, _, len)) => len as u64,
+        };
+        let end = pos + logfmt::HEADER_LEN as u64 + len;
+        if end > size {
+            break;
+        }
+        pos = end;
+    }
+    Ok(pos)
 }
 
 impl<W: Write + Truncate> LogFile<W> {
@@ -132,6 +162,63 @@ mod tests {
 
     fn log(budget: usize) -> LogFile<Fake> {
         LogFile::new(Fake { data: Vec::new(), budget, truncate_fails: false }, 0)
+    }
+
+    /// Two complete records followed by `tail`; returns (bytes, end of record 2).
+    fn torn(tail: &[u8]) -> (Vec<u8>, u64) {
+        let mut out = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"one\n", &mut out);
+        logfmt::encode(Stream::Stderr, 2, b"two\n", &mut out);
+        let good = out.len() as u64;
+        out.extend_from_slice(tail);
+        (out, good)
+    }
+
+    #[test]
+    fn open_repairs_a_torn_tail() {
+        let mut third = Vec::new();
+        logfmt::encode(Stream::Stdout, 3, b"three\n", &mut third);
+        let mut garbage = third.clone();
+        garbage[0] = 9;
+        let cases: [(&str, &[u8]); 5] = [
+            ("header only", &third[..logfmt::HEADER_LEN]),
+            ("partial header", &third[..5]),
+            ("half body", &third[..third.len() - 3]),
+            ("garbage stream byte", &garbage),
+            ("exit record", &{
+                let mut e = Vec::new();
+                logfmt::encode_exit(0, &mut e);
+                e
+            }),
+        ];
+        for (name, tail) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("logs/container.log");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let (bytes, good) = torn(tail);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut l = LogFile::open(&path).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), good, "{name}");
+            assert_eq!(l.len, good, "{name}");
+            let mut rec = Vec::new();
+            logfmt::encode(Stream::Stdout, 4, b"four\n", &mut rec);
+            assert!(l.append(&rec).is_none());
+            let recs: Vec<_> = logfmt::Reader::new(std::fs::File::open(&path).unwrap()).map(Result::unwrap).collect();
+            let data: Vec<&[u8]> = recs.iter().map(|r| r.data.as_slice()).collect();
+            assert_eq!(data, [&b"one\n"[..], b"two\n", b"four\n"], "{name}");
+        }
+    }
+
+    #[test]
+    fn open_keeps_an_intact_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("container.log");
+        let (bytes, good) = torn(b"");
+        std::fs::write(&path, &bytes).unwrap();
+        let l = LogFile::open(&path).unwrap();
+        assert_eq!((l.len, std::fs::metadata(&path).unwrap().len()), (good, good));
+        let empty = dir.path().join("new.log");
+        assert_eq!(LogFile::open(&empty).unwrap().len, 0);
     }
 
     #[test]
