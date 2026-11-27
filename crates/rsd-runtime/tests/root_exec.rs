@@ -28,6 +28,10 @@ impl Drop for Ctr {
     }
 }
 
+/// Namespaces an exec must share with the container's init (the network one too, since
+/// `testing::prepare` uses `NetworkMode::None`).
+const NAMESPACES: [&str; 6] = ["pid", "mnt", "uts", "ipc", "net", "cgroup"];
+
 fn exec_spec(args: &[&str]) -> ExecSpec {
     ExecSpec {
         args: args.iter().map(|s| s.to_string()).collect(),
@@ -57,12 +61,30 @@ fn exec_joins_the_running_container() {
         let out = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &e).map(collect));
         let missing = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &exec_spec(&["nope"])).map(collect));
         let pidns_after = fs::read_link("/proc/self/ns/pid_for_children").unwrap();
+        // Compare the namespaces of a long-running exec with the init's, from the host.
+        let ns = match exec_in(init.pidfd.as_fd(), &c.spec, &exec_spec(&["sleep", "30"])) {
+            Ok(p) => {
+                let links = NAMESPACES
+                    .iter()
+                    .map(|n| {
+                        let link = |pid: i32| fs::read_link(format!("/proc/{pid}/ns/{n}")).unwrap();
+                        (n.to_string(), link(init.pid) == link(p.pid))
+                    })
+                    .collect::<Vec<_>>();
+                p.signal(libc::SIGKILL).unwrap();
+                p.wait().unwrap();
+                links
+            }
+            Err(e) => vec![(format!("exec: {e}"), false)],
+        };
         init.signal(libc::SIGKILL).unwrap();
         init.wait().unwrap();
-        serde_json::to_string(&(out, missing, pidns_before == pidns_after)).unwrap()
+        serde_json::to_string(&(out, missing, pidns_before == pidns_after, ns)).unwrap()
     });
-    let (out, missing, restored): (Outcome, Outcome, bool) =
+    let (out, missing, restored, ns): (Outcome, Outcome, bool, Vec<(String, bool)>) =
         serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(ns.len(), NAMESPACES.len(), "{ns:?}");
+    assert!(ns.iter().all(|(_, same)| *same), "exec shares the init's namespaces: {ns:?}");
     let lines: Vec<&str> = out.stdout().lines().collect();
     assert_ne!(lines[0], "1", "exec is not the container's init");
     assert!(lines[0].parse::<u32>().unwrap() < 100, "pid is from the container's namespace: {}", lines[0]);
@@ -108,6 +130,57 @@ fn stdin_pipe_reaches_the_container() {
     });
     let o: Outcome = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
     assert_eq!(o.stdout(), "piped\n");
+}
+
+#[test]
+fn exec_tty_mode_gives_a_terminal() {
+    let c = Ctr::new(&["sleep", "30"]);
+    let json = in_child(|| {
+        let init = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let mut e = exec_spec(&["sh", "-c", "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo is-a-tty; echo TERM=$TERM"]);
+        e.tty = true;
+        let out = match exec_in(init.pidfd.as_fd(), &c.spec, &e) {
+            Ok(mut p) => {
+                let out = read_pty(p.io.pty_master.take());
+                let st = p.wait().unwrap();
+                format!("{}|{out}", st.code)
+            }
+            Err(e) => format!("exec: {e}|"),
+        };
+        init.signal(libc::SIGKILL).unwrap();
+        init.wait().unwrap();
+        out
+    });
+    let (code, out) = json.split_once('|').unwrap();
+    assert_eq!(code, "0", "{json}");
+    assert!(out.contains("is-a-tty"), "{out}");
+    assert!(out.contains("TERM=xterm"), "{out}");
+}
+
+#[test]
+fn exec_stdin_pipe_reaches_the_process() {
+    let c = Ctr::new(&["sleep", "30"]);
+    let json = in_child(|| {
+        let init = match spawn(&c.spec) {
+            Ok(p) => p,
+            Err(e) => return format!("spawn: {e}"),
+        };
+        let mut e = exec_spec(&["cat"]);
+        e.stdin = true;
+        let out = outcome_of(exec_in(init.pidfd.as_fd(), &c.spec, &e).map(|mut p| {
+            let stdin = p.io.stdin.take().unwrap();
+            std::io::Write::write_all(&mut fs::File::from(stdin), b"exec-piped\n").unwrap();
+            collect(p)
+        }));
+        init.signal(libc::SIGKILL).unwrap();
+        init.wait().unwrap();
+        serde_json::to_string(&out).unwrap()
+    });
+    let o: Outcome = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(o.stdout(), "exec-piped\n");
 }
 
 #[test]

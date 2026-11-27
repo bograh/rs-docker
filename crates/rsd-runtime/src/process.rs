@@ -168,6 +168,17 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
 /// its cgroup; the child then joins the mount, UTS, IPC, cgroup and network namespaces,
 /// resolves the user from the container's files, drops privileges and execs.
 ///
+/// The child is non-dumpable until `execve` and closes every descriptor inherited from the
+/// caller except the container's pidfd (until it has joined the namespaces) and the sync
+/// pipe, so container processes cannot reach host files through it.
+///
+/// Known limits:
+/// - A root process in the container can still stop or kill the exec child before its
+///   `execve` (it is in the container's PID namespace); that only denies the exec, the
+///   same as with runc.
+/// - In TTY mode the pty comes from the caller's (host) devpts, not the container's
+///   `/dev/pts` instance, so e.g. `tty` inside the container cannot name it.
+///
 /// The caller must be single-threaded (rsd-shim is).
 pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -> Result<Process> {
     exec.validate()?;
@@ -193,6 +204,9 @@ pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -
     // `exec_child_main` ends in execve or _exit.
     let cloned = unsafe { sys::clone3(&mut args) };
     if let Ok(0) = cloned {
+        // The child does not need these; drop them before anything else can look.
+        drop(cgroup);
+        drop(own_pidns);
         drop(sync_r);
         setup::exec_child_main(container, spec, exec, &child_io, &parent, sync_w);
     }

@@ -357,6 +357,49 @@ pub fn cloexec_from(first: RawFd) -> io::Result<()> {
     cloexec_range(first, end)
 }
 
+/// Close every descriptor `>= first` except those in `keep` (ascending order). Uses
+/// `close_range`, or, on kernels without it, `close` on each descriptor below
+/// `RLIMIT_NOFILE`. Any `OwnedFd`/`File` still wrapping a closed number must never be
+/// dropped afterwards; this is meant for a cloned child that ends in execve or _exit.
+pub fn close_fds_except(first: RawFd, keep: &[RawFd]) -> io::Result<()> {
+    debug_assert!(keep.windows(2).all(|w| w[0] < w[1]), "keep must be ascending");
+    let mut lo = first.max(0) as libc::c_uint;
+    for &k in keep {
+        if k < 0 || (k as libc::c_uint) < lo {
+            continue;
+        }
+        let k = k as libc::c_uint;
+        if k > lo {
+            close_span(lo, k - 1)?;
+        }
+        lo = k + 1;
+    }
+    close_span(lo, libc::c_uint::MAX)
+}
+
+fn close_span(lo: libc::c_uint, hi: libc::c_uint) -> io::Result<()> {
+    // SAFETY: close_range with integer arguments only.
+    if unsafe { libc::close_range(lo, hi, 0) } == 0 {
+        return Ok(());
+    }
+    close_span_loop(lo, hi)
+}
+
+/// `close_range` fallback: close each descriptor in `lo..=hi` below the soft
+/// `RLIMIT_NOFILE` (closed ones are skipped).
+fn close_span_loop(lo: libc::c_uint, hi: libc::c_uint) -> io::Result<()> {
+    // SAFETY: rlimit is plain old data; getrlimit fills it.
+    let mut lim: libc::rlimit = unsafe { mem::zeroed() };
+    // SAFETY: getrlimit writes into the rlimit we own.
+    cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) })?;
+    let end = lim.rlim_cur.min(i32::MAX as libc::rlim_t) as u64;
+    for fd in u64::from(lo)..=u64::from(hi).min(end.saturating_sub(1)) {
+        // SAFETY: closing a descriptor number; EBADF for unused numbers is harmless.
+        unsafe { libc::close(fd as RawFd) };
+    }
+    Ok(())
+}
+
 /// Set `FD_CLOEXEC` on each open descriptor in `first..end` (closed ones are skipped).
 pub fn cloexec_range(first: RawFd, end: RawFd) -> io::Result<()> {
     for fd in first..end {
@@ -397,5 +440,58 @@ mod tests {
         // Closed descriptors are skipped, not errors.
         let closed = hi + 1000;
         cloexec_range(closed, closed + 1).unwrap();
+    }
+
+    /// Run `f` in a forked child (closing descriptors is process-wide, and the harness is
+    /// multi-threaded); true if it returned true.
+    fn in_fork(f: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child only runs `f` (plain syscalls) and _exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(false);
+            // SAFETY: leave the forked test process immediately.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: reap the child we forked.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+
+    fn is_open(fd: RawFd) -> bool {
+        // SAFETY: fcntl on a descriptor number; no memory is passed.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+    }
+
+    /// Open descriptors at 100..=105 (no close-on-exec), above whatever the harness holds.
+    fn open_block() -> Vec<RawFd> {
+        (100..=105)
+            .map(|n| {
+                // SAFETY: F_DUPFD with integer arguments.
+                let fd = unsafe { libc::fcntl(0, libc::F_DUPFD, n) };
+                assert_eq!(fd, n);
+                fd
+            })
+            .collect()
+    }
+
+    #[test]
+    fn close_fds_except_keeps_only_the_listed_descriptors() {
+        assert!(in_fork(|| {
+            let fds = open_block();
+            close_fds_except(3, &[101, 104]).unwrap();
+            let open: Vec<RawFd> = (3..200).filter(|&fd| is_open(fd)).collect();
+            fds.len() == 6 && open == [101, 104] && is_open(0) && is_open(1) && is_open(2)
+        }));
+    }
+
+    #[test]
+    fn close_span_fallback_closes_the_range() {
+        assert!(in_fork(|| {
+            open_block();
+            close_span_loop(101, 103).unwrap();
+            [100, 104, 105].iter().all(|&fd| is_open(fd)) && ![101, 102, 103].iter().any(|&fd| is_open(fd))
+        }));
     }
 }

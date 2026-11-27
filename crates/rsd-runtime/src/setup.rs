@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
@@ -67,6 +67,9 @@ pub(crate) fn child_main(
     parent: &OwnedFd,
     sync: OwnedFd,
 ) -> ! {
+    if let Err(e) = make_undumpable() {
+        report_and_exit(sync, &e);
+    }
     if let Err(e) = die_with_parent(parent) {
         report_and_exit(sync, &e);
     }
@@ -77,6 +80,17 @@ pub(crate) fn child_main(
         Err(_) => SetupError::msg("setup", "panic during container setup"),
     };
     report_and_exit(sync, &err)
+}
+
+/// Make this child non-dumpable until `execve` (which resets it for the new image). While
+/// it still holds the shim's descriptors (host cgroupfs dir, pidfds, pipes) and runs the
+/// shim binary, this keeps processes without CAP_SYS_PTRACE in the initial user namespace
+/// (container root included) from reaching them via `/proc/<pid>/fd` or `/proc/<pid>/exe`,
+/// or from ptracing it (CVE-2024-21626, CVE-2019-5736 classes).
+pub(crate) fn make_undumpable() -> Result<(), SetupError> {
+    // SAFETY: prctl with integer arguments only.
+    let r = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
+    step("make non-dumpable", sys::cvt(r)).map(drop)
 }
 
 /// Have the kernel SIGKILL this child if the spawning thread dies during setup, closing the
@@ -147,11 +161,15 @@ pub(crate) fn exec_child_main(
     parent: &OwnedFd,
     sync: OwnedFd,
 ) -> ! {
+    if let Err(e) = make_undumpable() {
+        report_and_exit(sync, &e);
+    }
     if let Err(e) = die_with_parent(parent) {
         report_and_exit(sync, &e);
     }
+    let sync_fd = sync.as_raw_fd();
     // A panic must not unwind out of here into the copy of the parent's stack.
-    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_exec(container, spec, exec, stdio))) {
+    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_exec(container, spec, exec, stdio, sync_fd))) {
         Ok(Ok(never)) => match never {},
         Ok(Err(e)) => e,
         Err(_) => SetupError::msg("exec", "panic during exec setup"),
@@ -164,15 +182,23 @@ fn init_exec(
     spec: &RuntimeSpec,
     exec: &ExecSpec,
     stdio: &ChildStdio,
+    sync: RawFd,
 ) -> Result<Infallible, SetupError> {
     reset_signals();
     setup_stdio(stdio)?;
+    // Close everything inherited from the shim except what is still needed: the
+    // container's pidfd (until setns) and the sync pipe. The owners of the closed numbers
+    // live in the parent's stack frames, which this child never returns to.
+    let mut keep = [container.as_raw_fd(), sync];
+    keep.sort_unstable();
+    step("close inherited descriptors", sys::close_fds_except(3, &keep))?;
     let mut namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
     if spec.network != NetworkMode::Host {
         namespaces |= libc::CLONE_NEWNET;
     }
     // Joining the mount namespace also moves our root and cwd to the container's root.
     step("join container namespaces", sys::setns(container, namespaces))?;
+    step("close inherited descriptors", sys::close_fds_except(3, &[sync]))?;
     let user = resolve_container_user(exec.user.as_deref().unwrap_or(&spec.process.user))?;
     let env = environ::merge_env(&spec.process.env, &exec.env);
     let env = environ::finalize_env(&env, &spec.hostname, &user.home, exec.tty);
@@ -492,5 +518,37 @@ mod tests {
         let big = d.path().join("big");
         fs::write(&big, vec![b'a'; MAX_ID_FILE as usize + 1]).unwrap();
         assert!(read_optional(&big).unwrap_err().message.contains("larger than"));
+    }
+
+    #[test]
+    fn make_undumpable_clears_the_dumpable_flag() {
+        // SAFETY: the child only makes prctl calls and _exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let ok = make_undumpable().is_ok()
+                // SAFETY: prctl with integer arguments only.
+                && unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 0;
+            // SAFETY: leave the forked test process immediately.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: reap the child we forked.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+        // SAFETY: as above, in this (still dumpable) test process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
+    }
+
+    #[test]
+    fn setup_children_turn_undumpable_before_anything_else() {
+        // Code-level ordering check: the first statement of each child entry point.
+        let src = include_str!("setup.rs");
+        for entry in ["pub(crate) fn child_main(", "pub(crate) fn exec_child_main("] {
+            let body = &src[src.find(entry).unwrap()..];
+            let body = &body[body.find(") -> ! {").unwrap() + 8..];
+            let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")).unwrap();
+            assert!(first.starts_with("if let Err(e) = make_undumpable()"), "{entry}: {first}");
+        }
     }
 }
