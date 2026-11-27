@@ -1,0 +1,9 @@
+//! Linux container primitives for rsd: the runtime spec, the shim wire formats (log records
+//! and control protocol), cgroup v2, overlay rootfs mounts, and process launch via `clone3`.
+//! Has no async runtime and no daemon knowledge; `rsd-shim` and `rsdd` both build on it.
+pub mod error;
+pub mod logfmt;
+pub mod spec;
+
+pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
+pub use spec::{BindMount, Cleanup, ExecSpec, NetworkMode, ProcessSpec, RuntimeSpec};
