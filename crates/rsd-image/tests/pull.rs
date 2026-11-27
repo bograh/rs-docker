@@ -47,10 +47,7 @@ async fn pulls_multi_arch_image_with_token_auth() {
         std::fs::read_to_string(store.layer_dir(&rec.chain_ids[0]).join("etc/os-release")).unwrap(),
         "ID=test\n"
     );
-    assert_eq!(
-        std::fs::read_to_string(store.layer_dir(&rec.chain_ids[1]).join("app/hello.txt")).unwrap(),
-        "hello\n"
-    );
+    assert_eq!(std::fs::read_to_string(store.layer_dir(&rec.chain_ids[1]).join("app/hello.txt")).unwrap(), "hello\n");
     assert_eq!(store.get_image(&fx.reference("v1")).unwrap(), rec);
     assert!(matches!(events.first(), Some(PullProgress::Resolved { layers: 2, .. })));
     assert!(matches!(events.last(), Some(PullProgress::Done { .. })));

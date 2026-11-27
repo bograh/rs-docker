@@ -37,12 +37,8 @@ mod tests {
     #[test]
     fn pull_progress_is_tagged_by_status() {
         let p = PullProgress::LayerDone { digest: "sha256:ab".into() };
-        assert_eq!(
-            serde_json::to_string(&p).unwrap(),
-            r#"{"status":"layer_done","digest":"sha256:ab"}"#
-        );
-        let back: PullProgress =
-            serde_json::from_str(r#"{"status":"done","image_id":"sha256:cd"}"#).unwrap();
+        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"status":"layer_done","digest":"sha256:ab"}"#);
+        let back: PullProgress = serde_json::from_str(r#"{"status":"done","image_id":"sha256:cd"}"#).unwrap();
         assert_eq!(back, PullProgress::Done { image_id: "sha256:cd".into() });
     }
 }

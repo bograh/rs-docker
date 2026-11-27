@@ -54,10 +54,7 @@ mod tests {
     #[test]
     fn serializes_snake_case_code() {
         let e = ApiError::not_found("no such container: x");
-        assert_eq!(
-            serde_json::to_string(&e).unwrap(),
-            r#"{"code":"not_found","message":"no such container: x"}"#
-        );
+        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"code":"not_found","message":"no such container: x"}"#);
     }
 
     #[test]

@@ -17,8 +17,5 @@ fn file_whiteout_is_char_device_0_0() {
 fn opaque_whiteout_sets_trusted_xattr() {
     let dir = tempfile::tempdir().unwrap();
     overlay_whiteout(dir.path(), WhiteoutKind::Opaque).unwrap();
-    assert_eq!(
-        xattr::get(dir.path(), "trusted.overlay.opaque").unwrap().as_deref(),
-        Some(&b"y"[..])
-    );
+    assert_eq!(xattr::get(dir.path(), "trusted.overlay.opaque").unwrap().as_deref(), Some(&b"y"[..]));
 }

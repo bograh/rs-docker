@@ -93,10 +93,7 @@ pub async fn serve(mode: Mode) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let tars = [
-        layer_tar(&[("etc/os-release", b"ID=test\n")]),
-        layer_tar(&[("app/hello.txt", b"hello\n")]),
-    ];
+    let tars = [layer_tar(&[("etc/os-release", b"ID=test\n")]), layer_tar(&[("app/hello.txt", b"hello\n")])];
     let blobs: Vec<Vec<u8>> = tars.iter().map(|t| gzip(t)).collect();
     let mut diff_ids: Vec<Digest> = tars.iter().map(|t| Digest::of(t)).collect();
     if mode == Mode::WrongDiffId {
@@ -161,10 +158,8 @@ pub async fn serve(mode: Mode) -> Fixture {
     } else {
         serde_json::to_vec(&index).unwrap()
     };
-    objects.insert(
-        "test/app/manifests/v1".to_string(),
-        ("application/vnd.oci.image.index.v1+json".to_string(), tag_body),
-    );
+    objects
+        .insert("test/app/manifests/v1".to_string(), ("application/vnd.oci.image.index.v1+json".to_string(), tag_body));
     objects.insert(
         format!("test/app/manifests/{manifest_digest}"),
         ("application/vnd.oci.image.manifest.v1+json".to_string(), manifest_bytes),
@@ -178,7 +173,8 @@ pub async fn serve(mode: Mode) -> Fixture {
     }
 
     let blob_gets = Arc::new(AtomicUsize::new(0));
-    let state = Served { objects: Arc::new(objects), blob_gets: blob_gets.clone(), realm: format!("http://{addr}/token") };
+    let state =
+        Served { objects: Arc::new(objects), blob_gets: blob_gets.clone(), realm: format!("http://{addr}/token") };
     let app = Router::new()
         .route("/token", get(|| async { axum::Json(serde_json::json!({ "token": TOKEN })) }))
         .route("/v2/{*path}", get(registry))

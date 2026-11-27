@@ -13,9 +13,7 @@ pub struct Digest(String);
 
 impl Digest {
     pub fn parse(s: &str) -> Result<Self> {
-        let hex = s
-            .strip_prefix("sha256:")
-            .ok_or_else(|| ImageError::InvalidDigest(s.to_string()))?;
+        let hex = s.strip_prefix("sha256:").ok_or_else(|| ImageError::InvalidDigest(s.to_string()))?;
         Self::from_hex(hex).map_err(|_| ImageError::InvalidDigest(s.to_string()))
     }
 

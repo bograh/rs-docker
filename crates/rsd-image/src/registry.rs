@@ -95,12 +95,8 @@ impl RegistryClient {
         let resp = self
             .send(r, |c| c.get(&url).header(header::ACCEPT, ACCEPT_MANIFESTS), || ImageError::NotFound(r.familiar()))
             .await?;
-        let media_type = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
+        let media_type =
+            resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         let body = read_capped(resp, MAX_MANIFEST_BYTES).await?;
         let digest = Digest::of(&body);
         if let Ok(expected) = Digest::parse(object) {
@@ -166,9 +162,7 @@ impl RegistryClient {
             return Err(ImageError::Registry(format!("token request failed: {}", resp.status())));
         }
         let t: TokenResponse = serde_json::from_slice(&read_capped(resp, MAX_TOKEN_BYTES).await?)?;
-        t.token
-            .or(t.access_token)
-            .ok_or_else(|| ImageError::Registry("token response had no token".into()))
+        t.token.or(t.access_token).ok_or_else(|| ImageError::Registry("token response had no token".into()))
     }
 }
 

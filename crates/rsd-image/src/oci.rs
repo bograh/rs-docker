@@ -156,10 +156,7 @@ mod tests {
         assert_eq!(m.layers[0].size, 2);
         let sniffed = parse_manifest("application/json; charset=utf-8", body.as_bytes()).unwrap();
         assert!(matches!(sniffed, Manifest::Image(_)));
-        assert!(matches!(
-            parse_manifest("text/plain", b"{}"),
-            Err(ImageError::UnsupportedMediaType(_))
-        ));
+        assert!(matches!(parse_manifest("text/plain", b"{}"), Err(ImageError::UnsupportedMediaType(_))));
     }
 
     #[test]

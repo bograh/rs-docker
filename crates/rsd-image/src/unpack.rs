@@ -123,11 +123,8 @@ fn resolve_inside(root: &Path, rel: &Path, is_dir: bool) -> io::Result<PathBuf> 
             Component::ParentDir | Component::Prefix(_) => return Err(unsafe_path(rel, "contains ..")),
         }
     }
-    let (dir_part, leaf) = if is_dir {
-        (clean.as_path(), None)
-    } else {
-        (clean.parent().unwrap_or(Path::new("")), clean.file_name())
-    };
+    let (dir_part, leaf) =
+        if is_dir { (clean.as_path(), None) } else { (clean.parent().unwrap_or(Path::new("")), clean.file_name()) };
 
     let mut cur = root.to_path_buf();
     for c in dir_part.components() {
@@ -239,10 +236,7 @@ mod tests {
         let (dest, res, seen) = unpack(&data);
         res.unwrap();
         let root = dest.path().canonicalize().unwrap();
-        assert_eq!(
-            seen,
-            vec![(root.join("etc/gone"), WhiteoutKind::File), (root.join("var"), WhiteoutKind::Opaque)]
-        );
+        assert_eq!(seen, vec![(root.join("etc/gone"), WhiteoutKind::File), (root.join("var"), WhiteoutKind::Opaque)]);
         assert!(!root.join("etc/.wh.gone").exists());
         assert!(root.join("var").is_dir());
     }

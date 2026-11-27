@@ -50,10 +50,7 @@ mod tests {
         assert_eq!(ApiError::from(ImageError::NotFound("x".into())).code, ErrorCode::NotFound);
         assert_eq!(ApiError::from(ImageError::Ambiguous("ab".into())).code, ErrorCode::Conflict);
         assert_eq!(ApiError::from(ImageError::InvalidDigest("z".into())).code, ErrorCode::Invalid);
-        assert_eq!(
-            ApiError::from(ImageError::InvalidReference("A".into(), "uppercase")).code,
-            ErrorCode::Invalid
-        );
+        assert_eq!(ApiError::from(ImageError::InvalidReference("A".into(), "uppercase")).code, ErrorCode::Invalid);
         assert_eq!(ApiError::from(ImageError::Registry("boom".into())).code, ErrorCode::Internal);
     }
 }

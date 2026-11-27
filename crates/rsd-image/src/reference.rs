@@ -104,9 +104,7 @@ fn is_valid_path_component(c: &str) -> bool {
     let is_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     match (c.bytes().next(), c.bytes().last()) {
         (Some(first), Some(last)) => {
-            is_edge(first)
-                && is_edge(last)
-                && c.bytes().all(|b| is_edge(b) || matches!(b, b'.' | b'_' | b'-'))
+            is_edge(first) && is_edge(last) && c.bytes().all(|b| is_edge(b) || matches!(b, b'.' | b'_' | b'-'))
         }
         _ => false,
     }

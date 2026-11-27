@@ -5,8 +5,8 @@ mod digest;
 mod error;
 pub mod oci;
 mod platform;
-pub mod registry;
 mod reference;
+pub mod registry;
 mod store;
 
 pub use chain::chain_ids;
