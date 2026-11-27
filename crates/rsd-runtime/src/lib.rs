@@ -4,8 +4,10 @@
 pub mod cgroup;
 pub mod error;
 pub mod logfmt;
+pub mod overlay;
 pub mod proto;
 pub mod spec;
+pub mod sys;
 
 pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
 pub use spec::{BindMount, Cleanup, ExecSpec, NetworkMode, ProcessSpec, RuntimeSpec};
