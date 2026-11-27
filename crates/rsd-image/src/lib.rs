@@ -12,3 +12,6 @@ pub use digest::{Digest, Hasher, HashingReader};
 pub use error::{ImageError, Result};
 pub use platform::Platform;
 pub use reference::Reference;
+
+pub mod unpack;
+pub use unpack::{UnpackOptions, WhiteoutKind};
