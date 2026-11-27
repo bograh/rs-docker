@@ -7,10 +7,15 @@ pub mod environ;
 pub mod error;
 pub mod logfmt;
 pub mod overlay;
+pub mod process;
 pub mod proto;
+mod setup;
 pub mod spec;
 pub mod sys;
+#[cfg(feature = "test-support")]
+pub mod testing;
 pub mod user;
 
 pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
+pub use process::{ContainerIo, Process, WaitStatus, spawn};
 pub use spec::{BindMount, Cleanup, ExecSpec, NetworkMode, ProcessSpec, RuntimeSpec};

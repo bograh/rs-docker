@@ -1,6 +1,9 @@
 //! Thin, checked wrappers over raw libc calls, shared with rsd-shim.
 use std::ffi::CString;
+use std::fs;
 use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
@@ -48,4 +51,243 @@ pub fn umount2(target: &Path, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: target is a NUL-terminated string alive for the call.
     cvt(unsafe { libc::umount2(target.as_ptr(), flags) })?;
     Ok(())
+}
+
+/// A close-on-exec pipe: (read end, write end).
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 writes two descriptors into the array.
+    cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    // SAFETY: both descriptors were just created and are owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A new pseudo-terminal from the host's devpts: (master, slave), both close-on-exec.
+pub fn openpty() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two descriptors; null name/termios/winsize are allowed.
+    cvt(unsafe { libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), ptr::null()) })?;
+    // SAFETY: both descriptors were just created and are owned by nobody else.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    set_cloexec(master.as_raw_fd(), true)?;
+    set_cloexec(slave.as_raw_fd(), true)?;
+    Ok((master, slave))
+}
+
+pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
+    // SAFETY: fcntl on a caller-provided descriptor; no memory is passed.
+    let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+    let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
+    // SAFETY: as above.
+    cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) })?;
+    Ok(())
+}
+
+pub fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> io::Result<()> {
+    // SAFETY: fcntl on a live descriptor; no memory is passed.
+    let flags = cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })?;
+    let flags = if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+    // SAFETY: as above.
+    cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) })?;
+    Ok(())
+}
+
+/// A close-on-exec duplicate of `fd` numbered 3 or higher.
+pub fn dup_high(fd: RawFd) -> io::Result<RawFd> {
+    // SAFETY: fcntl on a caller-provided descriptor; no memory is passed.
+    cvt(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) })
+}
+
+/// Make `target` refer to `fd`'s file, without close-on-exec.
+pub fn dup_onto(fd: RawFd, target: RawFd) -> io::Result<()> {
+    if fd == target {
+        return set_cloexec(fd, false);
+    }
+    // SAFETY: dup2 on caller-provided descriptor numbers; no memory is passed.
+    cvt(unsafe { libc::dup2(fd, target) })?;
+    Ok(())
+}
+
+/// read(2), retrying on EINTR.
+pub fn read(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: buf is a valid writable buffer of the given length.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// write(2), retrying on EINTR.
+pub fn write(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: buf is a valid readable buffer of the given length.
+        let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+pub fn write_all(fd: BorrowedFd<'_>, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = write(fd, buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+/// poll(2), retrying on EINTR. Returns the number of ready descriptors.
+pub fn poll(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> io::Result<usize> {
+    loop {
+        // SAFETY: fds is a valid array of pollfd of the given length.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Set a terminal's window size.
+pub fn set_winsize(fd: BorrowedFd<'_>, rows: u16, cols: u16) -> io::Result<()> {
+    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: TIOCSWINSZ reads one winsize struct that lives for the call.
+    cvt(unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) })?;
+    Ok(())
+}
+
+/// setns(2) into the namespaces `nstype` of `fd` (a namespace file or a pidfd).
+pub fn setns(fd: BorrowedFd<'_>, nstype: libc::c_int) -> io::Result<()> {
+    // SAFETY: setns on a live descriptor; no memory is passed.
+    cvt(unsafe { libc::setns(fd.as_raw_fd(), nstype) })?;
+    Ok(())
+}
+
+/// Send `sig` to the process behind `pidfd`.
+pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: pidfd_send_signal with a null siginfo and no flags.
+    let r = unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), sig, ptr::null::<libc::siginfo_t>(), 0)
+    };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// waitid(P_PIDFD) with `options` (WEXITED plus maybe WNOHANG): `Some((si_code, si_status))`
+/// once the process has exited (and is reaped), `None` if WNOHANG and it is still running.
+pub fn waitid_pidfd(pidfd: BorrowedFd<'_>, options: libc::c_int) -> io::Result<Option<(libc::c_int, libc::c_int)>> {
+    loop {
+        // SAFETY: siginfo_t is plain old data; all-zero is valid.
+        let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+        // SAFETY: waitid writes into the siginfo_t we own.
+        let r = unsafe { libc::waitid(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t, &mut info, options) };
+        if r == -1 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        // SAFETY: after a successful waitid, si_pid/si_status are the SIGCHLD union fields.
+        let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+        return Ok(if pid == 0 { None } else { Some((info.si_code, status)) });
+    }
+}
+
+/// Raw `clone3` (glibc has no wrapper).
+///
+/// # Safety
+/// Behaves like `fork`: the caller must be single-threaded, and the child (return value 0)
+/// must finish with `execve` or `_exit` without returning into code that assumes it is the
+/// parent.
+pub unsafe fn clone3(args: &mut libc::clone_args) -> io::Result<libc::pid_t> {
+    // SAFETY: args is a valid clone_args of the size passed; the caller upholds the rest.
+    let r =
+        unsafe { libc::syscall(libc::SYS_clone3, args as *mut libc::clone_args, mem::size_of::<libc::clone_args>()) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r as libc::pid_t) }
+}
+
+/// Whether this process has exactly one thread.
+pub fn is_single_threaded() -> bool {
+    fs::read_dir("/proc/self/task").map(|d| d.count() == 1).unwrap_or(false)
+}
+
+pub fn setgroups(gids: &[u32]) -> io::Result<()> {
+    // SAFETY: raw syscall reading `gids.len()` gid_t values. Raw syscalls (not the glibc
+    // wrappers) are used for ID changes because glibc's versions broadcast to threads it
+    // believes exist, which is wrong in a raw-clone3 child.
+    let r = unsafe { libc::syscall(libc::SYS_setgroups, gids.len(), gids.as_ptr()) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+pub fn setresgid(gid: u32) -> io::Result<()> {
+    // SAFETY: raw syscall with integer arguments (see `setgroups`).
+    let r = unsafe { libc::syscall(libc::SYS_setresgid, gid, gid, gid) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+pub fn setresuid(uid: u32) -> io::Result<()> {
+    // SAFETY: raw syscall with integer arguments (see `setgroups`).
+    let r = unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// `pivot_root(".", ".")`: stack the old root on top of the cwd, to be detached next.
+pub fn pivot_root_cwd() -> io::Result<()> {
+    let dot = c".";
+    // SAFETY: both arguments are NUL-terminated string literals.
+    let r = unsafe { libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), dot.as_ptr()) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 4;
+
+/// `open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`: a detached copy of the mount tree at `path`
+/// (a recursive bind mount not yet attached anywhere). It stays usable after `pivot_root`
+/// hides `path`, unlike a plain bind from a path or O_PATH descriptor, which the kernel
+/// refuses (EINVAL) once the source mount is no longer in the caller's namespace.
+pub fn clone_tree(path: &Path) -> io::Result<OwnedFd> {
+    let c = cpath(path)?;
+    let flags = OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint | libc::AT_RECURSIVE as libc::c_uint;
+    // SAFETY: open_tree reads a NUL-terminated path alive for the call.
+    let r = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, c.as_ptr(), flags) };
+    if r == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: open_tree returned a new descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) })
+}
+
+/// Attach a tree from `clone_tree` at `target`.
+pub fn move_mount_to(tree: BorrowedFd<'_>, target: &Path) -> io::Result<()> {
+    let t = cpath(target)?;
+    let empty = c"";
+    // SAFETY: both paths are NUL-terminated strings alive for the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_FDCWD,
+            t.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }

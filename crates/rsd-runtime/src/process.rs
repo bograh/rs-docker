@@ -1,0 +1,194 @@
+//! Launching container processes with `clone3`, and waiting on / signalling them via pidfd.
+use std::fs::{File, OpenOptions};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use crate::error::{IoContext, Result, RuntimeError, SetupError};
+use crate::setup;
+use crate::spec::{NetworkMode, RuntimeSpec};
+use crate::sys;
+
+/// libc's `CLONE_INTO_CGROUP` constant overflows `c_int`; this is the kernel's value.
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+/// The shim's ends of a process's stdio.
+#[derive(Debug, Default)]
+pub struct ContainerIo {
+    /// Write end of the stdin pipe (non-TTY with `stdin: true`).
+    pub stdin: Option<OwnedFd>,
+    /// Read end of the stdout pipe (non-TTY).
+    pub stdout: Option<OwnedFd>,
+    /// Read end of the stderr pipe (non-TTY).
+    pub stderr: Option<OwnedFd>,
+    /// The pty master (TTY mode): output to read, input to write.
+    pub pty_master: Option<OwnedFd>,
+}
+
+/// A running container (or exec) process.
+#[derive(Debug)]
+pub struct Process {
+    /// Host PID.
+    pub pid: i32,
+    pub pidfd: OwnedFd,
+    pub io: ContainerIo,
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitStatus {
+    /// Exit status, or 128 + signal number when killed by a signal.
+    pub code: i32,
+    pub signal: Option<i32>,
+}
+
+/// Interpret waitid's `si_code`/`si_status`.
+pub fn wait_status(si_code: i32, si_status: i32) -> Option<WaitStatus> {
+    match si_code {
+        libc::CLD_EXITED => Some(WaitStatus { code: si_status, signal: None }),
+        libc::CLD_KILLED | libc::CLD_DUMPED => Some(WaitStatus { code: 128 + si_status, signal: Some(si_status) }),
+        _ => None,
+    }
+}
+
+impl Process {
+    /// Send `signal` via pidfd (never hits a recycled PID).
+    pub fn signal(&self, signal: i32) -> Result<()> {
+        sys::pidfd_send_signal(self.pidfd.as_fd(), signal).ctx(format!("signal {} with {signal}", self.pid))
+    }
+
+    /// Reap the process if it has exited.
+    pub fn try_wait(&self) -> Result<Option<WaitStatus>> {
+        self.wait_with(libc::WEXITED | libc::WNOHANG)
+    }
+
+    /// Block until the process exits, and reap it.
+    pub fn wait(&self) -> Result<WaitStatus> {
+        self.wait_with(libc::WEXITED)?.ok_or_else(|| RuntimeError::Protocol("waitid returned no status".into()))
+    }
+
+    fn wait_with(&self, options: libc::c_int) -> Result<Option<WaitStatus>> {
+        let r = sys::waitid_pidfd(self.pidfd.as_fd(), options).ctx(format!("wait for {}", self.pid))?;
+        Ok(r.and_then(|(code, status)| wait_status(code, status)))
+    }
+}
+
+/// The child's ends of its stdio, dup'ed onto 0/1/2 during setup.
+pub(crate) struct ChildStdio {
+    pub(crate) stdin: OwnedFd,
+    pub(crate) stdout: OwnedFd,
+    pub(crate) stderr: OwnedFd,
+    pub(crate) tty: bool,
+}
+
+pub(crate) fn make_stdio(tty: bool, stdin: bool) -> Result<(ChildStdio, ContainerIo)> {
+    if tty {
+        let (master, slave) = sys::openpty().ctx("openpty")?;
+        let child = ChildStdio {
+            stdin: slave.try_clone().ctx("dup pty")?,
+            stdout: slave.try_clone().ctx("dup pty")?,
+            stderr: slave,
+            tty: true,
+        };
+        return Ok((child, ContainerIo { pty_master: Some(master), ..ContainerIo::default() }));
+    }
+    let (child_in, parent_in) = if stdin {
+        let (r, w) = sys::pipe().ctx("stdin pipe")?;
+        (r, Some(w))
+    } else {
+        (OwnedFd::from(File::open("/dev/null").ctx("open /dev/null")?), None)
+    };
+    let (out_r, out_w) = sys::pipe().ctx("stdout pipe")?;
+    let (err_r, err_w) = sys::pipe().ctx("stderr pipe")?;
+    let child = ChildStdio { stdin: child_in, stdout: out_w, stderr: err_w, tty: false };
+    Ok((child, ContainerIo { stdin: parent_in, stdout: Some(out_r), stderr: Some(err_r), pty_master: None }))
+}
+
+pub(crate) fn open_dir(path: &Path) -> Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(path).ctx(format!("open {}", path.display()))
+}
+
+/// Start the container's init process: `clone3` into new PID/mount/UTS/IPC/cgroup (and,
+/// for `NetworkMode::None`, network) namespaces directly inside `spec.cgroup`; the child
+/// sets up the rootfs and execs `spec.process`. Returns once `execve` succeeded; a setup
+/// or exec failure is returned as `RuntimeError::Setup`.
+///
+/// The caller must be single-threaded (rsd-shim is); the cgroup and rootfs must be prepared.
+pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
+    spec.validate()?;
+    if !sys::is_single_threaded() {
+        return Err(RuntimeError::NotSingleThreaded);
+    }
+    let cgroup = open_dir(&spec.cgroup)?;
+    let netns = match &spec.network {
+        NetworkMode::Netns(p) => Some(File::open(p).ctx(format!("open netns {}", p.display()))?),
+        _ => None,
+    };
+    let (child_io, io) = make_stdio(spec.process.tty, spec.process.stdin)?;
+    let (sync_r, sync_w) = sys::pipe().ctx("sync pipe")?;
+
+    let mut flags = (libc::CLONE_NEWPID
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_PIDFD) as u64
+        | CLONE_INTO_CGROUP;
+    if spec.network == NetworkMode::None {
+        flags |= libc::CLONE_NEWNET as u64;
+    }
+    let mut pidfd: libc::c_int = -1;
+    // SAFETY: clone_args is plain old data; all-zero is valid (no stack, no tls).
+    let mut args: libc::clone_args = unsafe { mem::zeroed() };
+    args.flags = flags;
+    args.pidfd = &mut pidfd as *mut libc::c_int as u64;
+    args.exit_signal = libc::SIGCHLD as u64;
+    args.cgroup = cgroup.as_raw_fd() as u64;
+    // SAFETY: we checked that this process is single-threaded, and the child branch below
+    // never returns: `child_main` ends in execve or _exit.
+    let pid = unsafe { sys::clone3(&mut args) }.ctx("clone3")?;
+    if pid == 0 {
+        drop(sync_r);
+        setup::child_main(spec, &child_io, netns.as_ref(), sync_w);
+    }
+    // SAFETY: CLONE_PIDFD made the kernel store a new descriptor we now own.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    drop(child_io);
+    drop(sync_w);
+    finish_start(Process { pid, pidfd, io }, sync_r)
+}
+
+/// Wait for the child's verdict on the sync pipe: EOF without data means its `execve`
+/// succeeded (closing the close-on-exec write end); otherwise it sent a `SetupError`.
+pub(crate) fn finish_start(process: Process, sync_r: OwnedFd) -> Result<Process> {
+    let mut report = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = sys::read(sync_r.as_fd(), &mut buf).ctx("read sync pipe")?;
+        if n == 0 {
+            break;
+        }
+        report.extend_from_slice(&buf[..n]);
+    }
+    if report.is_empty() {
+        return Ok(process);
+    }
+    let _ = process.wait();
+    let err = serde_json::from_slice::<SetupError>(&report)
+        .unwrap_or_else(|_| SetupError::msg("setup", String::from_utf8_lossy(&report)));
+    Err(RuntimeError::Setup(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_wait_status() {
+        assert_eq!(wait_status(libc::CLD_EXITED, 3), Some(WaitStatus { code: 3, signal: None }));
+        assert_eq!(wait_status(libc::CLD_KILLED, 9), Some(WaitStatus { code: 137, signal: Some(9) }));
+        assert_eq!(wait_status(libc::CLD_DUMPED, 11), Some(WaitStatus { code: 139, signal: Some(11) }));
+        assert_eq!(wait_status(libc::CLD_STOPPED, 19), None);
+    }
+}

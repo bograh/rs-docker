@@ -1,0 +1,411 @@
+//! Code that runs in the cloned child between `clone3` and `execve`.
+//!
+//! The child is a copy of the single-threaded shim, so it may allocate and use std freely.
+//! Every failure becomes a `SetupError` sent to the parent over the sync pipe, after which
+//! the child `_exit`s with the error's Docker exit code.
+use std::convert::Infallible;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use crate::caps;
+use crate::environ;
+use crate::error::SetupError;
+use crate::process::ChildStdio;
+use crate::spec::{BindMount, NetworkMode, RuntimeSpec};
+use crate::sys;
+use crate::user::{self, ExecUser};
+
+const NOSUID_NODEV_NOEXEC: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+
+/// (name, major, minor) of the character devices in the container's `/dev`.
+const DEVICES: [(&str, u32, u32); 6] =
+    [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)];
+
+const DEV_SYMLINKS: [(&str, &str); 5] = [
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
+    ("/dev/ptmx", "pts/ptmx"),
+];
+
+/// Docker's masked paths: hidden behind /dev/null (files) or an empty read-only tmpfs (dirs).
+const MASKED_PATHS: [&str; 11] = [
+    "/proc/asound",
+    "/proc/acpi",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+
+/// Docker's read-only /proc paths.
+const READONLY_PATHS: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+
+fn step<T>(name: &str, r: io::Result<T>) -> Result<T, SetupError> {
+    r.map_err(|e| SetupError::new(name, &e))
+}
+
+/// Entry point of the container's init child. Never returns.
+pub(crate) fn child_main(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>, sync: OwnedFd) -> ! {
+    // A panic must not unwind out of here into the copy of the parent's stack.
+    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_container(spec, stdio, netns))) {
+        Ok(Ok(never)) => match never {},
+        Ok(Err(e)) => e,
+        Err(_) => SetupError::msg("setup", "panic during container setup"),
+    };
+    report_and_exit(sync, &err)
+}
+
+pub(crate) fn report_and_exit(sync: OwnedFd, err: &SetupError) -> ! {
+    if let Ok(bytes) = serde_json::to_vec(err) {
+        let _ = sys::write_all(sync.as_fd(), &bytes);
+    }
+    // SAFETY: _exit ends this child immediately without running the parent's atexit
+    // handlers or flushing its copied stdio buffers.
+    unsafe { libc::_exit(err.exit_code()) }
+}
+
+fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) -> Result<Infallible, SetupError> {
+    reset_signals();
+    setup_stdio(stdio)?;
+    match (&spec.network, netns) {
+        (NetworkMode::Netns(_), Some(f)) => step("join network namespace", sys::setns(f.as_fd(), libc::CLONE_NEWNET))?,
+        (NetworkMode::None, _) => step("bring up lo", loopback_up())?,
+        _ => {}
+    }
+    step("make mounts private", sys::mount(None, Path::new("/"), None, libc::MS_REC | libc::MS_PRIVATE, None))?;
+    let sources = open_bind_sources(&spec.mounts)?;
+    enter_rootfs(&spec.rootfs)?;
+    mount_system()?;
+    mount_binds(&spec.mounts, &sources)?;
+    mask_paths()?;
+    if !spec.hostname.is_empty() {
+        step("sethostname", set_hostname(&spec.hostname))?;
+    }
+    let user = resolve_container_user(&spec.process.user)?;
+    let env = environ::finalize_env(&spec.process.env, &spec.hostname, &user.home, spec.process.tty);
+    step("create working directory", fs::create_dir_all(&spec.process.cwd))?;
+    drop_privileges(&user)?;
+    exec_process(&spec.process.args, &env, &spec.process.cwd)
+}
+
+/// Unblock all signals and restore default dispositions (the shim blocks SIGCHLD and Rust
+/// ignores SIGPIPE; both would otherwise leak into the container through execve).
+pub(crate) fn reset_signals() {
+    // SAFETY: plain signal-mask and disposition calls on this (only) thread.
+    unsafe {
+        let mut set: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigprocmask(libc::SIG_SETMASK, &set, ptr::null_mut());
+        for sig in 1..32 {
+            if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
+/// New session; the TTY (if any) becomes the controlling terminal; stdio onto 0/1/2.
+pub(crate) fn setup_stdio(stdio: &ChildStdio) -> Result<(), SetupError> {
+    // SAFETY: setsid takes no arguments.
+    step("setsid", sys::cvt(unsafe { libc::setsid() }))?;
+    if stdio.tty {
+        // SAFETY: TIOCSCTTY on our pty slave with an integer argument.
+        step(
+            "set controlling terminal",
+            sys::cvt(unsafe { libc::ioctl(stdio.stdin.as_raw_fd(), libc::TIOCSCTTY, 0) }),
+        )?;
+    }
+    // Move all three above 2 first, so dup2-ing one cannot clobber another.
+    let fds = [stdio.stdin.as_raw_fd(), stdio.stdout.as_raw_fd(), stdio.stderr.as_raw_fd()];
+    let mut high = [0; 3];
+    for (h, fd) in high.iter_mut().zip(fds) {
+        *h = step("dup stdio", sys::dup_high(fd))?;
+    }
+    for (target, fd) in high.into_iter().enumerate() {
+        step("dup stdio", sys::dup_onto(fd, target as libc::c_int))?;
+        // SAFETY: `fd` came from dup_high above and is owned only here.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Ok(())
+}
+
+fn loopback_up() -> io::Result<()> {
+    // SAFETY: socket() has no memory-safety preconditions.
+    let fd = sys::cvt(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+    // SAFETY: fd was just returned by socket() and is owned only here.
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: ifreq is plain old data; all-zero is valid.
+    let mut req: libc::ifreq = unsafe { mem::zeroed() };
+    for (dst, src) in req.ifr_name.iter_mut().zip(b"lo") {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: SIOCGIFFLAGS fills the ifreq we own.
+    sys::cvt(unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) })?;
+    // SAFETY: SIOCGIFFLAGS initialised the flags member of the union.
+    unsafe { req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
+    // SAFETY: SIOCSIFFLAGS reads the ifreq we own.
+    sys::cvt(unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS, &req) })?;
+    Ok(())
+}
+
+struct BindSource {
+    tree: OwnedFd,
+    is_dir: bool,
+}
+
+/// Clone each bind source (a host path) into a detached mount tree while the host root is
+/// still reachable; they are attached inside the container after pivot_root.
+fn open_bind_sources(mounts: &[BindMount]) -> Result<Vec<BindSource>, SetupError> {
+    mounts
+        .iter()
+        .map(|m| {
+            let name = format!("bind source {}", m.source.display());
+            let is_dir = step(&name, fs::metadata(&m.source))?.is_dir();
+            let tree = step(&name, sys::clone_tree(&m.source))?;
+            Ok(BindSource { tree, is_dir })
+        })
+        .collect()
+}
+
+/// Make the rootfs a mount point, pivot into it and detach the old root.
+fn enter_rootfs(rootfs: &Path) -> Result<(), SetupError> {
+    step("bind rootfs", sys::mount(Some(rootfs), rootfs, None, libc::MS_BIND | libc::MS_REC, None))?;
+    step("chdir rootfs", std::env::set_current_dir(rootfs))?;
+    step("pivot_root", sys::pivot_root_cwd())?;
+    step("detach old root", sys::umount2(Path::new("."), libc::MNT_DETACH))?;
+    step("chdir /", std::env::set_current_dir("/"))
+}
+
+fn mount_fs(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+) -> Result<(), SetupError> {
+    let t = Path::new(target);
+    step(&format!("create {target}"), fs::create_dir_all(t))?;
+    step(&format!("mount {target}"), sys::mount(Some(Path::new(source)), t, Some(fstype), flags, data))
+}
+
+/// /proc, a minimal tmpfs /dev, /dev/pts, /dev/shm, /dev/mqueue, read-only /sys and cgroup.
+fn mount_system() -> Result<(), SetupError> {
+    mount_fs("proc", "/proc", "proc", NOSUID_NODEV_NOEXEC, None)?;
+    mount_fs("tmpfs", "/dev", "tmpfs", libc::MS_NOSUID | libc::MS_STRICTATIME, Some("mode=755,size=65536k"))?;
+    for (name, major, minor) in DEVICES {
+        let p = PathBuf::from("/dev").join(name);
+        step(&format!("mknod {}", p.display()), mknod_char(&p, major, minor))?;
+    }
+    for (link, target) in DEV_SYMLINKS {
+        step(&format!("symlink {link}"), std::os::unix::fs::symlink(target, link))?;
+    }
+    mount_fs(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some("newinstance,ptmxmode=0666,mode=0620,gid=5"),
+    )?;
+    mount_fs("shm", "/dev/shm", "tmpfs", NOSUID_NODEV_NOEXEC, Some("mode=1777,size=65536k"))?;
+    mount_fs("mqueue", "/dev/mqueue", "mqueue", NOSUID_NODEV_NOEXEC, None)?;
+    mount_fs("sysfs", "/sys", "sysfs", NOSUID_NODEV_NOEXEC | libc::MS_RDONLY, None)?;
+    mount_fs("cgroup", "/sys/fs/cgroup", "cgroup2", NOSUID_NODEV_NOEXEC | libc::MS_RDONLY, None)
+}
+
+fn mknod_char(p: &Path, major: u32, minor: u32) -> io::Result<()> {
+    let c = sys::cpath(p)?;
+    // SAFETY: c is a NUL-terminated path alive for the call.
+    sys::cvt(unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(major, minor)) })?;
+    // mknod applies the umask.
+    fs::set_permissions(p, fs::Permissions::from_mode(0o666))
+}
+
+fn mount_binds(mounts: &[BindMount], sources: &[BindSource]) -> Result<(), SetupError> {
+    for (m, src) in mounts.iter().zip(sources) {
+        let name = format!("bind mount {}", m.destination);
+        let target = Path::new(&m.destination);
+        step(&name, ensure_target(target, src.is_dir))?;
+        step(&name, sys::move_mount_to(src.tree.as_fd(), target))?;
+        if m.readonly {
+            step(&name, sys::mount(None, target, None, libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None))?;
+        }
+    }
+    Ok(())
+}
+
+/// Create a bind target matching its source's type. Runs after pivot_root, so symlinks in
+/// the path resolve inside the container.
+fn ensure_target(target: &Path, is_dir: bool) -> io::Result<()> {
+    if is_dir {
+        return fs::create_dir_all(target);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Ok(());
+    }
+    OpenOptions::new().write(true).create_new(true).mode(0o644).open(target).map(drop)
+}
+
+fn mask_paths() -> Result<(), SetupError> {
+    for p in MASKED_PATHS {
+        let path = Path::new(p);
+        let r = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(m) if m.is_dir() => sys::mount(Some(Path::new("tmpfs")), path, Some("tmpfs"), libc::MS_RDONLY, None),
+            Ok(_) => sys::mount(Some(Path::new("/dev/null")), path, None, libc::MS_BIND, None),
+        };
+        step(&format!("mask {p}"), r)?;
+    }
+    for p in READONLY_PATHS {
+        let path = Path::new(p);
+        if !path.exists() {
+            continue;
+        }
+        let name = format!("make {p} read-only");
+        step(&name, sys::mount(Some(path), path, None, libc::MS_BIND | libc::MS_REC, None))?;
+        step(
+            &name,
+            sys::mount(
+                None,
+                path,
+                None,
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | NOSUID_NODEV_NOEXEC,
+                None,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn set_hostname(name: &str) -> io::Result<()> {
+    // SAFETY: name points at `len` readable bytes.
+    sys::cvt(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) }).map(drop)
+}
+
+/// Resolve the user from the container's own `/etc/passwd` and `/etc/group`. Must run
+/// after pivot_root (or after joining the container's mount namespace), so absolute
+/// symlinks in the image resolve inside the container, never on the host.
+pub(crate) fn resolve_container_user(spec: &str) -> Result<ExecUser, SetupError> {
+    let passwd = read_optional("/etc/passwd")?;
+    let group = read_optional("/etc/group")?;
+    user::resolve_user(spec, passwd.as_deref(), group.as_deref()).map_err(|m| SetupError::msg("resolve user", m))
+}
+
+/// Largest `/etc/passwd` or `/etc/group` the runtime will read.
+const MAX_ID_FILE: u64 = 1 << 20;
+
+/// Read a container identity file: `None` if it does not exist; an error unless it is a
+/// regular file of at most `MAX_ID_FILE` bytes. Symlinks are followed (images commonly
+/// use them, and after pivot_root they resolve inside the container); `O_NONBLOCK` keeps a
+/// FIFO planted in the image from blocking setup before the type check rejects it.
+fn read_optional(path: impl AsRef<Path>) -> Result<Option<String>, SetupError> {
+    let path = path.as_ref();
+    let name = format!("read {}", path.display());
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SetupError::new(name, &e)),
+    };
+    let meta = step(&name, file.metadata())?;
+    if !meta.is_file() {
+        return Err(SetupError::msg(name, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    step(&name, file.take(MAX_ID_FILE + 1).read_to_end(&mut bytes))?;
+    if bytes.len() as u64 > MAX_ID_FILE {
+        return Err(SetupError::msg(name, format!("larger than {MAX_ID_FILE} bytes")));
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Drop privileges in the order `caps` requires: bounding set → Docker defaults; permitted
+/// and effective → Docker defaults (still including CAP_SETUID/CAP_SETGID), inheritable →
+/// none; no ambient caps; switch IDs (leaving uid 0 clears every capability for non-root
+/// users); no_new_privs.
+pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
+    let keep = caps::default_mask();
+    step("drop bounding capabilities", caps::drop_bounding(keep, caps::last_cap()))?;
+    step("set capabilities", caps::set_caps(keep))?;
+    step("clear ambient capabilities", caps::clear_ambient())?;
+    step("setgroups", sys::setgroups(&user.additional_gids))?;
+    step("setgid", sys::setresgid(user.gid))?;
+    step("setuid", sys::setresuid(user.uid))?;
+    step("set no_new_privs", caps::set_no_new_privs())
+}
+
+/// chdir, resolve the command in the process's PATH, and execve. Returns only on failure.
+pub(crate) fn exec_process(args: &[String], env: &[String], cwd: &str) -> Result<Infallible, SetupError> {
+    step(&format!("chdir {cwd}"), std::env::set_current_dir(cwd))?;
+    let arg0 = args.first().ok_or_else(|| SetupError::msg("exec", "empty command"))?;
+    let path = environ::find_executable(arg0, environ::path_var(env))?;
+    let to_c = |s: &[u8]| CString::new(s).map_err(|_| SetupError::msg("exec", "argument contains NUL"));
+    let c_path = to_c(path.as_os_str().as_bytes())?;
+    let c_args = args.iter().map(|a| to_c(a.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+    let c_env = env.iter().map(|e| to_c(e.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+    let argv: Vec<*const libc::c_char> = c_args.iter().map(|a| a.as_ptr()).chain([ptr::null()]).collect();
+    let envp: Vec<*const libc::c_char> = c_env.iter().map(|e| e.as_ptr()).chain([ptr::null()]).collect();
+    // Everything above stderr becomes close-on-exec; that includes the sync pipe, so a
+    // successful execve shows up in the parent as EOF.
+    // SAFETY: close_range with integer arguments only.
+    unsafe { libc::close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) };
+    // SAFETY: path, argv and envp are NUL-terminated (arrays of) C strings that outlive the call.
+    unsafe { libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    Err(SetupError::exec(arg0, &io::Error::last_os_error()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_optional_reads_regular_files_and_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        fs::write(&real, "root:x:0:0::/root:/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("link")).unwrap();
+        assert_eq!(read_optional(&real).unwrap().as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
+        assert_eq!(read_optional(d.path().join("link")).unwrap().as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
+        assert_eq!(read_optional(d.path().join("missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn read_optional_rejects_non_regular_files() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(read_optional(d.path()).unwrap_err().message.contains("not a regular file"));
+        let fifo = d.path().join("fifo");
+        let c = sys::cpath(&fifo).unwrap();
+        // SAFETY: c is a NUL-terminated path alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        // Must not block on the FIFO (no writer), and must reject it.
+        assert!(read_optional(&fifo).unwrap_err().message.contains("not a regular file"));
+    }
+
+    #[test]
+    fn read_optional_caps_size() {
+        let d = tempfile::tempdir().unwrap();
+        let exact = d.path().join("exact");
+        fs::write(&exact, vec![b'a'; MAX_ID_FILE as usize]).unwrap();
+        assert_eq!(read_optional(&exact).unwrap().map(|s| s.len()), Some(MAX_ID_FILE as usize));
+        let big = d.path().join("big");
+        fs::write(&big, vec![b'a'; MAX_ID_FILE as usize + 1]).unwrap();
+        assert!(read_optional(&big).unwrap_err().message.contains("larger than"));
+    }
+}
