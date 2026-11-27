@@ -15,7 +15,9 @@ pub enum WhiteoutKind {
 pub struct UnpackOptions {
     /// chown entries and restore xattrs (requires root).
     pub preserve_ownership: bool,
-    /// Materialize whiteouts in overlayfs format (requires root). When false they are skipped.
+    /// Tells the caller (the puller) whether its `on_whiteout` callback should materialize
+    /// whiteouts in overlayfs format via `overlay_whiteout` (requires root). `unpack_layer`
+    /// itself always reports whiteouts through `on_whiteout`, regardless of this flag.
     pub overlay_whiteouts: bool,
 }
 
@@ -75,15 +77,22 @@ pub fn unpack_layer<R: Read>(
             let parent = path.parent().unwrap_or(Path::new(""));
             let dir = resolve_inside(&root, parent, true)?;
             on_whiteout(&dir, WhiteoutKind::Opaque)?;
+        } else if path.components().any(|c| c.as_os_str().to_str().is_some_and(|c| c.starts_with(".wh..wh."))) {
+            // AUFS metadata (`.wh..wh.plnk`, `.wh..wh.aufs`, ...): skipped like Docker does.
         } else if let Some(target) = name.strip_prefix(".wh.") {
+            if matches!(target, "" | "." | "..") {
+                return Err(unsafe_path(&path, "invalid whiteout name"));
+            }
             let p = resolve_inside(&root, &path.with_file_name(target), false)?;
             on_whiteout(&p, WhiteoutKind::File)?;
         } else {
-            if entry.header().entry_type().is_file() {
-                size += entry.size();
+            let file_size = if entry.header().entry_type().is_file() { entry.size() } else { 0 };
+            // unpack_in refuses symlink escapes itself, and returns Ok(false) (skipping the
+            // entry) when the path contains `..`; treat that as a hard error.
+            if !entry.unpack_in(&root)? {
+                return Err(unsafe_path(&path, "contains .."));
             }
-            // unpack_in refuses `..` and symlink escapes on its own.
-            entry.unpack_in(&root)?;
+            size += file_size;
         }
     }
     Ok(size)
@@ -255,6 +264,54 @@ mod tests {
     #[test]
     fn rejects_whiteout_with_parent_dir() {
         let data = build(|b| raw(b, b"../.wh.evil"));
+        let (_dest, res, seen) = unpack(&data);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_whiteout_entry_with_parent_dir() {
+        let data = build(|b| raw(b, b"../../escape"));
+        let (dest, res, seen) = unpack(&data);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(seen.is_empty());
+        let parent = dest.path().parent().unwrap();
+        assert!(!parent.join("escape").exists());
+        assert!(!parent.parent().unwrap().join("escape").exists());
+    }
+
+    #[test]
+    fn skips_aufs_metadata() {
+        let data = build(|b| {
+            file(b, ".wh..wh.aufs", b"");
+            dir(b, ".wh..wh.plnk/");
+            file(b, ".wh..wh.plnk/123.456", b"x");
+            file(b, "keep", b"k");
+        });
+        let (dest, res, seen) = unpack(&data);
+        res.unwrap();
+        assert!(seen.is_empty());
+        assert!(!dest.path().join(".wh..wh.aufs").exists());
+        assert!(!dest.path().join(".wh..wh.plnk").exists());
+        assert!(dest.path().join("keep").exists());
+    }
+
+    #[test]
+    fn rejects_whiteout_of_dot_or_empty() {
+        for name in [&b"d/.wh."[..], &b"d/.wh.."[..]] {
+            let data = build(|b| raw(b, name));
+            let (_dest, res, seen) = unpack(&data);
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData, "{name:?}");
+            assert!(seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_whiteout_under_regular_file() {
+        let data = build(|b| {
+            file(b, "etc", b"x");
+            raw(b, b"etc/.wh.y");
+        });
         let (_dest, res, seen) = unpack(&data);
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(seen.is_empty());
