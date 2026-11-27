@@ -368,14 +368,14 @@ fn mount_binds(mounts: &[BindMount], sources: &[BindSource]) -> Result<(), Setup
 }
 
 /// Create a bind target matching its source's type. Runs after pivot_root, so symlinks in
-/// the path resolve inside the container and nothing here can touch a host path.
+/// the path resolve inside the container, never on the host. Missing parents and target
+/// files are still created, possibly inside an earlier bind (a volume), as Docker does.
 ///
-/// A file bind whose destination is itself a symlink (images commonly ship
-/// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`, dangling in the container)
-/// lands on the destination path, as with Docker: the symlink is replaced by an empty
-/// regular file in the container's rootfs (its overlay upper dir) and the bind is mounted
-/// there. Directory destinations that are symlinks are still followed (inside the
-/// container), so e.g. a volume at `/var/run -> /run` lands in `/run`.
+/// An existing destination is used as is, even a (dangling) symlink such as an image's
+/// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`: `move_mount` without
+/// `MOVE_MOUNT_T_SYMLINKS` does not follow the final symlink, so the bind lands on the
+/// destination path itself, mounted over the symlink. The symlink is never unlinked: it may
+/// live in a writable volume, i.e. on the host.
 fn ensure_target(target: &Path, is_dir: bool) -> io::Result<()> {
     if is_dir {
         return fs::create_dir_all(target);
@@ -383,11 +383,8 @@ fn ensure_target(target: &Path, is_dir: bool) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    match fs::symlink_metadata(target) {
-        Ok(m) if m.file_type().is_symlink() => fs::remove_file(target)?,
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if fs::symlink_metadata(target).is_ok() {
+        return Ok(());
     }
     OpenOptions::new().write(true).create_new(true).mode(0o644).open(target).map(drop)
 }

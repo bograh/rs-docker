@@ -344,15 +344,31 @@ fn file_binds_land_on_symlinked_destinations() {
     ];
     let o = run(&c.spec);
     assert_eq!(o.stdout(), "nameserver 192.0.2.1\nbound-hostname\nmounted /etc/resolv.conf\nmounted /etc/hostname\n");
-    // The symlinks were replaced by empty files in the container's rootfs (not followed).
-    for name in ["resolv.conf", "hostname"] {
-        let m = fs::symlink_metadata(etc.join(name)).unwrap();
-        assert!(m.file_type().is_file() && m.len() == 0, "{name}: {m:?}");
-    }
     assert_eq!(fs::read_to_string(&decoy_abs).unwrap(), "HOST-ORIGINAL\n");
     assert_eq!(fs::read_to_string(&decoy_rel).unwrap(), "HOST-ORIGINAL\n");
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
     for d in [&decoy_abs, &decoy_rel] {
         assert!(mount_line(&mountinfo, d.to_str().unwrap()).is_none(), "host decoy {} mounted", d.display());
     }
+}
+
+#[test]
+fn file_bind_onto_a_symlink_inside_a_volume_keeps_the_host_symlink() {
+    let host = tempfile::tempdir().unwrap();
+    let vol = host.path().join("proj");
+    fs::create_dir_all(&vol).unwrap();
+    std::os::unix::fs::symlink("/nonexistent", vol.join("cfg")).unwrap();
+    let cfg = host.path().join("cfg");
+    fs::write(&cfg, "bound-cfg\n").unwrap();
+
+    let mut c = Ctr::new(&["sh", "-c", "cat /app/cfg"]);
+    c.spec.mounts = vec![
+        BindMount { source: vol.clone(), destination: "/app".into(), readonly: false },
+        BindMount { source: cfg.clone(), destination: "/app/cfg".into(), readonly: true },
+    ];
+    let o = run(&c.spec);
+    assert_eq!(o.stdout(), "bound-cfg\n");
+    let m = fs::symlink_metadata(vol.join("cfg")).unwrap();
+    assert!(m.file_type().is_symlink(), "host symlink in the volume was replaced: {m:?}");
+    assert_eq!(fs::read_link(vol.join("cfg")).unwrap(), std::path::Path::new("/nonexistent"));
 }
