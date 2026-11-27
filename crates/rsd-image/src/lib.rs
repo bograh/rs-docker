@@ -1,9 +1,14 @@
 //! Image distribution and storage for rsd: registry pulls, the on-disk
 //! content store, and overlay-ready layer unpacking.
+mod chain;
 mod digest;
 mod error;
+pub mod oci;
+mod platform;
 mod reference;
 
+pub use chain::chain_ids;
 pub use digest::{Digest, Hasher, HashingReader};
 pub use error::{ImageError, Result};
+pub use platform::Platform;
 pub use reference::Reference;
