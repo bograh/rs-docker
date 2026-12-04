@@ -265,6 +265,9 @@ pub async fn stats(
 
 /// Bound on each blocking shim request; a timed-out client is discarded.
 const SHIM_TIMEOUT: Duration = Duration::from_secs(5);
+/// `Exec` waits for the shim's in-container setup, which is itself bounded at 10 s
+/// (`rsd_runtime` `EXEC_SETUP_TIMEOUT`); giving up sooner would orphan a started process.
+const SHIM_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bytes read from a socket at a time.
 const IO_CHUNK: usize = 32 * 1024;
 /// Set on the exec `101` response so the client can resize the exec's tty.
@@ -303,7 +306,8 @@ fn require_upgrade(headers: &HeaderMap) -> Result<(), ApiError> {
 async fn shim_call(sock: PathBuf, req: proto::Request) -> Result<(proto::Response, Vec<OwnedFd>), ApiError> {
     let res = tokio::task::spawn_blocking(move || {
         let mut client = ShimClient::connect(&sock)?;
-        client.set_timeout(Some(SHIM_TIMEOUT))?;
+        let timeout = if matches!(req, proto::Request::Exec { .. }) { SHIM_EXEC_TIMEOUT } else { SHIM_TIMEOUT };
+        client.set_timeout(Some(timeout))?;
         client.request(&req)
     })
     .await
