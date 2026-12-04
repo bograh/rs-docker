@@ -162,8 +162,12 @@ pub fn rfc3339_nanos(ts_nanos: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z", sod / 3600, sod / 60 % 60, sod % 60)
 }
 
-/// Safety net against missed inotify events.
+/// Safety net against missed inotify events (and the only wake-up without inotify).
 const FOLLOW_TICK: Duration = Duration::from_secs(1);
+
+/// Upper bound on one read of new log data, so a large backlog never blocks the runtime
+/// thread (or allocates) in one go.
+const READ_CHUNK: u64 = 64 * 1024;
 
 /// Follows a growing `container.log` from a byte offset.
 #[derive(Debug)]
@@ -174,7 +178,9 @@ pub struct LogFollower {
     offset: u64,
     /// Bytes read but not yet decoded (a partial record).
     buf: Vec<u8>,
-    inotify: Inotify,
+    /// `None` when inotify is unavailable (e.g. `max_user_instances` exhausted): the
+    /// follower then polls every `FOLLOW_TICK` instead of failing the stream.
+    inotify: Option<Inotify>,
     exit_closed: bool,
 }
 
@@ -182,7 +188,13 @@ impl LogFollower {
     /// Follow `log` (inside `dir`, which is watched) starting at byte `offset`. A missing
     /// log file is fine: it is opened once it appears.
     pub fn open(dir: &Path, log: &Path, offset: u64) -> io::Result<Self> {
-        let inotify = Inotify::watch_dir(dir)?;
+        let inotify = match Inotify::watch_dir(dir) {
+            Ok(i) => Some(i),
+            Err(e) => {
+                tracing::warn!("inotify on {}: {e}; falling back to polling", dir.display());
+                None
+            }
+        };
         let mut f = Self { path: log.to_path_buf(), file: None, offset, buf: Vec::new(), inotify, exit_closed: false };
         f.ensure_open()?;
         Ok(f)
@@ -208,9 +220,15 @@ impl LogFollower {
             return Ok(Vec::new());
         }
         let Some(file) = self.file.as_mut() else { return Ok(Vec::new()) };
-        let n = file.read_to_end(&mut self.buf)?;
-        self.offset += n as u64;
-        let (records, used, err) = parse_records(&self.buf);
+        let (records, used, err) = loop {
+            let n = Read::by_ref(file).take(READ_CHUNK).read_to_end(&mut self.buf)?;
+            self.offset += n as u64;
+            let parsed = parse_records(&self.buf);
+            // Keep reading only while a record larger than one chunk is still incomplete.
+            if !parsed.0.is_empty() || parsed.2.is_some() || (n as u64) < READ_CHUNK {
+                break parsed;
+            }
+        };
         self.buf.drain(..used);
         match err {
             Some(e) if records.is_empty() => Err(e),
@@ -236,7 +254,12 @@ impl LogFollower {
             }
             let exit_open = !self.exit_closed;
             tokio::select! {
-                r = self.inotify.changed() => r?,
+                r = async {
+                    match self.inotify.as_mut() {
+                        Some(i) => i.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => r?,
                 r = exited.changed(), if exit_open => {
                     if r.is_err() {
                         self.exit_closed = true;

@@ -149,13 +149,9 @@ pub async fn logs(
         return Ok(framed_response(Body::from_stream(head)));
     }
     let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
-    let follower = match LogFollower::open(&dir, &log, end) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!("{}: cannot follow {}: {e}", c.short_id(), log.display());
-            return Ok(framed_response(Body::from_stream(head)));
-        }
-    };
+    // Fail before any body is sent: ending with just the snapshot would look like a
+    // container that finished.
+    let follower = LogFollower::open(&dir, &log, end).map_err(|e| ApiError::internal(format!("following log: {e}")))?;
     let exited = c.subscribe_exit();
     let rest = stream::unfold(Some((follower, exited, enc, c)), |state| async move {
         let (mut follower, mut exited, mut enc, c) = state?;
@@ -657,7 +653,13 @@ fn tree_size(path: &FsPath) -> io::Result<u64> {
         Err(e) => return Err(e),
     };
     for entry in entries {
-        total += tree_size(&entry?.path())?;
+        // Entries can vanish mid-walk (a concurrent rm, a container deleting files).
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        total += tree_size(&entry.path())?;
     }
     Ok(total)
 }
