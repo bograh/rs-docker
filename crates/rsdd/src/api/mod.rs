@@ -1,4 +1,5 @@
 //! The v1 HTTP API.
+pub mod containers;
 pub mod images;
 
 use axum::body::{Body, Bytes};
@@ -26,6 +27,9 @@ pub fn router(state: AppState) -> Router {
         // Static routes win over the wildcard below in axum's matcher.
         .route("/v1/images/pull", post(images::pull))
         .route("/v1/images/prune", post(images::prune))
+        .route("/v1/containers", get(containers::list).post(containers::create))
+        .route("/v1/containers/prune", post(containers::prune))
+        .route("/v1/containers/{id}", get(containers::inspect).delete(containers::remove))
         .route("/v1/images/{*reference}", get(images::inspect).delete(images::remove))
         .fallback(|| async { ApiErr(ApiError::not_found("no such endpoint")) })
         .with_state(state)
@@ -44,10 +48,11 @@ async fn version() -> Json<VersionInfo> {
 async fn info(State(d): State<AppState>) -> Result<Json<SystemInfo>, ApiErr> {
     let store = d.store.clone();
     let images = blocking(move || store.list_images()).await?.len();
+    let all = d.containers.list();
+    let (containers, running) = (all.len(), all.iter().filter(|c| c.is_running()).count());
     Ok(Json(SystemInfo {
-        // Containers arrive in Task 4.
-        containers: 0,
-        running: 0,
+        containers,
+        running,
         images,
         root_dir: d.config.root.display().to_string(),
         cgroup_parent: d.config.cgroup_parent.display().to_string(),

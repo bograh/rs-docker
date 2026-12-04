@@ -1,5 +1,5 @@
 //! Image endpoints: pull (NDJSON progress), list, inspect, delete, prune.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 
 use axum::Json;
@@ -10,7 +10,7 @@ use futures::{Stream, StreamExt, stream};
 use rsd_api::ApiError;
 use rsd_api::container::{EventType, ImageDeleteResponse, PruneResponse};
 use rsd_api::image::{ImageSummary, PullProgress, PullRequest};
-use rsd_image::{Image, ImageRecord, Reference};
+use rsd_image::{Digest, Image, ImageRecord, Reference};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -147,8 +147,16 @@ pub async fn prune(State(d): State<AppState>) -> Result<Json<PruneResponse>, Api
     let _gate = d.image_gate.write().await;
     let store = d.store.clone();
     let in_use = d.in_use_chains();
+    // Images used by containers stay, even untagged. Holding the gate exclusively keeps
+    // pulls (which could tag an image) and creates (which could start using one) out.
+    let used: HashSet<Digest> = d.containers.list().iter().map(|c| c.config.image_id.clone()).collect();
     let (removed, gc) = blocking(move || {
-        let removed = store.prune_dangling()?;
+        let mut removed = Vec::new();
+        for image in store.list_images()? {
+            if image.repo_tags.is_empty() && !used.contains(&image.id) {
+                removed.extend(store.remove_image(&image.id.to_string())?.deleted);
+            }
+        }
         let gc = store.gc(&in_use)?;
         Ok::<_, rsd_image::ImageError>((removed, gc))
     })
@@ -167,7 +175,7 @@ mod tests {
     use crate::daemon::Daemon;
     use axum::http::{Method, StatusCode};
     use rsd_api::ErrorCode;
-    use rsd_image::{Digest, ImageError};
+    use rsd_image::ImageError;
 
     fn record(store: &rsd_image::Store, reference: &str, config: &[u8]) -> ImageRecord {
         let config_digest = store.put_blob(config).unwrap();
@@ -249,6 +257,66 @@ mod tests {
         assert_eq!(resp.deleted, vec![old_id.to_string()]);
         assert!(resp.space_reclaimed > 0, "old config blob is freed");
         assert_eq!(state.store.list_images().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rmi_in_use_is_conflict_without_force() {
+        use crate::api::containers::tests::{create, put_image};
+        use rsd_api::container::CreateResponse;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let id = put_image(&state.store, "docker.io/library/alpine:3.20");
+        let (status, body) = create(&state, r#"{"image":"alpine:3.20","name":"web"}"#).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        let created: CreateResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(state.containers_using(&id).container.as_deref(), Some(&created.id[..12]));
+        assert!(state.in_use_chains().contains(&Digest::of(b"layer")));
+
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/images/alpine:3.20", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let e: ApiError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(e.message, format!("image is being used by container {}", &created.id[..12]));
+
+        // Running containers block even a forced removal.
+        let c = state.containers.resolve("web").unwrap();
+        c.update_state(|s| s.state.status = rsd_api::container::ContainerStatus::Running).unwrap();
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/images/alpine:3.20?force=true", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let e: ApiError = serde_json::from_slice(&body).unwrap();
+        assert!(e.message.contains("running container"), "{}", e.message);
+
+        c.update_state(|s| s.state.status = rsd_api::container::ContainerStatus::Exited).unwrap();
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/images/alpine:3.20?force=true", None).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert!(state.store.list_images().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prune_skips_untagged_images_used_by_containers() {
+        use crate::api::containers::tests::{create, put_image};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let used = put_image(&state.store, "docker.io/library/alpine:3.20");
+        let (status, _) = create(&state, r#"{"image":"alpine:3.20"}"#).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Retag to a new image: `used` becomes dangling but a container still uses it.
+        let newer = record(&state.store, "docker.io/library/alpine:3.20", b"{\"newer\":1}");
+        state.store.put_image(newer).unwrap();
+        let unused = record(&state.store, "docker.io/library/tmp:1", b"{\"unused\":1}");
+        let unused_id = unused.config_digest.clone();
+        state.store.put_image(unused).unwrap();
+        let tmp2 = record(&state.store, "docker.io/library/tmp:1", b"{\"tmp2\":1}");
+        state.store.put_image(tmp2).unwrap(); // `unused` is now dangling and unused
+
+        let (status, body) = call(state.clone(), Method::POST, "/v1/images/prune", None).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let resp: PruneResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.deleted, vec![unused_id.to_string()]);
+        let ids: Vec<Digest> = state.store.list_images().unwrap().into_iter().map(|i| i.id).collect();
+        assert!(ids.contains(&used), "{ids:?}");
+        assert!(!ids.contains(&unused_id));
     }
 
     #[tokio::test]

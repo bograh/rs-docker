@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rsd_image::{Digest, PullOptions, Puller, RegistryClient, Store};
 use tokio::sync::RwLock;
 
+use crate::container::ContainerStore;
 use crate::events::Events;
 
 /// Paths the daemon works with; set from flags in `main`.
@@ -41,6 +42,7 @@ pub struct Daemon {
     /// Pulls hold it shared; image removal and prune hold it exclusively, so `gc` never
     /// races a pull whose layers are committed but whose image is not recorded yet.
     pub image_gate: RwLock<()>,
+    pub containers: ContainerStore,
 }
 
 pub type AppState = Arc<Daemon>;
@@ -56,21 +58,28 @@ pub struct ImageUse {
 }
 
 impl Daemon {
-    pub fn new(config: Config, store: Arc<Store>, client: RegistryClient) -> AppState {
+    pub fn new(config: Config, store: Arc<Store>, client: RegistryClient, containers: ContainerStore) -> AppState {
         let puller = Puller::new(store.clone(), Arc::new(client), PullOptions::for_host());
-        Arc::new(Self { config, store, puller, events: Events::new(), image_gate: RwLock::new(()) })
+        Arc::new(Self { config, store, puller, events: Events::new(), image_gate: RwLock::new(()), containers })
     }
 
-    /// Containers that use image `image_id`. Containers arrive in Task 4; until then no
-    /// image is in use.
-    pub fn containers_using(&self, _image_id: &Digest) -> ImageUse {
-        ImageUse::default()
+    /// Containers that use image `image_id`.
+    pub fn containers_using(&self, image_id: &Digest) -> ImageUse {
+        let mut usage = ImageUse::default();
+        for c in self.containers.list().iter().filter(|c| c.config.image_id == *image_id) {
+            let running = c.is_running();
+            if usage.container.is_none() || (running && !usage.running) {
+                usage.container = Some(c.short_id().to_string());
+            }
+            usage.running |= running;
+        }
+        usage
     }
 
-    /// Complete layer chains needed by existing containers, for `Store::gc`. Empty until
-    /// containers exist (Task 4).
+    /// Complete layer chains needed by existing containers, for `Store::gc`: the union of
+    /// every container's `chain_ids`.
     pub fn in_use_chains(&self) -> HashSet<Digest> {
-        HashSet::new()
+        self.containers.list().iter().flat_map(|c| c.config.chain_ids.iter().cloned()).collect()
     }
 
     /// A daemon on a temp root, without root/kernel checks or credentials.
@@ -85,6 +94,8 @@ impl Daemon {
             auth_file: root.join("auth.json"),
         };
         let store = Arc::new(Store::open(root).unwrap());
-        Self::new(config, store, RegistryClient::new().unwrap())
+        crate::sys::private_dir(&config.containers_dir()).unwrap();
+        let containers = ContainerStore::load(&config.containers_dir()).unwrap();
+        Self::new(config, store, RegistryClient::new().unwrap(), containers)
     }
 }

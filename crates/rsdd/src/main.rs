@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use rsd_image::{ImageError, RegistryClient, Store};
+use rsdd::container::ContainerStore;
 use rsdd::daemon::{Config, Daemon};
 use rsdd::{api, sys};
 use tokio::net::UnixListener;
@@ -134,7 +135,10 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
 async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Result<(), String> {
     let socket = config.socket.clone();
     let listener = bind_socket(&socket).map_err(|e| format!("socket {}: {e}", socket.display()))?;
-    let daemon = Daemon::new(config, store, client);
+    let containers_dir = config.containers_dir();
+    let containers = ContainerStore::load(&containers_dir)
+        .map_err(|e| format!("loading containers from {}: {e}", containers_dir.display()))?;
+    let daemon = Daemon::new(config, store, client, containers);
     // Container recovery is added in Task 5.
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
