@@ -1061,6 +1061,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rsd-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rsd-api"
 version = "0.1.0"
 dependencies = [
