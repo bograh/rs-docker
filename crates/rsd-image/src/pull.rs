@@ -200,7 +200,7 @@ impl Puller {
         let flight = Flight::acquire(&self.inflight, &job.chain_id).await;
         let (store, chain_id) = (self.store.clone(), job.chain_id.clone());
         let existing =
-            blocking(move || Ok(store.has_layer(&chain_id).then(|| store.layer_meta(&chain_id)).transpose()?)).await?;
+            blocking(move || store.has_layer(&chain_id).then(|| store.layer_meta(&chain_id)).transpose()).await?;
         if let Some(meta) = existing {
             let _ = progress.send(PullProgress::LayerExists { digest: label });
             return Ok(meta);
