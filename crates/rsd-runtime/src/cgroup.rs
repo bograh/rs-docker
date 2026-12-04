@@ -25,6 +25,8 @@ pub struct Limits {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CgroupStats {
     pub memory_current: u64,
+    /// `inactive_file` from `memory.stat` (page cache the kernel can reclaim); 0 when missing.
+    pub memory_inactive_file: u64,
     /// `None` when unlimited.
     pub memory_max: Option<u64>,
     pub oom_kills: u64,
@@ -107,6 +109,7 @@ impl Cgroup {
         let (io_read_bytes, io_write_bytes) = parse_io_stat(&self.read_optional("io.stat")?);
         Ok(CgroupStats {
             memory_current: parse_u64(&self.read_optional("memory.current")?),
+            memory_inactive_file: flat_keyed(&self.read_optional("memory.stat")?, "inactive_file"),
             memory_max: parse_max(&self.read_optional("memory.max")?),
             oom_kills: flat_keyed(&self.read_optional("memory.events")?, "oom_kill"),
             cpu_usage_usec: flat_keyed(&self.read_optional("cpu.stat")?, "usage_usec"),
@@ -291,6 +294,14 @@ mod tests {
         assert_eq!(parse_io_stat(io), (105, 21));
         assert_eq!(parse_io_stat(""), (0, 0));
         assert_eq!(parse_u64("7\n"), 7);
+    }
+
+    #[test]
+    fn inactive_file_parsed_from_memory_stat() {
+        let stat = "anon 4096\nfile 81920\nkernel 1024\nactive_file 40960\ninactive_file 36864\nshmem 0\n";
+        assert_eq!(flat_keyed(stat, "inactive_file"), 36864);
+        assert_eq!(flat_keyed(stat, "active_file"), 40960);
+        assert_eq!(flat_keyed("anon 1\n", "inactive_file"), 0);
     }
 
     #[test]

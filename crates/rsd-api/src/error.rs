@@ -27,11 +27,14 @@ impl ErrorCode {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+    /// Process exit code the CLI should use (126/127 when a command can't be executed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 impl ApiError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), exit_code: None }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, message)
@@ -44,6 +47,10 @@ impl ApiError {
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
+    }
+    pub fn with_exit_code(mut self, code: i32) -> Self {
+        self.exit_code = Some(code);
+        self
     }
 }
 
@@ -63,6 +70,18 @@ mod tests {
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         assert_eq!(ErrorCode::Invalid.http_status(), 400);
         assert_eq!(ErrorCode::Internal.http_status(), 500);
+    }
+
+    #[test]
+    fn exit_code_is_omitted_when_none_and_roundtrips() {
+        let plain = ApiError::invalid("bad");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("exit_code"));
+        let e = ApiError::invalid("not found in PATH").with_exit_code(127);
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(json, r#"{"code":"invalid","message":"not found in PATH","exit_code":127}"#);
+        assert_eq!(serde_json::from_str::<ApiError>(&json).unwrap(), e);
+        let old: ApiError = serde_json::from_str(r#"{"code":"internal","message":"x"}"#).unwrap();
+        assert_eq!(old.exit_code, None);
     }
 
     #[test]

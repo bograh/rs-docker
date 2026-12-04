@@ -1,6 +1,9 @@
 //! Wire types shared by the rsd daemon, CLI and future UIs.
+pub mod container;
 pub mod error;
 pub mod image;
+pub mod stream;
+pub mod system;
 
 pub use error::{ApiError, ErrorCode};
 
