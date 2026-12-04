@@ -150,22 +150,34 @@ pub async fn prune(State(d): State<AppState>) -> Result<Json<PruneResponse>, Api
     // Images used by containers stay, even untagged. Holding the gate exclusively keeps
     // pulls (which could tag an image) and creates (which could start using one) out.
     let used: HashSet<Digest> = d.containers.list().iter().map(|c| c.config.image_id.clone()).collect();
-    let (removed, gc) = blocking(move || {
+    let removed = blocking(move || {
         let mut removed = Vec::new();
+        let mut first_err = None;
         for image in store.list_images()? {
             if image.repo_tags.is_empty() && !used.contains(&image.id) {
-                removed.extend(store.remove_image(&image.id.to_string())?.deleted);
+                match store.remove_image(&image.id.to_string()) {
+                    Ok(r) => removed.extend(r.deleted),
+                    Err(e) => {
+                        tracing::warn!("image prune: removing {}: {e}", image.id);
+                        first_err.get_or_insert(e);
+                    }
+                }
             }
         }
-        let gc = store.gc(&in_use)?;
-        Ok::<_, rsd_image::ImageError>((removed, gc))
+        // Collect what was freed even after a failure; report the failure afterwards.
+        let gc = store.gc(&in_use);
+        Ok::<_, rsd_image::ImageError>((removed, gc, first_err))
     })
     .await?;
+    let (removed, gc, first_err) = removed;
     let deleted: Vec<String> = removed.iter().map(ToString::to_string).collect();
     for id in &deleted {
         d.events.emit(EventType::Image, "delete", id, BTreeMap::new());
     }
-    Ok(Json(PruneResponse { deleted, space_reclaimed: gc.bytes_freed }))
+    if let Some(e) = first_err {
+        return Err(ApiError::from(e).into());
+    }
+    Ok(Json(PruneResponse { deleted, space_reclaimed: gc.map_err(ApiError::from)?.bytes_freed }))
 }
 
 #[cfg(test)]

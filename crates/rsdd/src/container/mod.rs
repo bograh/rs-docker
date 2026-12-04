@@ -164,7 +164,13 @@ impl ContainerStore {
             Err(e) => return Err(e),
         };
         for entry in entries.into_iter().flatten() {
-            let dir = entry?.path();
+            let dir = match entry {
+                Ok(e) => e.path(),
+                Err(e) => {
+                    tracing::warn!("skipping unreadable entry in {}: {e}", root.display());
+                    continue;
+                }
+            };
             if !dir.is_dir() {
                 continue;
             }
@@ -231,6 +237,16 @@ impl ContainerStore {
     /// Persist `config.json` and a fresh `state.json` (status created) into the existing
     /// `<root>/<id>/` and register the container. Conflict if the ID or name is taken.
     pub fn insert(&self, config: StoredConfig) -> Result<Arc<Container>, ApiError> {
+        // Write (and fsync) before taking the lock; the caller removes the dir on error.
+        // A cheap pre-check keeps an ID clash from overwriting the existing container's files.
+        if self.contains(&config.id) {
+            return Err(ApiError::conflict(format!("container {} already exists", config.id)));
+        }
+        let dir = self.dir_of(&config.id);
+        let state = StoredState::default();
+        write_json_atomic(&dir.join(CONFIG_FILE), &config)
+            .and_then(|()| write_json_atomic(&dir.join(STATE_FILE), &state))
+            .map_err(|e| ApiError::internal(format!("writing container config: {e}")))?;
         let mut map = self.write_map();
         if map.contains_key(&config.id) {
             return Err(ApiError::conflict(format!("container {} already exists", config.id)));
@@ -238,11 +254,6 @@ impl ContainerStore {
         if let Some(other) = map.values().find(|c| c.config.name == config.name) {
             return Err(name_conflict(&config.name, other.short_id()));
         }
-        let dir = self.dir_of(&config.id);
-        let state = StoredState::default();
-        write_json_atomic(&dir.join(CONFIG_FILE), &config)
-            .and_then(|()| write_json_atomic(&dir.join(STATE_FILE), &state))
-            .map_err(|e| ApiError::internal(format!("writing container config: {e}")))?;
         let c = Arc::new(Container::new(config, dir, state));
         map.insert(c.config.id.clone(), c.clone());
         Ok(c)
@@ -422,6 +433,8 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
     .map_err(|e| e.0)?;
 
     d.containers.remove(c.id());
+    // Wake waiters that will never see an exit.
+    c.notify_exit();
     d.events.emit(EventType::Container, "destroy", c.id(), event_attrs(c));
     Ok(())
 }

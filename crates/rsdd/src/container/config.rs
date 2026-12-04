@@ -120,6 +120,9 @@ pub fn merge(
 
     let user = non_empty(&req.user).or(non_empty(&ic.user)).unwrap_or_default().to_string();
 
+    if let Some(h) = &req.hostname {
+        validate_hostname(h)?;
+    }
     let hostname = match req.network {
         NetworkSetting::Host => host_hostname().unwrap_or_else(|| short(id).to_string()),
         NetworkSetting::None => non_empty(&req.hostname).unwrap_or(short(id)).to_string(),
@@ -172,6 +175,19 @@ fn host_hostname() -> Option<String> {
     (!h.is_empty()).then(|| h.to_string())
 }
 
+fn validate_hostname(h: &str) -> Result<(), ApiError> {
+    if h.is_empty() {
+        return Err(ApiError::invalid("hostname must not be empty"));
+    }
+    if h.len() > 64 {
+        return Err(ApiError::invalid("hostname is longer than 64 bytes"));
+    }
+    if h.contains('/') || h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::invalid(format!("invalid hostname {h:?}")));
+    }
+    Ok(())
+}
+
 fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
     let source = Path::new(&m.source);
     if !source.is_absolute() {
@@ -186,6 +202,14 @@ fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
     if !m.destination.starts_with('/') {
         return Err(ApiError::invalid(format!(
             "invalid volume destination {:?}: must be an absolute path",
+            m.destination
+        )));
+    }
+    if m.destination == "/"
+        || Path::new(&m.destination).components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::invalid(format!(
+            "invalid volume destination {:?}: must not be / or contain ..",
             m.destination
         )));
     }
@@ -334,6 +358,25 @@ mod tests {
         r.mounts = vec![MountSpec { source: src, destination: "/data".into(), readonly: true }];
         let c = merge(ID, "n", &r, &image(), &image_cfg).unwrap();
         assert_eq!(c.mounts, r.mounts);
+    }
+
+    #[test]
+    fn bad_hostname_and_destination_are_invalid() {
+        let image_cfg = cfg(ContainerConfig { cmd: Some(strs(&["sh"])), ..Default::default() });
+        let mut r = req();
+        for h in ["", "a/b", "a b", "a\nb", &"x".repeat(65)] {
+            r.hostname = Some(h.to_string());
+            assert_eq!(merge(ID, "n", &r, &image(), &image_cfg).unwrap_err().code, ErrorCode::Invalid, "{h:?}");
+        }
+        r.hostname = Some("good-host".into());
+        merge(ID, "n", &r, &image(), &image_cfg).unwrap();
+
+        r.hostname = None;
+        let src = tempfile::tempdir().unwrap().keep().display().to_string();
+        for d in ["/", "/a/../b"] {
+            r.mounts = vec![MountSpec { source: src.clone(), destination: d.into(), readonly: false }];
+            assert_eq!(merge(ID, "n", &r, &image(), &image_cfg).unwrap_err().code, ErrorCode::Invalid, "{d}");
+        }
     }
 
     #[test]

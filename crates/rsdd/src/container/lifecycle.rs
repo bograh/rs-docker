@@ -168,6 +168,8 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
         Ok(s) => s,
         Err(e) => {
             undo.run(d, c.id());
+            // Waiters learn the start failed.
+            c.notify_exit();
             return Err(e);
         }
     };
@@ -177,6 +179,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
         && e.kind() != io::ErrorKind::NotFound
     {
         undo.run(d, c.id());
+        c.notify_exit();
         return Err(internal("removing stale exit.json", e));
     }
 

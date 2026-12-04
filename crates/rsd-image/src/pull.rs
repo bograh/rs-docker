@@ -198,16 +198,20 @@ impl Puller {
         // Concurrent pulls sharing a layer: the first downloads it, the others wait here and
         // then find it committed. The flight is held until the commit is on disk.
         let flight = Flight::acquire(&self.inflight, &job.chain_id).await;
-        if self.store.has_layer(&job.chain_id) {
+        let (store, chain_id) = (self.store.clone(), job.chain_id.clone());
+        let existing =
+            blocking(move || Ok(store.has_layer(&chain_id).then(|| store.layer_meta(&chain_id)).transpose()?)).await?;
+        if let Some(meta) = existing {
             let _ = progress.send(PullProgress::LayerExists { digest: label });
-            return self.store.layer_meta(&job.chain_id);
+            return Ok(meta);
         }
 
         // The unpack thread cannot be cancelled, so it owns the staging dir for its whole
         // life: on error the dir is dropped inside the thread (after it stopped writing), on
         // success it is handed back and kept alive here until after the commit. If this
         // future is dropped mid-flight, the thread sees EOF, finishes and drops it itself.
-        let tmp = self.store.temp_dir()?;
+        let store = self.store.clone();
+        let tmp = blocking(move || store.temp_dir()).await?;
         let (tx, rx) = mpsc::channel::<Bytes>(PIPE_DEPTH);
         let opts = self.opts.unpack;
         let unpack_task = tokio::task::spawn_blocking(move || -> io::Result<(TempDir, Digest, u64)> {

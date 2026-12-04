@@ -63,10 +63,10 @@ pub async fn create(
         }
         None => container::random_name(|n| d.containers.name_taken(n)),
     };
-    let stored = config::merge(&id, &name, &req, &image, &cfg)?;
 
     let daemon = d.clone();
     let c = blocking(move || {
+        let stored = config::merge(&id, &name, &req, &image, &cfg)?;
         let dir = daemon.containers.dir_of(&stored.id);
         let result = sys::private_dir(&dir)
             .and_then(|()| sys::private_dir(&dir.join(container::LOGS_DIR)))
@@ -218,7 +218,14 @@ pub async fn restart(
 /// `POST /v1/containers/{id}/wait` → the next (or last) exit.
 pub async fn wait(State(d): State<AppState>, Path(key): Path<String>) -> Result<Json<WaitResponse>, ApiErr> {
     let c = d.containers.resolve(&key)?;
-    Ok(Json(lifecycle::wait_exit(&c).await))
+    let w = lifecycle::wait_exit(&c).await;
+    // Removed while waiting: it never exited.
+    if !d.containers.contains(c.id())
+        && !matches!(c.state().state.status, ContainerStatus::Exited | ContainerStatus::Dead)
+    {
+        return Err(ApiError::not_found(format!("no such container: {key}")).into());
+    }
+    Ok(Json(w))
 }
 
 #[cfg(test)]

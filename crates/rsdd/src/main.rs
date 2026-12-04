@@ -87,12 +87,14 @@ fn run(flags: Flags) -> Result<(), String> {
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         return Err("cgroup v2 is required (/sys/fs/cgroup/cgroup.controllers not found)".into());
     }
-    let config = flags.into_config()?;
+    let mut config = flags.into_config()?;
     if !config.shim.is_file() {
         return Err(format!("shim binary {} not found (use --shim)", config.shim.display()));
     }
 
     sys::private_dir(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
+    // Mount-table comparisons (overlay::is_mounted) need the real path, not a symlink.
+    config.root = std::fs::canonicalize(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
     let containers = config.containers_dir();
     sys::private_dir(&containers).map_err(|e| format!("{}: {e}", containers.display()))?;
     let store = match Store::open(&config.root) {

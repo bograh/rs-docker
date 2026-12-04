@@ -423,9 +423,9 @@ fn lookup(idx: &Index, name: &str) -> Result<(String, Match)> {
             return Ok((k.clone(), Match::Tag(canonical)));
         }
     }
-    let prefix = name.strip_prefix("sha256:").unwrap_or(name);
+    let prefix = name.strip_prefix("sha256:").unwrap_or(name).to_ascii_lowercase();
     if prefix.len() >= 4 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let hits: BTreeSet<&String> = idx.images.keys().filter(|k| k.starts_with(prefix)).collect();
+        let hits: BTreeSet<&String> = idx.images.keys().filter(|k| k.starts_with(&prefix)).collect();
         let mut it = hits.into_iter();
         match (it.next(), it.next()) {
             (None, _) => {}
@@ -550,6 +550,7 @@ mod tests {
         assert_eq!(s.get_image("alpine:3.20").unwrap().id, cfg);
         assert_eq!(s.get_image(&cfg.hex()[..8]).unwrap().id, cfg);
         assert_eq!(s.get_image(&format!("sha256:{}", &cfg.hex()[..8])).unwrap().id, cfg);
+        assert_eq!(s.get_image(&cfg.hex()[..8].to_uppercase()).unwrap().id, cfg);
         assert_eq!(s.get_image("alpine:3.20").unwrap().repo_tags, vec!["docker.io/library/alpine:3.20".to_string()]);
         assert!(matches!(s.get_image("alpine:latest"), Err(ImageError::NotFound(_))));
         assert_eq!(s.list_images().unwrap().len(), 1);
