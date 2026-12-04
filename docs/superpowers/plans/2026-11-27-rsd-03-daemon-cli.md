@@ -556,3 +556,22 @@ loop {
 - **Log rotation** (unbounded `container.log`), **seccomp**, **userns remap**, **`/dev/console` for TTYs:** v1 non-goals or deferred per spec/Plan 2.
 - **Default rlimits for containers:** inherited from rsdd (systemd sets `LimitNOFILE=1048576`). There's no per-container `--ulimit` in v1.
 - **Static musl shim / shim RSS measurement:** Plan 5.
+
+## Execution notes (carry-forward)
+
+- **Status:** all 9 tasks are implemented and reviewed. Workspace tests, clippy (including the root-tests features) and fmt are clean. **The root suites for Plans 2 and 3 have not run since Plan 3 landed**, because the sudo secret expired. Run them first:
+  `sudo -S -p '' -E env "PATH=$PATH" CARGO_TARGET_DIR=target/root sh -c 'cargo build -p rsd-shim && cargo test -p rsdd --features rsdd/root-tests' < "$RSD_SUDO_FILE"`
+  plus the Plan 2 command for rsd-runtime, rsd-shim and rsd-image.
+- **Deviations from this plan:**
+  - An attached `run --rm` removes the container client-side after reading the exit, which avoids the auto-remove-before-attach race. Detached `--rm` stays daemon-side. A proper fix would be an atomic start+attach endpoint.
+  - The shim liveness probe treats only ENOENT and ECONNREFUSED as "gone"; any other connect error retries.
+  - The log follower falls back to 1 s polling when inotify is unavailable.
+  - Exec shim requests time out after 15 s, longer than the shim's 10 s setup bound.
+  - The CLI restores raw mode on SIGTERM, SIGHUP and SIGQUIT.
+- **Open for later:**
+  - `logs --tail` still reads the whole log into memory. Read backward from EOF instead.
+  - Restart of a `--rm` container.
+  - Orphaned shim if `state.json` fails after launch.
+  - Idle attach sessions are kept until the next write.
+  - `wait` on a container whose start failed in prepare returns the lost-exit code (255).
+  - The rest of the minor items are listed in `.superpowers/sdd/minor.md`.
