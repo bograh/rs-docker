@@ -1,11 +1,15 @@
 //! Host checks and small OS helpers: kernel version, private directories, socket
-//! permissions and random IDs.
+//! permissions, random IDs and inotify.
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 /// Oldest kernel rsdd supports (idmapped mounts, `clone3` with `CLONE_INTO_CGROUP`).
 pub const MIN_KERNEL: (u32, u32) = (5, 12);
@@ -98,6 +102,69 @@ pub fn random_hex_id() -> io::Result<String> {
         filled += n.unsigned_abs();
     }
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// An inotify instance watching one directory for writes and new files, used to follow
+/// container logs.
+#[derive(Debug)]
+pub struct Inotify {
+    fd: AsyncFd<OwnedFd>,
+}
+
+impl Inotify {
+    /// Watch `dir` for `IN_MODIFY | IN_CREATE | IN_CLOSE_WRITE`.
+    pub fn watch_dir(dir: &Path) -> io::Result<Self> {
+        let c_dir = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: inotify_init1 takes only flags and returns a new fd or -1.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a freshly created fd that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mask = libc::IN_MODIFY | libc::IN_CREATE | libc::IN_CLOSE_WRITE;
+        // SAFETY: `fd` is a valid inotify fd and `c_dir` a NUL-terminated path; both
+        // outlive the call.
+        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_dir.as_ptr(), mask) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the `OwnedFd` is moved into the `AsyncFd`, which owns it until drop, so
+        // the descriptor stays open and `as_raw_fd()` always returns the same value.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        Ok(Self { fd })
+    }
+
+    /// Wait until at least one event arrived, then drain all queued events.
+    pub async fn changed(&self) -> io::Result<()> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut guard = self.fd.readable().await?;
+            let mut got = false;
+            loop {
+                // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes and the fd
+                // stays open while `self` lives.
+                let n = unsafe { libc::read(self.fd.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    got = true;
+                    continue;
+                }
+                let err =
+                    if n == 0 { io::Error::from(io::ErrorKind::UnexpectedEof) } else { io::Error::last_os_error() };
+                match err.kind() {
+                    io::ErrorKind::WouldBlock => {
+                        guard.clear_ready();
+                        break;
+                    }
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(err),
+                }
+            }
+            if got {
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

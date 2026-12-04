@@ -1,6 +1,7 @@
 //! The v1 HTTP API.
 pub mod containers;
 pub mod images;
+pub mod streams;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request, State};
@@ -23,6 +24,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/version", get(version))
         .route("/v1/info", get(info))
         .route("/v1/events", get(events::stream_events))
+        .route("/v1/system/df", get(streams::disk_usage))
         .route("/v1/images", get(images::list))
         // Static routes win over the wildcard below in axum's matcher.
         .route("/v1/images/pull", post(images::pull))
@@ -35,6 +37,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/containers/{id}/kill", post(containers::kill))
         .route("/v1/containers/{id}/restart", post(containers::restart))
         .route("/v1/containers/{id}/wait", post(containers::wait))
+        .route("/v1/containers/{id}/logs", get(streams::logs))
+        .route("/v1/containers/{id}/stats", get(streams::stats))
         .route("/v1/images/{*reference}", get(images::inspect).delete(images::remove))
         .fallback(|| async { ApiErr(ApiError::not_found("no such endpoint")) })
         .with_state(state)
