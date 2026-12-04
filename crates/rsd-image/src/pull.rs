@@ -136,12 +136,19 @@ impl Puller {
             layers: manifest.layers.len(),
         });
 
-        let jobs = manifest.layers.iter().enumerate().map(|(i, desc)| LayerJob {
-            desc: desc.clone(),
-            diff_id: diff_ids[i].clone(),
-            chain_id: chains[i].clone(),
-            parent: i.checked_sub(1).map(|p| chains[p].clone()),
-        });
+        // Collected eagerly: a lazy iterator with a borrowing closure held across the await
+        // below makes the `pull` future fail rustc's `Send` check, so it could not be spawned.
+        let jobs: Vec<LayerJob> = manifest
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, desc)| LayerJob {
+                desc: desc.clone(),
+                diff_id: diff_ids[i].clone(),
+                chain_id: chains[i].clone(),
+                parent: i.checked_sub(1).map(|p| chains[p].clone()),
+            })
+            .collect();
         let metas: Vec<LayerMeta> = stream::iter(jobs)
             .map(|job| self.fetch_layer(reference, job, progress))
             .buffered(self.opts.concurrency.max(1))

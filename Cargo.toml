@@ -31,6 +31,12 @@ tempfile = "3"
 tracing = "0.1"
 axum = "0.8"
 base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 lto = "thin"
