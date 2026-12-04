@@ -1,4 +1,5 @@
-//! Container endpoints: create, list, inspect, remove, prune.
+//! Container endpoints: create, list, inspect, remove, prune, and the lifecycle
+//! (start, stop, kill, restart, wait).
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
@@ -6,13 +7,15 @@ use axum::http::StatusCode;
 use rsd_api::ApiError;
 use rsd_api::container::{
     ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, PruneResponse,
+    WaitResponse,
 };
 use rsd_image::ImageError;
 use rsd_image::oci::ImageConfigFile;
 use serde::Deserialize;
+use std::time::Duration;
 
 use super::{JsonBody, blocking};
-use crate::container::{self, config, event_attrs, name_conflict, remove_container, validate_name};
+use crate::container::{self, config, event_attrs, lifecycle, name_conflict, remove_container, validate_name};
 use crate::daemon::AppState;
 use crate::error::ApiErr;
 use crate::sys;
@@ -124,7 +127,11 @@ pub async fn remove(
 ) -> Result<StatusCode, ApiErr> {
     let params = query(params)?;
     let c = d.containers.resolve(&key)?;
-    remove_container(&d, &c, params.force).await?;
+    // Its own task: a client hanging up must not cancel a kill-and-remove half way.
+    let force = params.force;
+    tokio::spawn(async move { remove_container(&d, &c, force).await })
+        .await
+        .map_err(|e| ApiError::internal(format!("remove task failed: {e}")))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -142,6 +149,76 @@ pub async fn prune(State(d): State<AppState>) -> Json<PruneResponse> {
         }
     }
     Json(PruneResponse { deleted, space_reclaimed: 0 })
+}
+
+/// Default `t` of stop and restart, in seconds.
+const DEFAULT_STOP_TIMEOUT: u64 = 10;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StopParams {
+    /// Seconds to wait after the stop signal before SIGKILL.
+    t: Option<u64>,
+}
+
+impl StopParams {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.t.unwrap_or(DEFAULT_STOP_TIMEOUT))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct KillParams {
+    signal: Option<String>,
+}
+
+/// `POST /v1/containers/{id}/start` → 204.
+pub async fn start(State(d): State<AppState>, Path(key): Path<String>) -> Result<StatusCode, ApiErr> {
+    let c = d.containers.resolve(&key)?;
+    lifecycle::start(&d, &c).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/containers/{id}/stop?t=` → 204 (also when it was not running).
+pub async fn stop(
+    State(d): State<AppState>,
+    Path(key): Path<String>,
+    params: Result<Query<StopParams>, QueryRejection>,
+) -> Result<StatusCode, ApiErr> {
+    let params = query(params)?;
+    let c = d.containers.resolve(&key)?;
+    lifecycle::stop(&d, &c, params.timeout()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/containers/{id}/kill?signal=` (default `KILL`) → 204.
+pub async fn kill(
+    State(d): State<AppState>,
+    Path(key): Path<String>,
+    params: Result<Query<KillParams>, QueryRejection>,
+) -> Result<StatusCode, ApiErr> {
+    let params = query(params)?;
+    let signal = lifecycle::parse_signal(params.signal.as_deref().unwrap_or("KILL"))?;
+    let c = d.containers.resolve(&key)?;
+    lifecycle::kill(&d, &c, signal).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/containers/{id}/restart?t=` → 204.
+pub async fn restart(
+    State(d): State<AppState>,
+    Path(key): Path<String>,
+    params: Result<Query<StopParams>, QueryRejection>,
+) -> Result<StatusCode, ApiErr> {
+    let params = query(params)?;
+    let c = d.containers.resolve(&key)?;
+    lifecycle::restart(&d, &c, params.timeout()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/containers/{id}/wait` → the next (or last) exit.
+pub async fn wait(State(d): State<AppState>, Path(key): Path<String>) -> Result<Json<WaitResponse>, ApiErr> {
+    let c = d.containers.resolve(&key)?;
+    Ok(Json(lifecycle::wait_exit(&c).await))
 }
 
 #[cfg(test)]
@@ -266,6 +343,67 @@ pub(crate) mod tests {
         assert_eq!(e.code, ErrorCode::NotFound);
         assert_eq!(e.message, "no such image: nosuch:1");
         assert!(state.containers.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_on_created_is_noop_and_kill_is_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        let (status, _) = create(&state, r#"{"image":"alpine:3.20","name":"web"}"#).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/web/stop?t=1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/web/stop", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/web/kill", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+        let e: ApiError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert!(e.message.contains("not running"), "{}", e.message);
+
+        let (status, _) = call(state.clone(), Method::POST, "/v1/containers/web/kill?signal=BOGUS", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(state.clone(), Method::POST, "/v1/containers/nosuch/stop", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // An exited container's wait answers at once with its exit.
+        let c = state.containers.resolve("web").unwrap();
+        c.update_state(|s| {
+            s.state.status = ContainerStatus::Exited;
+            s.state.exit_code = Some(3);
+        })
+        .unwrap();
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/web/wait", None).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let w: WaitResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!((w.status_code, w.oom_killed, w.signal), (3, false, None));
+    }
+
+    #[tokio::test]
+    async fn wait_on_created_returns_after_next_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        create(&state, r#"{"image":"alpine:3.20","name":"web"}"#).await;
+        let c = state.containers.resolve("web").unwrap();
+        let waiter = tokio::spawn({
+            let c = c.clone();
+            async move { lifecycle::wait_exit(&c).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        c.update_state(|s| {
+            s.state.status = ContainerStatus::Exited;
+            s.state.exit_code = Some(137);
+            s.state.signal = Some(9);
+        })
+        .unwrap();
+        c.notify_exit();
+        let w = waiter.await.unwrap();
+        assert_eq!((w.status_code, w.signal), (137, Some(9)));
     }
 
     #[tokio::test]

@@ -4,4 +4,5 @@ pub mod container;
 pub mod daemon;
 pub mod error;
 pub mod events;
+pub mod network;
 pub mod sys;

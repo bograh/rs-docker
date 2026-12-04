@@ -1,6 +1,7 @@
 //! Containers: the in-memory registry rebuilt from `containers/<id>/`, lookup by ID, prefix
 //! or name, generated names, and removal.
 pub mod config;
+pub mod lifecycle;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -377,8 +378,9 @@ pub fn random_name(taken: impl Fn(&str) -> bool) -> String {
     (2u64..).map(|n| format!("{name}_{n}")).find(|candidate| !taken(candidate)).unwrap_or(name)
 }
 
-/// Remove a container and everything it owns: the overlay mount, the cgroup, the network
-/// and `containers/<id>/`. A running container is refused unless `force`.
+/// Remove a container and everything it owns: the cgroup, the network, the overlay mount
+/// and `containers/<id>/`. A running container is refused unless `force`, which kills it
+/// and waits for its exit first.
 pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> Result<(), ApiError> {
     let _guard = c.lock.lock().await;
     if !d.containers.contains(c.id()) {
@@ -390,13 +392,34 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
             c.short_id()
         )));
     }
-    // Task 5: a forced removal of a running container kills it (SIGKILL) and waits for the
-    // exit here. Until then the cgroup removal below kills whatever is left in it.
+    if c.is_running() {
+        // Forced: SIGKILL through the shim and wait for the monitor to record the exit. If
+        // the shim cannot be reached, kill the cgroup instead (the shim then sees the exit).
+        if let Err(e) = lifecycle::kill_and_wait(d, c).await {
+            tracing::warn!("{}: force remove: {e}; killing the cgroup", c.short_id());
+            let mut rx = c.subscribe_exit();
+            let cgroup = d.config.cgroup_parent.join(c.id());
+            blocking(move || Cgroup::open(&cgroup).remove()).await.map_err(|e| e.0)?;
+            if !lifecycle::wait_stopped(c, &mut rx, lifecycle::KILL_WAIT).await {
+                return Err(ApiError::internal(format!("container {} did not exit after SIGKILL", c.short_id())));
+            }
+        }
+    }
 
     let merged = c.rootfs();
     let cgroup = d.config.cgroup_parent.join(c.id());
     let dir = c.dir.clone();
-    blocking(move || remove_files(&merged, &cgroup, &dir)).await.map_err(|e| e.0)?;
+    let network = d.network.clone();
+    let id = c.id().to_string();
+    blocking(move || {
+        Cgroup::open(&cgroup)
+            .remove()
+            .map_err(|e| ApiError::internal(format!("removing cgroup {}: {e}", cgroup.display())))?;
+        network.teardown(&id);
+        remove_files(&merged, &dir)
+    })
+    .await
+    .map_err(|e| e.0)?;
 
     d.containers.remove(c.id());
     d.events.emit(EventType::Container, "destroy", c.id(), event_attrs(c));
@@ -405,7 +428,7 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
 
 /// The filesystem side of `remove_container`. Nothing is deleted if the rootfs stays
 /// mounted.
-fn remove_files(merged: &Path, cgroup: &Path, dir: &Path) -> Result<(), ApiError> {
+fn remove_files(merged: &Path, dir: &Path) -> Result<(), ApiError> {
     let mounted = |p: &Path| overlay::is_mounted(p).map_err(|e| ApiError::internal(e.to_string()));
     if mounted(merged)? {
         overlay::unmount(merged).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -413,9 +436,6 @@ fn remove_files(merged: &Path, cgroup: &Path, dir: &Path) -> Result<(), ApiError
             return Err(ApiError::internal(format!("{} is still mounted", merged.display())));
         }
     }
-    Cgroup::open(cgroup)
-        .remove()
-        .map_err(|e| ApiError::internal(format!("removing cgroup {}: {e}", cgroup.display())))?;
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

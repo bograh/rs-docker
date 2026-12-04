@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 
 use crate::container::ContainerStore;
 use crate::events::Events;
+use crate::network::Network;
 
 /// Paths the daemon works with; set from flags in `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub struct Daemon {
     /// races a pull whose layers are committed but whose image is not recorded yet.
     pub image_gate: RwLock<()>,
     pub containers: ContainerStore,
+    /// Container networking (Plan 3: `BasicNetwork`; Plan 4 plugs bridge in here).
+    pub network: Arc<dyn Network>,
 }
 
 pub type AppState = Arc<Daemon>;
@@ -58,9 +61,23 @@ pub struct ImageUse {
 }
 
 impl Daemon {
-    pub fn new(config: Config, store: Arc<Store>, client: RegistryClient, containers: ContainerStore) -> AppState {
+    pub fn new(
+        config: Config,
+        store: Arc<Store>,
+        client: RegistryClient,
+        containers: ContainerStore,
+        network: Arc<dyn Network>,
+    ) -> AppState {
         let puller = Puller::new(store.clone(), Arc::new(client), PullOptions::for_host());
-        Arc::new(Self { config, store, puller, events: Events::new(), image_gate: RwLock::new(()), containers })
+        Arc::new(Self {
+            config,
+            store,
+            puller,
+            events: Events::new(),
+            image_gate: RwLock::new(()),
+            containers,
+            network,
+        })
     }
 
     /// Containers that use image `image_id`.
@@ -96,6 +113,6 @@ impl Daemon {
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
         let containers = ContainerStore::load(&config.containers_dir()).unwrap();
-        Self::new(config, store, RegistryClient::new().unwrap(), containers)
+        Self::new(config, store, RegistryClient::new().unwrap(), containers, Arc::new(crate::network::BasicNetwork))
     }
 }

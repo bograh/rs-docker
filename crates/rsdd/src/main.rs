@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use rsd_image::{ImageError, RegistryClient, Store};
-use rsdd::container::ContainerStore;
+use rsdd::container::{ContainerStore, lifecycle};
 use rsdd::daemon::{Config, Daemon};
+use rsdd::network::BasicNetwork;
 use rsdd::{api, sys};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -138,8 +139,9 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
     let containers_dir = config.containers_dir();
     let containers = ContainerStore::load(&containers_dir)
         .map_err(|e| format!("loading containers from {}: {e}", containers_dir.display()))?;
-    let daemon = Daemon::new(config, store, client, containers);
-    // Container recovery is added in Task 5.
+    let daemon = Daemon::new(config, store, client, containers, Arc::new(BasicNetwork));
+    // Before serving: reattach to live shims, record exits that happened while we were down.
+    lifecycle::recover(&daemon).await;
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let server = axum::serve(listener, api::router(daemon)).with_graceful_shutdown(async move {
