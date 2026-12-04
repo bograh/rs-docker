@@ -75,9 +75,32 @@ fn cgroup_path(d: &Daemon, c: &Container) -> PathBuf {
     d.config.cgroup_parent.join(c.id())
 }
 
-/// Whether a shim answers on `sock`.
-fn shim_alive(sock: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(sock).is_ok()
+/// Whether a connect error proves nothing listens on the socket. Anything else (EMFILE,
+/// ENFILE, EAGAIN on a full backlog, ...) says nothing about the shim, and must never make
+/// us kill or clean up a container that may be healthy.
+fn shim_gone(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+}
+
+/// Whether a shim answers on `sock`. `Err` when that cannot be determined.
+fn shim_alive(sock: &Path) -> io::Result<bool> {
+    match std::os::unix::net::UnixStream::connect(sock) {
+        Ok(_) => Ok(true),
+        Err(e) if shim_gone(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Async probe: `Some(true)` alive, `Some(false)` provably gone, `None` undetermined.
+async fn probe_shim(sock: &Path) -> Option<bool> {
+    match tokio::net::UnixStream::connect(sock).await {
+        Ok(_) => Some(true),
+        Err(e) if shim_gone(&e) => Some(false),
+        Err(e) => {
+            tracing::warn!("{}: probing shim: {e}", sock.display());
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -135,7 +158,7 @@ impl Undo {
 /// container is running and the caller spawns its monitor.
 fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
     let sock = spec::socket_path(&c.dir);
-    if shim_alive(&sock) {
+    if shim_alive(&sock).map_err(|e| internal("probing shim socket", e))? {
         return Err(ApiError::conflict(format!("a shim is still running for container {}", c.short_id())));
     }
     let log_offset = log_resume_offset(&spec::log_path(&c.dir)).map_err(|e| internal("reading container log", e))?;
@@ -191,7 +214,8 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
         }
         Err(e) => {
             // Timeout or a bad reply: the shim may or may not be running the container.
-            if shim_alive(&sock) {
+            // Undetermined counts as alive: killing is the safe side here.
+            if shim_alive(&sock).unwrap_or(true) {
                 kill_and_wait_blocking(&sock);
             }
             // Cgroup removal kills whatever is left.
@@ -380,8 +404,9 @@ async fn watch_shim(dir: &Path) -> Outcome {
         if let Some(exit) = wait_on_shim(&sock).await {
             return Outcome::Exited(exit);
         }
-        // Still answering (e.g. it dropped us at its connection cap): ask again.
-        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+        // Still answering (e.g. it dropped us at its connection cap), or we can't tell
+        // (fd exhaustion etc.): ask again rather than declare a maybe-healthy shim lost.
+        if probe_shim(&sock).await != Some(false) {
             tracing::warn!("{}: shim dropped the wait connection; retrying", sock.display());
             tokio::time::sleep(WAIT_RETRY).await;
             continue;
@@ -448,41 +473,42 @@ fn cleanup_runtime(d: &Daemon, c: &Container) {
 async fn record_exit(d: &AppState, c: &Arc<Container>, outcome: Outcome) {
     let (d2, c2) = (d.clone(), c.clone());
     let needs_cleanup = !matches!(outcome, Outcome::Exited(_));
+    // All of it (unmount, network, the state.json fsync) is blocking: keep it off the
+    // single-threaded runtime.
     let res = tokio::task::spawn_blocking(move || {
         if needs_cleanup {
             cleanup_runtime(&d2, &c2);
         }
         d2.network.teardown(c2.id());
+        let res = c2.update_state(|s| {
+            match &outcome {
+                Outcome::Exited(exit) | Outcome::ExitFile(exit) => {
+                    s.state.status = ContainerStatus::Exited;
+                    s.state.finished_at = Some(exit.finished_at);
+                    s.state.exit_code = Some(exit.code);
+                    s.state.signal = exit.signal;
+                    s.state.oom_killed = exit.oom_killed;
+                    s.state.error = None;
+                }
+                Outcome::Lost => {
+                    s.state.status = ContainerStatus::Dead;
+                    s.state.finished_at = Some(now_ns());
+                    s.state.exit_code = Some(LOST_EXIT_CODE);
+                    s.state.signal = None;
+                    s.state.oom_killed = false;
+                    s.state.error = Some("shim exited without exit status".into());
+                }
+            }
+            s.state.pid = None;
+            s.shim_pid = None;
+        });
+        if let Err(e) = res {
+            tracing::warn!("{}: persisting state: {e}", c2.short_id());
+        }
     })
     .await;
     if let Err(e) = res {
-        tracing::warn!("{}: exit cleanup failed: {e}", c.short_id());
-    }
-
-    let res = c.update_state(|s| {
-        match &outcome {
-            Outcome::Exited(exit) | Outcome::ExitFile(exit) => {
-                s.state.status = ContainerStatus::Exited;
-                s.state.finished_at = Some(exit.finished_at);
-                s.state.exit_code = Some(exit.code);
-                s.state.signal = exit.signal;
-                s.state.oom_killed = exit.oom_killed;
-                s.state.error = None;
-            }
-            Outcome::Lost => {
-                s.state.status = ContainerStatus::Dead;
-                s.state.finished_at = Some(now_ns());
-                s.state.exit_code = Some(LOST_EXIT_CODE);
-                s.state.signal = None;
-                s.state.oom_killed = false;
-                s.state.error = Some("shim exited without exit status".into());
-            }
-        }
-        s.state.pid = None;
-        s.shim_pid = None;
-    });
-    if let Err(e) = res {
-        tracing::warn!("{}: persisting state: {e}", c.short_id());
+        tracing::warn!("{}: recording exit failed: {e}", c.short_id());
     }
     let mut attrs = event_attrs(c);
     attrs.insert("exitCode".into(), c.state().state.exit_code.unwrap_or(LOST_EXIT_CODE).to_string());
@@ -562,8 +588,13 @@ pub(crate) async fn kill_and_wait(d: &AppState, c: &Arc<Container>) -> Result<()
 }
 
 pub async fn stop(d: &AppState, c: &Arc<Container>, timeout: Duration) -> Result<(), ApiError> {
-    let guard = c.lock.lock().await;
-    stop_locked(d, c, timeout, &guard).await
+    // Detached: a client hanging up during the grace period must not cancel the SIGKILL.
+    let (d, c) = (d.clone(), c.clone());
+    detached(async move {
+        let guard = c.lock.lock().await;
+        stop_locked(&d, &c, timeout, &guard).await
+    })
+    .await
 }
 
 /// `stop` for a caller holding `c.lock`: the stop signal, then SIGKILL after `timeout`.
@@ -635,7 +666,8 @@ pub async fn recover(d: &AppState) {
             continue;
         }
         let dir = c.dir.clone();
-        if tokio::net::UnixStream::connect(spec::socket_path(&dir)).await.is_ok() {
+        // Undetermined → reattach; the monitor keeps probing and decides later.
+        if probe_shim(&spec::socket_path(&dir)).await != Some(false) {
             tracing::info!("{}: shim alive; reattaching", c.short_id());
             running.insert(c.id().to_string());
             spawn_monitor(d.clone(), c.clone());
