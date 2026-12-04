@@ -21,6 +21,10 @@ impl Reference {
         if input.is_empty() {
             return Err(err("empty"));
         }
+        // A digest never contains '/', so an '@' before the first '/' is userinfo in a host.
+        if input.split_once('/').is_some_and(|(first, _)| first.contains('@')) {
+            return Err(err("invalid registry host"));
+        }
         let (name_tag, digest) = match input.split_once('@') {
             Some((n, d)) => (n, Some(Digest::parse(d).map_err(|_| err("bad digest"))?)),
             None => (input, None),
@@ -31,6 +35,9 @@ impl Reference {
             }
             _ => (DEFAULT_REGISTRY.to_string(), name_tag),
         };
+        if !is_valid_registry_host(&registry) {
+            return Err(err("invalid registry host"));
+        }
         let registry = if registry == "index.docker.io" { DEFAULT_REGISTRY.to_string() } else { registry };
 
         let last_segment = rest.rfind('/').map_or(0, |i| i + 1);
@@ -96,6 +103,34 @@ impl Reference {
         }
         s
     }
+}
+
+/// `[A-Za-z0-9.-]+(:port)?` or `[ipv6](:port)?`, with port 1..=65535.
+fn is_valid_registry_host(host: &str) -> bool {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else { return false };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match after {
+            "" => return true,
+            p => match p.strip_prefix(':') {
+                Some(port) => (None, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match host.split_once(':') {
+            Some((n, p)) => (Some(n), Some(p)),
+            None => (Some(host), None),
+        }
+    };
+    let name_ok =
+        name.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')));
+    let port_ok = port.is_none_or(|p| {
+        (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    name_ok && port_ok
 }
 
 /// A repository path component: `[a-z0-9._-]+`, starting and ending with `[a-z0-9]`.
@@ -200,6 +235,20 @@ mod tests {
     #[test]
     fn accepts_separators_inside_components() {
         for good in ["my-app", "my_app/sub.repo", "a__b", "nginx:_tag", "nginx:1.25.3-alpine"] {
+            assert!(Reference::parse(good).is_ok(), "{good:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_registry_hosts() {
+        for bad in ["a@b.com/x", "bad_host:5000/x", "host:99999/x", "host:/x", "host:0/x", "[zz]:5000/x", "u:p@h.io/x"]
+        {
+            match Reference::parse(bad) {
+                Err(ImageError::InvalidReference(_, why)) => assert_eq!(why, "invalid registry host", "{bad:?}"),
+                other => panic!("{bad:?} should be rejected as a bad host, got {other:?}"),
+            }
+        }
+        for good in ["[::1]:5000/x", "[::1]/x", "my-reg.example.com:443/a/b", "localhost/x"] {
             assert!(Reference::parse(good).is_ok(), "{good:?} should be accepted");
         }
     }

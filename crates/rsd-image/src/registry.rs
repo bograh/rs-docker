@@ -158,6 +158,12 @@ impl RegistryClient {
         }
         let mut req = self.http.get(&ch.realm).query(&query);
         if let Some(c) = self.credentials.get(&r.registry) {
+            if !may_send_credentials(&ch.realm) {
+                return Err(ImageError::Registry(format!(
+                    "refusing to send credentials to non-https realm {}",
+                    ch.realm
+                )));
+            }
             req = req.basic_auth(&c.username, Some(&c.password));
         }
         let resp = req.send().await?;
@@ -166,6 +172,17 @@ impl RegistryClient {
         }
         let t: TokenResponse = serde_json::from_slice(&read_capped(resp, MAX_TOKEN_BYTES).await?)?;
         t.token.or(t.access_token).ok_or_else(|| ImageError::Registry("token response had no token".into()))
+    }
+}
+
+/// Credentials go only to `https://` token realms, or to plain `http://` on loopback
+/// (`localhost`, `127.0.0.1`, `[::1]`) for local test registries.
+fn may_send_credentials(realm: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(realm) else { return false };
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
     }
 }
 
@@ -261,5 +278,27 @@ mod tests {
     fn rejects_non_bearer_or_missing_realm() {
         assert_eq!(parse_bearer_challenge(r#"Basic realm="x""#), None);
         assert_eq!(parse_bearer_challenge(r#"Bearer service="x""#), None);
+    }
+
+    #[test]
+    fn credentials_not_sent_to_plain_http_remote_realm() {
+        for ok in [
+            "https://auth.docker.io/token",
+            "HTTPS://auth.example.com/token",
+            "http://localhost:5000/token",
+            "http://127.0.0.1/token",
+            "http://[::1]:5000/token",
+        ] {
+            assert!(may_send_credentials(ok), "{ok} should be allowed");
+        }
+        for bad in [
+            "http://auth.example.com/token",
+            "http://localhost@evil.example.com/token",
+            "http://127.0.0.1.evil.example.com/token",
+            "ftp://localhost/token",
+            "not a url",
+        ] {
+            assert!(!may_send_credentials(bad), "{bad} should be refused");
+        }
     }
 }

@@ -1,13 +1,19 @@
 //! On-disk content store. Layout under `root`:
-//! `blobs/sha256/<hex>`, `layers/<chain-hex>/{diff/,meta.json}`, `images/index.json`, `tmp/`.
+//! `blobs/sha256/<hex>`, `layers/<chain-hex>/{diff/,meta.json}`, `images/index.json`, `tmp/`,
+//! `lock`.
 //!
-//! Not internally locked: callers serialize index writes, never commit the same chain ID
-//! concurrently, and hold an exclusive lock for `gc` while pulls hold a shared one.
+//! One process owns a store at a time: `open` takes an exclusive `flock` on `<root>/lock`.
+//! Within that process the image index is guarded by a mutex held across every
+//! load→modify→save. Callers still must never commit the same chain ID concurrently
+//! (`Puller` single-flights layers) and must keep `gc` from racing pulls whose layers are
+//! committed but whose image is not recorded yet.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +29,7 @@ pub struct LayerMeta {
     pub size: u64,
 }
 
+/// What a pull produces: one image under one reference. Input to `Store::put_image`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
     /// Canonical reference, e.g. `docker.io/library/alpine:3.20`.
@@ -36,6 +43,28 @@ pub struct ImageRecord {
     pub created: Option<String>,
 }
 
+/// An image in the store, keyed by its ID (the config digest).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub id: Digest,
+    /// Canonical references pointing at this image, sorted. Empty means dangling.
+    pub repo_tags: Vec<String>,
+    pub manifest_digest: Digest,
+    /// Layer chain IDs, bottom to top.
+    pub chain_ids: Vec<Digest>,
+    pub size: u64,
+    pub created: Option<String>,
+}
+
+/// Result of `Store::remove_image`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveOutcome {
+    /// Tags removed, sorted.
+    pub untagged: Vec<String>,
+    /// The image ID, if the image itself was deleted (its layers stay until `gc`).
+    pub deleted: Option<Digest>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
     pub layers_removed: Vec<Digest>,
@@ -45,16 +74,105 @@ pub struct GcReport {
 
 pub struct Store {
     root: PathBuf,
+    /// Held across every index load→modify→save.
+    index_lock: Mutex<()>,
+    /// Holds the exclusive `flock` on `<root>/lock` for the store's lifetime.
+    _lock_file: fs::File,
 }
 
-type Index = BTreeMap<String, ImageRecord>;
+const INDEX_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IndexEntry {
+    manifest_digest: Digest,
+    config_digest: Digest,
+    chain_ids: Vec<Digest>,
+    size: u64,
+    created: Option<String>,
+}
+
+/// `images/index.json`, version 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Index {
+    version: u32,
+    /// Config digest hex → image.
+    images: BTreeMap<String, IndexEntry>,
+    /// Canonical reference → config digest hex.
+    tags: BTreeMap<String, String>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self { version: INDEX_VERSION, images: BTreeMap::new(), tags: BTreeMap::new() }
+    }
+}
+
+impl Index {
+    fn insert(&mut self, rec: ImageRecord) {
+        let key = rec.config_digest.hex().to_string();
+        self.tags.insert(rec.reference, key.clone());
+        self.images.insert(
+            key,
+            IndexEntry {
+                manifest_digest: rec.manifest_digest,
+                config_digest: rec.config_digest,
+                chain_ids: rec.chain_ids,
+                size: rec.size,
+                created: rec.created,
+            },
+        );
+    }
+
+    fn tags_of(&self, key: &str) -> Vec<String> {
+        self.tags.iter().filter(|(_, v)| v.as_str() == key).map(|(t, _)| t.clone()).collect()
+    }
+
+    fn image(&self, key: &str, e: &IndexEntry) -> Image {
+        Image {
+            id: e.config_digest.clone(),
+            repo_tags: self.tags_of(key),
+            manifest_digest: e.manifest_digest.clone(),
+            chain_ids: e.chain_ids.clone(),
+            size: e.size,
+            created: e.created.clone(),
+        }
+    }
+
+    /// Parse either the v2 shape or the v1 shape (reference → `ImageRecord`), migrating v1.
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        if value.get("version").is_some() {
+            let idx: Index = serde_json::from_value(value)?;
+            if idx.version != INDEX_VERSION {
+                return Err(ImageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported image index version {}", idx.version),
+                )));
+            }
+            return Ok(idx);
+        }
+        let v1: BTreeMap<String, ImageRecord> = serde_json::from_value(value)?;
+        let mut idx = Index::default();
+        for rec in v1.into_values() {
+            idx.insert(rec);
+        }
+        Ok(idx)
+    }
+}
+
+/// How `lookup` matched a name.
+enum Match {
+    Tag(String),
+    Id,
+}
 
 impl Store {
-    /// Open (creating if needed) the store at `root`, and delete everything left in `tmp/`
-    /// by crashed or cancelled pulls.
+    /// Open (creating if needed) the store at `root`, take the exclusive store lock, delete
+    /// everything left in `tmp/` by crashed or cancelled pulls, and remove stray `.tmp*`
+    /// files left by interrupted atomic writes in `images/` and `blobs/sha256/`.
     ///
-    /// Must not be called while another pull is using the same root: its in-flight staging
-    /// directories would be deleted from under it.
+    /// Fails with `StoreLocked` if another `Store` (in this or another process) holds the
+    /// root.
     ///
     /// The root, `layers/` and `tmp/` are forced to mode 0700: unpacked layers hold setuid
     /// binaries and private files that must not be reachable by other local users.
@@ -64,6 +182,7 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         private_dir(&root)?;
+        let lock_file = lock_store(&root.join("lock"))?;
         private_dir(&root.join("layers"))?;
         private_dir(&root.join("tmp"))?;
         for d in ["blobs/sha256", "images"] {
@@ -77,7 +196,15 @@ impl Store {
                 fs::remove_file(entry.path())?;
             }
         }
-        Ok(Self { root })
+        for d in ["images", "blobs/sha256"] {
+            for entry in fs::read_dir(root.join(d))? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with(".tmp") && entry.file_type()?.is_file() {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(Self { root, index_lock: Mutex::new(()), _lock_file: lock_file })
     }
 
     pub fn root(&self) -> &Path {
@@ -153,10 +280,16 @@ impl Store {
         Ok(())
     }
 
+    fn lock_index(&self) -> MutexGuard<'_, ()> {
+        // The guarded value is `()`, so a poisoned lock carries no broken invariant.
+        self.index_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Callers hold `lock_index` when they go on to modify and save.
     fn load_index(&self) -> Result<Index> {
         match fs::read(self.index_path()) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::new()),
+            Ok(b) => Index::parse(&b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::default()),
             Err(e) => Err(e.into()),
         }
     }
@@ -165,35 +298,71 @@ impl Store {
         Ok(write_atomic(&self.index_path(), &serde_json::to_vec_pretty(idx)?)?)
     }
 
+    /// Record `rec.config_digest` as an image and point `rec.reference` at it. An image that
+    /// loses its last tag this way stays in the store as dangling.
     pub fn put_image(&self, rec: ImageRecord) -> Result<()> {
+        let _g = self.lock_index();
         let mut idx = self.load_index()?;
-        idx.insert(rec.reference.clone(), rec);
+        idx.insert(rec);
         self.save_index(&idx)
     }
 
-    pub fn list_images(&self) -> Result<Vec<ImageRecord>> {
-        Ok(self.load_index()?.into_values().collect())
+    pub fn list_images(&self) -> Result<Vec<Image>> {
+        let idx = {
+            let _g = self.lock_index();
+            self.load_index()?
+        };
+        Ok(idx.images.iter().map(|(k, e)| idx.image(k, e)).collect())
     }
 
     /// Look up by reference (`alpine`, `docker.io/library/alpine:latest`) or by image ID
     /// / unique ID prefix of at least 4 hex chars (`sha256:ab12…`, `ab12…`).
-    pub fn get_image(&self, name: &str) -> Result<ImageRecord> {
-        let idx = self.load_index()?;
-        lookup(&idx, name).map(|(rec, _)| rec.clone())
+    pub fn get_image(&self, name: &str) -> Result<Image> {
+        let idx = {
+            let _g = self.lock_index();
+            self.load_index()?
+        };
+        let (key, _) = lookup(&idx, name)?;
+        let entry = idx.images.get(&key).ok_or_else(|| ImageError::NotFound(name.to_string()))?;
+        Ok(idx.image(&key, entry))
     }
 
-    /// By reference: removes that one tag. By ID: removes every tag of that image.
-    pub fn remove_image(&self, name: &str) -> Result<Vec<ImageRecord>> {
+    /// By reference: removes that one tag, and deletes the image if it was its last tag.
+    /// By ID: removes every tag and the image. Layers and blobs stay until `gc`.
+    pub fn remove_image(&self, name: &str) -> Result<RemoveOutcome> {
+        let _g = self.lock_index();
         let mut idx = self.load_index()?;
-        let (rec, by_ref) = lookup(&idx, name).map(|(r, by_ref)| (r.clone(), by_ref))?;
-        let removed: Vec<ImageRecord> = if by_ref {
-            idx.remove(&rec.reference).into_iter().collect()
-        } else {
-            let keys: Vec<String> =
-                idx.values().filter(|r| r.config_digest == rec.config_digest).map(|r| r.reference.clone()).collect();
-            keys.iter().filter_map(|k| idx.remove(k)).collect()
+        let (key, how) = lookup(&idx, name)?;
+        let untagged = match how {
+            Match::Tag(tag) => {
+                idx.tags.remove(&tag);
+                vec![tag]
+            }
+            Match::Id => {
+                let tags = idx.tags_of(&key);
+                for t in &tags {
+                    idx.tags.remove(t);
+                }
+                tags
+            }
         };
+        let deleted =
+            if idx.tags.values().any(|v| *v == key) { None } else { idx.images.remove(&key).map(|e| e.config_digest) };
         self.save_index(&idx)?;
+        Ok(RemoveOutcome { untagged, deleted })
+    }
+
+    /// Delete every untagged image from the index and return their IDs. Does not run `gc`.
+    pub fn prune_dangling(&self) -> Result<Vec<Digest>> {
+        let _g = self.lock_index();
+        let mut idx = self.load_index()?;
+        let tagged: HashSet<&String> = idx.tags.values().collect();
+        let dangling: Vec<String> = idx.images.keys().filter(|k| !tagged.contains(k)).cloned().collect();
+        let removed: Vec<Digest> =
+            dangling.iter().filter_map(|k| idx.images.remove(k)).map(|e| e.config_digest).collect();
+        if !removed.is_empty() {
+            self.save_index(&idx)?;
+        }
         Ok(removed)
     }
 
@@ -204,10 +373,12 @@ impl Store {
     /// does not follow `LayerMeta.parent`. Callers (the daemon) pass each container's full
     /// image `chain_ids`.
     pub fn gc(&self, in_use: &HashSet<Digest>) -> Result<GcReport> {
+        // Held for the whole sweep so no image can be recorded against a layer being deleted.
+        let _g = self.lock_index();
         let idx = self.load_index()?;
         let mut keep_layers = in_use.clone();
         let mut keep_blobs = HashSet::new();
-        for r in idx.values() {
+        for r in idx.images.values() {
             keep_layers.extend(r.chain_ids.iter().cloned());
             keep_blobs.insert(r.manifest_digest.clone());
             keep_blobs.insert(r.config_digest.clone());
@@ -241,27 +412,52 @@ impl Store {
     }
 }
 
-/// Returns the record and whether it matched by reference (vs. by ID).
-fn lookup<'a>(idx: &'a Index, name: &str) -> Result<(&'a ImageRecord, bool)> {
-    if let Some(r) = idx.get(name) {
-        return Ok((r, true));
+/// Resolve `name` to an image key: exact tag, normalized tag, then unique ID prefix.
+fn lookup(idx: &Index, name: &str) -> Result<(String, Match)> {
+    if let Some(k) = idx.tags.get(name) {
+        return Ok((k.clone(), Match::Tag(name.to_string())));
     }
-    if let Ok(parsed) = Reference::parse(name)
-        && let Some(r) = idx.get(&parsed.to_string())
-    {
-        return Ok((r, true));
+    if let Ok(parsed) = Reference::parse(name) {
+        let canonical = parsed.to_string();
+        if let Some(k) = idx.tags.get(&canonical) {
+            return Ok((k.clone(), Match::Tag(canonical)));
+        }
     }
     let prefix = name.strip_prefix("sha256:").unwrap_or(name);
     if prefix.len() >= 4 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let hits: Vec<&ImageRecord> = idx.values().filter(|r| r.config_digest.hex().starts_with(prefix)).collect();
-        let distinct: BTreeSet<&Digest> = hits.iter().map(|r| &r.config_digest).collect();
-        match distinct.len() {
-            0 => {}
-            1 => return Ok((hits[0], false)),
-            _ => return Err(ImageError::Ambiguous(name.to_string())),
+        let hits: BTreeSet<&String> = idx.images.keys().filter(|k| k.starts_with(prefix)).collect();
+        let mut it = hits.into_iter();
+        match (it.next(), it.next()) {
+            (None, _) => {}
+            (Some(k), None) => return Ok((k.clone(), Match::Id)),
+            (Some(_), Some(_)) => return Err(ImageError::Ambiguous(name.to_string())),
         }
     }
     Err(ImageError::NotFound(name.to_string()))
+}
+
+/// Open `path` (0600, close-on-exec) and take a non-blocking exclusive `flock` on it.
+fn lock_store(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    // SAFETY: `file` owns a valid open descriptor for the duration of the call; flock does
+    // not touch memory.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            ImageError::StoreLocked(path.to_path_buf())
+        } else {
+            err.into()
+        });
+    }
+    Ok(file)
 }
 
 fn not_found_or(e: io::Error, what: String) -> ImageError {
@@ -350,10 +546,11 @@ mod tests {
         let (_d, s) = store();
         let cfg = Digest::of(b"cfg");
         s.put_image(record("docker.io/library/alpine:3.20", cfg.clone(), vec![])).unwrap();
-        assert_eq!(s.get_image("docker.io/library/alpine:3.20").unwrap().config_digest, cfg);
-        assert_eq!(s.get_image("alpine:3.20").unwrap().config_digest, cfg);
-        assert_eq!(s.get_image(&cfg.hex()[..8]).unwrap().config_digest, cfg);
-        assert_eq!(s.get_image(&format!("sha256:{}", &cfg.hex()[..8])).unwrap().config_digest, cfg);
+        assert_eq!(s.get_image("docker.io/library/alpine:3.20").unwrap().id, cfg);
+        assert_eq!(s.get_image("alpine:3.20").unwrap().id, cfg);
+        assert_eq!(s.get_image(&cfg.hex()[..8]).unwrap().id, cfg);
+        assert_eq!(s.get_image(&format!("sha256:{}", &cfg.hex()[..8])).unwrap().id, cfg);
+        assert_eq!(s.get_image("alpine:3.20").unwrap().repo_tags, vec!["docker.io/library/alpine:3.20".to_string()]);
         assert!(matches!(s.get_image("alpine:latest"), Err(ImageError::NotFound(_))));
         assert_eq!(s.list_images().unwrap().len(), 1);
     }
@@ -363,9 +560,10 @@ mod tests {
         let (_d, s) = store();
         let a = Digest::from_hex(&format!("{}1", "a".repeat(63))).unwrap();
         let b = Digest::from_hex(&format!("{}2", "a".repeat(63))).unwrap();
-        s.put_image(record("docker.io/library/x:1", a, vec![])).unwrap();
+        s.put_image(record("docker.io/library/x:1", a.clone(), vec![])).unwrap();
         s.put_image(record("docker.io/library/y:1", b, vec![])).unwrap();
         assert!(matches!(s.get_image("aaaa"), Err(ImageError::Ambiguous(_))));
+        assert_eq!(s.get_image(&a.hex()[..64]).unwrap().id, a);
     }
 
     #[test]
@@ -374,14 +572,115 @@ mod tests {
         let cfg = Digest::of(b"cfg");
         s.put_image(record("docker.io/library/a:1", cfg.clone(), vec![])).unwrap();
         s.put_image(record("docker.io/library/a:2", cfg.clone(), vec![])).unwrap();
-        let removed = s.remove_image("a:1").unwrap();
-        assert_eq!(removed.len(), 1);
+        let out = s.remove_image("a:1").unwrap();
+        assert_eq!(out, RemoveOutcome { untagged: vec!["docker.io/library/a:1".into()], deleted: None });
         assert_eq!(s.list_images().unwrap().len(), 1);
 
         s.put_image(record("docker.io/library/a:1", cfg.clone(), vec![])).unwrap();
-        let removed = s.remove_image(cfg.hex()).unwrap();
-        assert_eq!(removed.len(), 2);
+        let out = s.remove_image(cfg.hex()).unwrap();
+        assert_eq!(out.untagged.len(), 2);
+        assert_eq!(out.deleted, Some(cfg));
         assert!(s.list_images().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_v1_is_migrated_on_load() {
+        let (d, s) = store();
+        let cfg = Digest::of(b"cfg");
+        let v1 = BTreeMap::from([
+            ("docker.io/library/a:1".to_string(), record("docker.io/library/a:1", cfg.clone(), vec![hexd('1')])),
+            ("docker.io/library/a:2".to_string(), record("docker.io/library/a:2", cfg.clone(), vec![hexd('1')])),
+        ]);
+        fs::write(d.path().join("images/index.json"), serde_json::to_vec(&v1).unwrap()).unwrap();
+
+        let images = s.list_images().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, cfg);
+        assert_eq!(images[0].repo_tags, vec!["docker.io/library/a:1".to_string(), "docker.io/library/a:2".to_string()]);
+        assert_eq!(images[0].chain_ids, vec![hexd('1')]);
+
+        // The next save writes v2.
+        s.put_image(record("docker.io/library/b:1", cfg, vec![hexd('1')])).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("images/index.json")).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert_eq!(raw["tags"].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn retag_leaves_dangling_image() {
+        let (_d, s) = store();
+        let (old, new) = (Digest::of(b"old"), Digest::of(b"new"));
+        s.put_image(record("docker.io/library/a:1", old.clone(), vec![])).unwrap();
+        s.put_image(record("docker.io/library/a:1", new.clone(), vec![])).unwrap();
+
+        let images = s.list_images().unwrap();
+        assert_eq!(images.len(), 2);
+        let old_img = images.iter().find(|i| i.id == old).unwrap();
+        assert!(old_img.repo_tags.is_empty());
+        assert_eq!(s.get_image("a:1").unwrap().id, new);
+
+        assert_eq!(s.prune_dangling().unwrap(), vec![old]);
+        assert_eq!(s.list_images().unwrap().len(), 1);
+        assert!(s.prune_dangling().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_by_tag_keeps_other_tags_then_deletes_last() {
+        let (_d, s) = store();
+        let cfg = Digest::of(b"cfg");
+        s.put_image(record("docker.io/library/a:1", cfg.clone(), vec![])).unwrap();
+        s.put_image(record("docker.io/library/a:2", cfg.clone(), vec![])).unwrap();
+
+        let out = s.remove_image("docker.io/library/a:1").unwrap();
+        assert_eq!(out.deleted, None);
+        assert_eq!(s.get_image(cfg.hex()).unwrap().repo_tags, vec!["docker.io/library/a:2".to_string()]);
+
+        let out = s.remove_image("a:2").unwrap();
+        assert_eq!(out, RemoveOutcome { untagged: vec!["docker.io/library/a:2".into()], deleted: Some(cfg.clone()) });
+        assert!(matches!(s.get_image(cfg.hex()), Err(ImageError::NotFound(_))));
+    }
+
+    #[test]
+    fn remove_by_id_removes_all_tags() {
+        let (_d, s) = store();
+        let (cfg, other) = (Digest::of(b"cfg"), Digest::of(b"other"));
+        s.put_image(record("docker.io/library/a:1", cfg.clone(), vec![])).unwrap();
+        s.put_image(record("docker.io/library/b:1", cfg.clone(), vec![])).unwrap();
+        s.put_image(record("docker.io/library/c:1", other.clone(), vec![])).unwrap();
+
+        let out = s.remove_image(&format!("sha256:{}", &cfg.hex()[..12])).unwrap();
+        assert_eq!(out.untagged, vec!["docker.io/library/a:1".to_string(), "docker.io/library/b:1".to_string()]);
+        assert_eq!(out.deleted, Some(cfg));
+        let left = s.list_images().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, other);
+    }
+
+    #[test]
+    fn open_twice_is_store_locked() {
+        let (d, s) = store();
+        assert!(matches!(Store::open(d.path()), Err(ImageError::StoreLocked(_))));
+        drop(s);
+        Store::open(d.path()).unwrap();
+    }
+
+    #[test]
+    fn open_sweeps_stray_tmp_files() {
+        let (d, s) = store();
+        drop(s);
+        let strays = [d.path().join("images/.tmpAbC123"), d.path().join("blobs/sha256/.tmpXyZ789")];
+        for p in &strays {
+            fs::write(p, b"partial").unwrap();
+        }
+        let keep = d.path().join("images/index.json");
+        fs::write(&keep, br#"{"version":2,"images":{},"tags":{}}"#).unwrap();
+
+        let _s = Store::open(d.path()).unwrap();
+        for p in &strays {
+            assert!(!p.exists(), "{} should be swept", p.display());
+        }
+        assert!(keep.exists());
     }
 
     #[test]

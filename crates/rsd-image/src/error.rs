@@ -16,6 +16,8 @@ pub enum ImageError {
     NoMatchingPlatform(String),
     #[error("unsupported manifest media type {0:?}")]
     UnsupportedMediaType(String),
+    #[error("image store {} is locked by another process", .0.display())]
+    StoreLocked(std::path::PathBuf),
     #[error("registry error: {0}")]
     Registry(String),
     #[error(transparent)]
@@ -34,7 +36,11 @@ impl From<ImageError> for ApiError {
         match e {
             ImageError::NotFound(_) => ApiError::not_found(msg),
             ImageError::Ambiguous(_) => ApiError::conflict(msg),
-            ImageError::InvalidReference(..) | ImageError::InvalidDigest(_) => ApiError::invalid(msg),
+            ImageError::StoreLocked(_) => ApiError::conflict(msg),
+            ImageError::InvalidReference(..)
+            | ImageError::InvalidDigest(_)
+            | ImageError::NoMatchingPlatform(_)
+            | ImageError::UnsupportedMediaType(_) => ApiError::invalid(msg),
             _ => ApiError::internal(msg),
         }
     }
@@ -52,5 +58,12 @@ mod tests {
         assert_eq!(ApiError::from(ImageError::InvalidDigest("z".into())).code, ErrorCode::Invalid);
         assert_eq!(ApiError::from(ImageError::InvalidReference("A".into(), "uppercase")).code, ErrorCode::Invalid);
         assert_eq!(ApiError::from(ImageError::Registry("boom".into())).code, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn platform_and_media_type_errors_are_invalid() {
+        assert_eq!(ApiError::from(ImageError::NoMatchingPlatform("linux/s390x".into())).code, ErrorCode::Invalid);
+        assert_eq!(ApiError::from(ImageError::UnsupportedMediaType("x".into())).code, ErrorCode::Invalid);
+        assert_eq!(ApiError::from(ImageError::StoreLocked("/var/lib/rsd/lock".into())).code, ErrorCode::Conflict);
     }
 }

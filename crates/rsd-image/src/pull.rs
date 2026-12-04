@@ -1,16 +1,17 @@
 //! Pull = resolve manifest → fetch config → fetch layers in parallel, each streamed
 //! HTTP → sha256 → decompress → untar into staging → atomic commit.
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures::{StreamExt, TryStreamExt, stream};
 use rsd_api::image::PullProgress;
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
 
 use crate::chain::chain_ids;
 use crate::digest::{Digest, Hasher, HashingReader};
@@ -46,10 +47,53 @@ impl PullOptions {
     }
 }
 
+/// Chain ID → lock held by the one pull currently fetching that layer.
+type Inflight = Arc<StdMutex<HashMap<Digest, Arc<AsyncMutex<()>>>>>;
+
 pub struct Puller {
     store: Arc<Store>,
     client: Arc<RegistryClient>,
     opts: PullOptions,
+    inflight: Inflight,
+}
+
+/// Exclusive right to fetch and commit one chain ID within this `Puller`. On drop it
+/// removes the map entry if no other pull is waiting for the same layer.
+struct Flight {
+    inflight: Inflight,
+    chain_id: Digest,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Flight {
+    async fn acquire(inflight: &Inflight, chain_id: &Digest) -> Self {
+        let lock = lock_map(inflight).entry(chain_id.clone()).or_default().clone();
+        let guard = lock.lock_owned().await;
+        Self { inflight: inflight.clone(), chain_id: chain_id.clone(), guard: Some(guard) }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut map = lock_map(&self.inflight);
+        if let Some(guard) = self.guard.take() {
+            // The map and this guard are the only holders: nobody else is waiting.
+            if Arc::strong_count(OwnedMutexGuard::mutex(&guard)) == 2 {
+                map.remove(&self.chain_id);
+            }
+            drop(guard);
+        }
+    }
+}
+
+fn lock_map(inflight: &Inflight) -> std::sync::MutexGuard<'_, HashMap<Digest, Arc<AsyncMutex<()>>>> {
+    // The map is valid after any panic (inserts and removes are atomic), so ignore poisoning.
+    inflight.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Run blocking filesystem work off the async runtime.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ImageError::Io(io::Error::other(e)))?
 }
 
 struct LayerJob {
@@ -61,7 +105,7 @@ struct LayerJob {
 
 impl Puller {
     pub fn new(store: Arc<Store>, client: Arc<RegistryClient>, opts: PullOptions) -> Self {
-        Self { store, client, opts }
+        Self { store, client, opts, inflight: Inflight::default() }
     }
 
     pub async fn pull(&self, reference: &Reference, progress: &ProgressTx) -> Result<ImageRecord> {
@@ -104,8 +148,6 @@ impl Puller {
             .try_collect()
             .await?;
 
-        self.store.put_blob(&cfg_bytes)?;
-        self.store.put_blob(&manifest_bytes)?;
         let record = ImageRecord {
             reference: reference.to_string(),
             manifest_digest,
@@ -114,7 +156,14 @@ impl Puller {
             size: metas.iter().map(|m| m.size).sum(),
             created: config.created.clone(),
         };
-        self.store.put_image(record.clone())?;
+        let store = self.store.clone();
+        let rec = record.clone();
+        blocking(move || {
+            store.put_blob(&cfg_bytes)?;
+            store.put_blob(&manifest_bytes)?;
+            store.put_image(rec)
+        })
+        .await?;
         let _ = progress.send(PullProgress::Done { image_id: record.config_digest.to_string() });
         Ok(record)
     }
@@ -139,6 +188,9 @@ impl Puller {
 
     async fn fetch_layer(&self, r: &Reference, job: LayerJob, progress: &ProgressTx) -> Result<LayerMeta> {
         let label = job.desc.digest.to_string();
+        // Concurrent pulls sharing a layer: the first downloads it, the others wait here and
+        // then find it committed. The flight is held until the commit is on disk.
+        let flight = Flight::acquire(&self.inflight, &job.chain_id).await;
         if self.store.has_layer(&job.chain_id) {
             let _ = progress.send(PullProgress::LayerExists { digest: label });
             return self.store.layer_meta(&job.chain_id);
@@ -208,31 +260,35 @@ impl Puller {
             }
             Err(e) => (None, Err(e)),
         };
-        let committed = self.verify_and_commit(job, downloaded, unpacked);
-        // After a failed verification the staging dir holds a whole unpacked layer: delete it
-        // off the async runtime.
-        if let Some(tmp) = staging {
-            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
-        }
-        let meta = committed?;
+        // Commit (rename + syncfs) off the async runtime. The staging dir is dropped there too:
+        // after a failed verification it holds a whole unpacked layer. The flight moves in so
+        // the layer stays locked until committed even if this future is dropped.
+        let store = self.store.clone();
+        let meta = blocking(move || {
+            let committed = verify_and_commit(&store, job, downloaded, unpacked);
+            drop(staging);
+            drop(flight);
+            committed
+        })
+        .await?;
         let _ = progress.send(PullProgress::LayerDone { digest: label });
         Ok(meta)
     }
+}
 
-    fn verify_and_commit(
-        &self,
-        job: LayerJob,
-        downloaded: Result<Digest>,
-        unpacked: io::Result<(PathBuf, Digest, u64)>,
-    ) -> Result<LayerMeta> {
-        // Precedence: download error, compressed digest, unpack error, diff_id.
-        verify(&job.desc.digest, &downloaded?)?;
-        let (staged, diff_id, size) = unpacked?;
-        verify(&job.diff_id, &diff_id)?;
-        let meta = LayerMeta { chain_id: job.chain_id, diff_id, parent: job.parent, size };
-        self.store.commit_layer(&staged, &meta)?;
-        Ok(meta)
-    }
+fn verify_and_commit(
+    store: &Store,
+    job: LayerJob,
+    downloaded: Result<Digest>,
+    unpacked: io::Result<(PathBuf, Digest, u64)>,
+) -> Result<LayerMeta> {
+    // Precedence: download error, compressed digest, unpack error, diff_id.
+    verify(&job.desc.digest, &downloaded?)?;
+    let (staged, diff_id, size) = unpacked?;
+    verify(&job.diff_id, &diff_id)?;
+    let meta = LayerMeta { chain_id: job.chain_id, diff_id, parent: job.parent, size };
+    store.commit_layer(&staged, &meta)?;
+    Ok(meta)
 }
 
 fn verify(expected: &Digest, actual: &Digest) -> Result<()> {

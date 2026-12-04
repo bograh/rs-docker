@@ -48,7 +48,12 @@ async fn pulls_multi_arch_image_with_token_auth() {
         "ID=test\n"
     );
     assert_eq!(std::fs::read_to_string(store.layer_dir(&rec.chain_ids[1]).join("app/hello.txt")).unwrap(), "hello\n");
-    assert_eq!(store.get_image(&fx.reference("v1")).unwrap(), rec);
+    let img = store.get_image(&fx.reference("v1")).unwrap();
+    assert_eq!(img.id, rec.config_digest);
+    assert_eq!(img.repo_tags, vec![rec.reference.clone()]);
+    assert_eq!(img.manifest_digest, rec.manifest_digest);
+    assert_eq!(img.chain_ids, rec.chain_ids);
+    assert_eq!(img.size, rec.size);
     assert!(matches!(events.first(), Some(PullProgress::Resolved { layers: 2, .. })));
     assert!(matches!(events.last(), Some(PullProgress::Done { .. })));
     assert_eq!(events.iter().filter(|e| matches!(e, PullProgress::LayerDone { .. })).count(), 2);
@@ -81,6 +86,29 @@ async fn second_pull_skips_existing_layers() {
     res.unwrap();
     assert_eq!(fx.blob_gets.load(Ordering::SeqCst), 4); // config only
     assert_eq!(events.iter().filter(|e| matches!(e, PullProgress::LayerExists { .. })).count(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_pulls_of_same_image_download_each_layer_once() {
+    let fx = support::serve(Mode::Ok).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let reference = Reference::parse(&fx.reference("v1")).unwrap();
+    let p = puller(store.clone(), amd64());
+
+    let ((a, a_events), (b, b_events)) = tokio::join!(pull_collect(&p, &reference), pull_collect(&p, &reference));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b);
+    // Two configs, but each of the two layers only once.
+    assert_eq!(fx.blob_gets.load(Ordering::SeqCst), 4);
+    let count = |evs: &[PullProgress], f: fn(&PullProgress) -> bool| evs.iter().filter(|e| f(e)).count();
+    let done = count(&a_events, |e| matches!(e, PullProgress::LayerDone { .. }))
+        + count(&b_events, |e| matches!(e, PullProgress::LayerDone { .. }));
+    let exists = count(&a_events, |e| matches!(e, PullProgress::LayerExists { .. }))
+        + count(&b_events, |e| matches!(e, PullProgress::LayerExists { .. }));
+    assert_eq!((done, exists), (2, 2), "a: {a_events:?}\nb: {b_events:?}");
+    assert_eq!(store.list_images().unwrap().len(), 1);
+    assert_eq!(std::fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
 }
 
 #[tokio::test]

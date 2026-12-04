@@ -910,10 +910,12 @@ name = "rsd-image"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "flate2",
  "futures",
  "hex",
+ "libc",
  "nix",
  "reqwest",
  "rsd-api",
