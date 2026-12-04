@@ -43,3 +43,10 @@ strip = true
 inherits = "release"
 opt-level = "s"
 panic = "abort"
+
+# Smaller debug info = faster dev/test builds and links; backtraces keep file:line.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
