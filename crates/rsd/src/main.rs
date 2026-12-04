@@ -598,7 +598,16 @@ async fn force_remove(client: &Client, seg: &str) {
 }
 
 async fn run(client: &Client, args: &RunArgs) -> i32 {
-    let id = match create(client, &args.create).await {
+    // An attached `--rm` is removed by us after the exit has been read: with daemon-side
+    // auto-remove a fast command can be gone before our attach connects (404 → 125).
+    // Detached runs keep daemon-side auto-remove. Cost: if this client is killed, the
+    // container is left behind (as with Docker before 1.13).
+    let client_side_rm = args.create.flags.rm && !args.detach;
+    let mut create_args = args.create.clone();
+    if client_side_rm {
+        create_args.flags.rm = false;
+    }
+    let id = match create(client, &create_args).await {
         Ok(r) => r.id,
         Err(code) => return code,
     };
@@ -646,6 +655,9 @@ async fn run(client: &Client, args: &RunArgs) -> i32 {
     }
     let outcome = attach_and_wait(client, &seg, flags.interactive, flags.tty).await;
     drop(raw);
+    if client_side_rm {
+        force_remove(client, &seg).await;
+    }
     match outcome {
         Ok(code) => code,
         Err(e) => fail(&e, true),
