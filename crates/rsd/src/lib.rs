@@ -2,3 +2,5 @@
 //! output formatting helpers. The daemon's root tests reuse it.
 pub mod client;
 pub mod format;
+pub mod run;
+pub mod tty;

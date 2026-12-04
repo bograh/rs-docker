@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rsd_image::{Digest, LayerMeta, Store};
+use rsd_image::oci::{ContainerConfig, ImageConfigFile, RootFs};
+use rsd_image::{Digest, ImageRecord, LayerMeta, Platform, Store};
 
 use crate::cgroup::{Cgroup, Limits};
 use crate::overlay;
@@ -32,11 +33,47 @@ pub fn unique_id(tag: &str) -> String {
     format!("{tag}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+const BIN_LAYER: &str = "rsd-test-layer-bin-v2";
+const ETC_LAYER: &str = "rsd-test-layer-etc-v1";
+
 /// Commit the fixture image's layers to `store` (idempotent); returns layer dirs top-first.
 pub fn image_layers(store: &Store) -> io::Result<Vec<PathBuf>> {
-    let bin = commit(store, "rsd-test-layer-bin-v2", None, build_bin_layer)?;
-    let etc = commit(store, "rsd-test-layer-etc-v1", Some(&bin), build_etc_layer)?;
+    let bin = commit(store, BIN_LAYER, None, build_bin_layer)?;
+    let etc = commit(store, ETC_LAYER, Some(&bin), build_etc_layer)?;
     Ok(vec![store.layer_dir(&etc), store.layer_dir(&bin)])
+}
+
+/// Register the fixture image in `store` under `reference` (`Cmd: ["sh"]`, `PATH=/bin`),
+/// committing its layers first. The record's `chain_ids` are bottom to top: `[bin, etc]`.
+pub fn fixture_image(store: &Store, reference: &str) -> io::Result<ImageRecord> {
+    image_layers(store)?;
+    let chain_ids = vec![Digest::of(BIN_LAYER.as_bytes()), Digest::of(ETC_LAYER.as_bytes())];
+    let host = Platform::host();
+    let config = ImageConfigFile {
+        architecture: host.architecture,
+        os: "linux".to_string(),
+        created: None,
+        config: ContainerConfig {
+            env: Some(vec!["PATH=/bin".to_string()]),
+            cmd: Some(vec!["sh".to_string()]),
+            ..ContainerConfig::default()
+        },
+        rootfs: RootFs { kind: "layers".to_string(), diff_ids: chain_ids.clone() },
+    };
+    let config_bytes = serde_json::to_vec(&config).map_err(io::Error::other)?;
+    let config_digest = store.put_blob(&config_bytes).map_err(io::Error::other)?;
+    let manifest_digest =
+        store.put_blob(format!("rsd-test manifest for {reference}").as_bytes()).map_err(io::Error::other)?;
+    let rec = ImageRecord {
+        reference: reference.to_string(),
+        manifest_digest,
+        config_digest,
+        chain_ids,
+        size: config_bytes.len() as u64,
+        created: None,
+    };
+    store.put_image(rec.clone()).map_err(io::Error::other)?;
+    Ok(rec)
 }
 
 fn commit(store: &Store, name: &str, parent: Option<&Digest>, fill: fn(&Path) -> io::Result<()>) -> io::Result<Digest> {

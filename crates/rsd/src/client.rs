@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, HeaderMap, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -119,14 +119,19 @@ impl Client {
     }
 
     /// `POST /v1<path_q>` asking to upgrade to the `rsd-stream` protocol; returns the
-    /// upgraded connection.
-    pub async fn upgrade(&self, path_q: &str, body: Option<Vec<u8>>) -> Result<TokioIo<Upgraded>, ClientError> {
+    /// response headers (exec sets `X-Rsd-Exec-Id`) and the upgraded connection.
+    pub async fn upgrade(
+        &self,
+        path_q: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(HeaderMap, TokioIo<Upgraded>), ClientError> {
         let resp = self.send(Method::POST, path_q, body, true).await?;
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(ClientError::Http(format!("expected 101 Switching Protocols, got {}", resp.status())));
         }
+        let headers = resp.headers().clone();
         let upgraded = hyper::upgrade::on(resp).await.map_err(|e| ClientError::Http(format!("upgrade failed: {e}")))?;
-        Ok(TokioIo::new(upgraded))
+        Ok((headers, TokioIo::new(upgraded)))
     }
 
     /// Send one request on a fresh connection. A non-2xx (and, for upgrades, non-101)

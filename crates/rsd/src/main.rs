@@ -9,14 +9,38 @@ use futures::StreamExt;
 use hyper::Method;
 use rsd::client::{self, Client, ClientError, encode_segment, image_path, ndjson};
 use rsd::format::{self, human_ago, human_size, human_size_binary, short_id, status_text, table, truncate};
+use rsd::run::{forward_resize, pump};
+use rsd::tty::{self, RawMode};
 use rsd_api::container::{
-    ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ImageDeleteResponse, MountSpec,
-    NetworkSetting, StatsSample, WaitResponse,
+    ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
+    MountSpec, NetworkSetting, StatsSample, WaitResponse,
 };
 use rsd_api::image::{ImageSummary, PullProgress, PullRequest};
 use rsd_api::stream::{Frame, FrameDecoder};
 use rsd_api::system::VersionInfo;
 use rsd_api::{ApiError, ErrorCode};
+
+/// Write to stdout, exiting quietly when it is closed (`rsd ps | head`) instead of
+/// panicking like `print!`.
+fn emit(args: std::fmt::Arguments<'_>) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.flush()) {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("Error: writing to stdout: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => { emit(format_args!($($arg)*)) };
+}
+
+macro_rules! outln {
+    () => { emit(format_args!("\n")) };
+    ($($arg:tt)*) => { emit(format_args!("{}\n", format_args!($($arg)*))) };
+}
 
 /// No request body, for `Client::post`.
 const NO_BODY: Option<&()> = None;
@@ -51,6 +75,11 @@ pub enum Command {
     /// Create a container without starting it.
     #[command(disable_help_flag = true)]
     Create(CreateArgs),
+    /// Create and start a container, streaming its output.
+    #[command(disable_help_flag = true)]
+    Run(RunArgs),
+    /// Run a command in a running container.
+    Exec(ExecArgs),
     /// Start containers.
     Start {
         #[arg(required = true)]
@@ -271,12 +300,80 @@ pub struct CreateArgs {
     pub cmd: Vec<String>,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// Run in the background and print the container ID.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+    #[command(flatten)]
+    pub create: CreateArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExecArgs {
+    /// Keep stdin open.
+    #[arg(short = 'i', long)]
+    pub interactive: bool,
+    /// Allocate a pseudo-terminal.
+    #[arg(short = 't', long)]
+    pub tty: bool,
+    /// Run in the background.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+    /// Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell).
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+    /// Working directory inside the container.
+    #[arg(short = 'w', long)]
+    pub workdir: Option<String>,
+    /// User (`name`, `uid` or `uid:gid`).
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
+    pub container: String,
+    /// Command and arguments.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub cmd: Vec<String>,
+}
+
+impl ExecArgs {
+    fn to_request(&self) -> Result<ExecCreate, String> {
+        let mut env = Vec::with_capacity(self.env.len());
+        for e in &self.env {
+            if e.is_empty() || e.starts_with('=') {
+                return Err(format!("invalid environment variable: {e:?}"));
+            }
+            if e.contains('=') {
+                env.push(e.clone());
+            } else if let Some(v) = std::env::var_os(e) {
+                env.push(format!("{e}={}", v.to_string_lossy()));
+            }
+        }
+        Ok(ExecCreate {
+            cmd: self.cmd.clone(),
+            env,
+            working_dir: self.workdir.clone(),
+            user: self.user.clone(),
+            tty: self.tty,
+            stdin: self.interactive,
+            detach: self.detach,
+        })
+    }
+}
+
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: starting the async runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let client = Client::new(client::socket_path());
-    let code = run_command(&client, cli.command).await;
-    ExitCode::from((code & 0xff) as u8)
+    let code = rt.block_on(run_command(&client, cli.command));
+    let _ = io::stdout().flush();
+    // Exit without dropping the runtime: a blocked stdin read (`run -i`) would hold it open.
+    std::process::exit(code & 0xff)
 }
 
 fn print_err(e: &dyn std::fmt::Display) {
@@ -313,11 +410,13 @@ async fn run_command(client: &Client, command: Command) -> i32 {
         }
         Command::Create(args) => match create(client, &args).await {
             Ok(resp) => {
-                println!("{}", resp.id);
+                outln!("{}", resp.id);
                 0
             }
             Err(code) => code,
         },
+        Command::Run(args) => run(client, &args).await,
+        Command::Exec(args) => exec(client, &args).await,
         Command::Start { containers } => {
             for_each(&containers, |c| async move {
                 client.post::<(), ()>(&format!("/containers/{}/start", encode_segment(&c)), NO_BODY).await?;
@@ -395,7 +494,7 @@ where
         match op(t.clone()).await {
             Ok(out) => {
                 if !out.is_empty() {
-                    println!("{out}");
+                    outln!("{out}");
                 }
             }
             Err(e) => {
@@ -493,6 +592,150 @@ async fn create(client: &Client, args: &CreateArgs) -> Result<CreateResponse, i3
     }
 }
 
+/// `DELETE ?force=true` a container, ignoring errors (cleanup after a failed `run --rm`).
+async fn force_remove(client: &Client, seg: &str) {
+    let _ = client.delete::<()>(&format!("/containers/{seg}?force=true")).await;
+}
+
+async fn run(client: &Client, args: &RunArgs) -> i32 {
+    let id = match create(client, &args.create).await {
+        Ok(r) => r.id,
+        Err(code) => return code,
+    };
+    let seg = encode_segment(&id);
+    let flags = &args.create.flags;
+    let start = |client: &Client| {
+        let path = format!("/containers/{seg}/start");
+        let client = client.clone();
+        async move { client.post::<(), ()>(&path, NO_BODY).await }
+    };
+    if args.detach {
+        return match start(client).await {
+            Ok(()) => {
+                outln!("{id}");
+                0
+            }
+            Err(e) => {
+                if flags.rm {
+                    force_remove(client, &seg).await;
+                }
+                fail(&e, true)
+            }
+        };
+    }
+    let raw = if flags.tty && tty::is_tty(0) {
+        match RawMode::enable(0) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                print_err(&format!("setting the terminal to raw mode: {e}"));
+                if flags.rm {
+                    force_remove(client, &seg).await;
+                }
+                return 125;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = start(client).await {
+        drop(raw); // restore the terminal before printing
+        if flags.rm {
+            force_remove(client, &seg).await;
+        }
+        return fail(&e, true);
+    }
+    let outcome = attach_and_wait(client, &seg, flags.interactive, flags.tty).await;
+    drop(raw);
+    match outcome {
+        Ok(code) => code,
+        Err(e) => fail(&e, true),
+    }
+}
+
+/// Attach to a started container, stream its output, and return its exit code.
+async fn attach_and_wait(client: &Client, seg: &str, stdin: bool, tty: bool) -> Result<i32, ClientError> {
+    let path = format!("/containers/{seg}/attach?logs=true&stdin={stdin}");
+    let (_headers, io) = client.upgrade(&path, None).await?;
+    let resize = tty.then(|| tokio::spawn(forward_resize(client.clone(), format!("/containers/{seg}/resize"))));
+    let code = pump(io, stdin).await;
+    if let Some(r) = resize {
+        r.abort();
+    }
+    match code? {
+        Some(code) => Ok(code),
+        None => {
+            let w: WaitResponse = client.post(&format!("/containers/{seg}/wait"), NO_BODY).await?;
+            Ok(w.status_code)
+        }
+    }
+}
+
+async fn exec(client: &Client, args: &ExecArgs) -> i32 {
+    let req = match args.to_request() {
+        Ok(r) => r,
+        Err(e) => {
+            print_err(&e);
+            return 1;
+        }
+    };
+    let seg = encode_segment(&args.container);
+    let path = format!("/containers/{seg}/exec");
+    if args.detach {
+        return match client.post::<_, ExecStarted>(&path, Some(&req)).await {
+            Ok(_) => 0,
+            Err(e) => fail(&e, true),
+        };
+    }
+    let body = match serde_json::to_vec(&req) {
+        Ok(b) => b,
+        Err(e) => {
+            print_err(&e);
+            return 125;
+        }
+    };
+    let raw = if args.tty && tty::is_tty(0) {
+        match RawMode::enable(0) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                print_err(&format!("setting the terminal to raw mode: {e}"));
+                return 125;
+            }
+        }
+    } else {
+        None
+    };
+    let upgraded = client.upgrade(&path, Some(body)).await;
+    let (headers, io) = match upgraded {
+        Ok(v) => v,
+        Err(e) => {
+            drop(raw);
+            return fail(&e, true);
+        }
+    };
+    let resize = if args.tty {
+        let exec_id = headers.get("x-rsd-exec-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+        exec_id.map(|id| {
+            let p = format!("{path}/{}/resize", encode_segment(&id));
+            tokio::spawn(forward_resize(client.clone(), p))
+        })
+    } else {
+        None
+    };
+    let code = pump(io, args.interactive).await;
+    if let Some(r) = resize {
+        r.abort();
+    }
+    drop(raw);
+    match code {
+        Ok(Some(code)) => code,
+        Ok(None) => {
+            eprintln!("exec ended without exit status");
+            125
+        }
+        Err(e) => fail(&e, true),
+    }
+}
+
 /// Split a familiar reference into repository and tag (`<none>` when absent).
 fn repo_and_tag(r: &str) -> (String, String) {
     if let Some((repo, _digest)) = r.split_once('@') {
@@ -508,7 +751,7 @@ fn repo_and_tag(r: &str) -> (String, String) {
 fn print_json<T: serde::Serialize>(value: &T) -> i32 {
     match serde_json::to_string_pretty(value) {
         Ok(s) => {
-            println!("{s}");
+            outln!("{s}");
             0
         }
         Err(e) => {
@@ -530,7 +773,7 @@ async fn images(client: &Client, quiet: bool, format: Option<OutputFormat>) -> i
         let mut seen = HashSet::new();
         for i in &images {
             if seen.insert(&i.id) {
-                println!("{}", short_id(&i.id));
+                outln!("{}", short_id(&i.id));
             }
         }
         return 0;
@@ -547,7 +790,7 @@ async fn images(client: &Client, quiet: bool, format: Option<OutputFormat>) -> i
             rows.push(vec![repo, tag, short_id(&i.id).to_string(), created.clone(), human_size(i.size)]);
         }
     }
-    print!("{}", table(&["REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"], &rows));
+    out!("{}", table(&["REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"], &rows));
     0
 }
 
@@ -562,7 +805,7 @@ async fn ps(client: &Client, all: bool, quiet: bool, format: Option<OutputFormat
     }
     if quiet {
         for c in &list {
-            println!("{}", short_id(&c.id));
+            outln!("{}", short_id(&c.id));
         }
         return 0;
     }
@@ -580,7 +823,7 @@ async fn ps(client: &Client, all: bool, quiet: bool, format: Option<OutputFormat
             ]
         })
         .collect();
-    print!("{}", table(&["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "NAMES"], &rows));
+    out!("{}", table(&["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "NAMES"], &rows));
     0
 }
 
@@ -678,7 +921,7 @@ async fn stats(client: &Client, container: &str, no_stream: bool) -> Result<(), 
     let path = format!("/containers/{}/stats", encode_segment(&info.id));
     if no_stream {
         let sample: StatsSample = client.get(&format!("{path}?stream=false")).await?;
-        print!("{}", table(&STATS_HEADERS, &[stats_row(&info.id, &info.name, &sample)]));
+        out!("{}", table(&STATS_HEADERS, &[stats_row(&info.id, &info.name, &sample)]));
         return Ok(());
     }
     let tty = io::stdout().is_terminal();
@@ -687,7 +930,7 @@ async fn stats(client: &Client, container: &str, no_stream: bool) -> Result<(), 
     while let Some(sample) = samples.next().await {
         let sample = sample?;
         let clear = if tty { "\x1b[2J\x1b[H" } else { "" };
-        print!("{clear}{}", table(&STATS_HEADERS, &[stats_row(&info.id, &info.name, &sample)]));
+        out!("{clear}{}", table(&STATS_HEADERS, &[stats_row(&info.id, &info.name, &sample)]));
         if io::stdout().flush().is_err() {
             break;
         }
@@ -696,18 +939,18 @@ async fn stats(client: &Client, container: &str, no_stream: bool) -> Result<(), 
 }
 
 async fn version(client: &Client) -> i32 {
-    println!("Client:");
-    println!(" Version:     {}", env!("CARGO_PKG_VERSION"));
-    println!(" API version: {}", rsd_api::API_VERSION);
-    println!(" OS/Arch:     {}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    outln!("Client:");
+    outln!(" Version:     {}", env!("CARGO_PKG_VERSION"));
+    outln!(" API version: {}", rsd_api::API_VERSION);
+    outln!(" OS/Arch:     {}/{}", std::env::consts::OS, std::env::consts::ARCH);
     match client.get::<VersionInfo>("/version").await {
         Ok(v) => {
-            println!();
-            println!("Server:");
-            println!(" Version:     {}", v.version);
-            println!(" API version: {}", v.api_version);
-            println!(" Kernel:      {}", v.kernel);
-            println!(" OS/Arch:     {}/{}", v.os, v.arch);
+            outln!();
+            outln!("Server:");
+            outln!(" Version:     {}", v.version);
+            outln!(" API version: {}", v.api_version);
+            outln!(" Kernel:      {}", v.kernel);
+            outln!(" OS/Arch:     {}/{}", v.os, v.arch);
             0
         }
         Err(e) => fail(&e, false),
@@ -835,6 +1078,36 @@ mod tests {
         assert!(Cli::try_parse_from(["rsd", "start"]).is_err());
         assert!(Cli::try_parse_from(["rsd", "ps", "--format", "yaml"]).is_err());
         Cli::command_for_tests().debug_assert();
+    }
+
+    #[test]
+    fn exec_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "rsd", "exec", "-it", "-e", "A=1", "-w", "/tmp", "-u", "1000", "web", "ls", "-la", "-d",
+        ])
+        .unwrap();
+        let Command::Exec(a) = cli.command else { panic!("expected exec") };
+        assert!(a.interactive && a.tty && !a.detach);
+        assert_eq!(a.container, "web");
+        assert_eq!(a.cmd, vec!["ls", "-la", "-d"]);
+        let req = a.to_request().unwrap();
+        assert_eq!(req.env, vec!["A=1"]);
+        assert_eq!(req.working_dir.as_deref(), Some("/tmp"));
+        assert_eq!(req.user.as_deref(), Some("1000"));
+        assert!(req.tty && req.stdin && !req.detach);
+        assert!(Cli::try_parse_from(["rsd", "exec", "web"]).is_err());
+        let cli = Cli::try_parse_from(["rsd", "exec", "-d", "web", "true"]).unwrap();
+        assert!(matches!(cli.command, Command::Exec(ref a) if a.detach));
+    }
+
+    #[test]
+    fn run_flags_parse() {
+        let cli = Cli::try_parse_from(["rsd", "run", "-d", "-h", "box", "--rm", "alpine", "echo", "-n", "x"]).unwrap();
+        let Command::Run(a) = cli.command else { panic!("expected run") };
+        assert!(a.detach && a.create.flags.rm);
+        assert_eq!(a.create.flags.hostname.as_deref(), Some("box"));
+        assert_eq!(a.create.image, "alpine");
+        assert_eq!(a.create.cmd, vec!["echo", "-n", "x"]);
     }
 
     #[test]
