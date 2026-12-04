@@ -142,7 +142,8 @@ async fn dead_detected_after_shim_killed_during_downtime() {
 #[tokio::test(flavor = "current_thread")]
 async fn auto_remove_cleans_up_state_dir() {
     let d = Daemon::start();
-    let mut r = req(&["true"]);
+    // The fixture has no `true`; `id` exits 0.
+    let mut r = req(&["id"]);
     r.auto_remove = true;
     let id = d.create(&r).await;
     d.start_container(&id).await;

@@ -16,9 +16,30 @@ const BROKEN_OUTPUT: i32 = 141;
 /// Copy an upgraded stream's frames to stdout/stderr. Returns the exit frame's code, or
 /// `None` if the stream ended without one. With `stdin`, the process's stdin is copied to
 /// the connection and half-closed at EOF.
+///
+/// SIGTERM, SIGHUP and SIGQUIT end the pump with `128 + signal`, so the caller can drop its
+/// raw-mode guard and restore the terminal instead of dying with it left raw.
 pub async fn pump(io: TokioIo<Upgraded>, stdin: bool) -> Result<Option<i32>, ClientError> {
     let input = stdin.then(tokio::io::stdin);
-    pump_with(io, input, tokio::io::stdout(), tokio::io::stderr()).await
+    tokio::select! {
+        r = pump_with(io, input, tokio::io::stdout(), tokio::io::stderr()) => r,
+        sig = terminating_signal() => Ok(Some(128 + sig)),
+    }
+}
+
+/// Resolves with the number of the first SIGTERM/SIGHUP/SIGQUIT received. Never resolves
+/// if the handlers cannot be installed.
+async fn terminating_signal() -> i32 {
+    let (Ok(mut term), Ok(mut hup), Ok(mut quit)) =
+        (signal(SignalKind::terminate()), signal(SignalKind::hangup()), signal(SignalKind::quit()))
+    else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => libc::SIGTERM,
+        _ = hup.recv() => libc::SIGHUP,
+        _ = quit.recv() => libc::SIGQUIT,
+    }
 }
 
 /// `pump` with injectable stdin and output writers.
