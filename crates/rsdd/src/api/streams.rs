@@ -382,22 +382,8 @@ pub async fn attach(
     if st.state.status == ContainerStatus::Created {
         return Err(ApiErr(ApiError::conflict(format!("container {} not started", c.short_id()))));
     }
-    let stdin = if p.stdin && c.config.stdin && st.state.status == ContainerStatus::Running {
-        match shim_call(spec::socket_path(&c.dir), proto::Request::Attach).await {
-            Ok((proto::Response::Attached, fds)) => Some(fd_stream(fds)?),
-            Ok((proto::Response::Error { message, setup }, _)) => {
-                return Err(shim_error("attach", message, setup).into());
-            }
-            Ok((other, _)) => {
-                return Err(ApiErr(ApiError::internal(format!("attach: unexpected shim reply {other:?}"))));
-            }
-            // The container exited meanwhile: still replay its output.
-            Err(e) if e.code == ErrorCode::Conflict => None,
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
-    };
+    // Everything fallible goes before the shim attach: dropping an acquired attach socket
+    // makes the shim close the container's stdin for good.
     let log = spec::log_path(&c.dir);
     let from = if p.logs {
         st.log_offset
@@ -408,6 +394,28 @@ pub async fn attach(
     let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
     let follower =
         LogFollower::open(&dir, &log, from).map_err(|e| ApiError::internal(format!("following log: {e}")))?;
+    let stdin = if p.stdin && c.config.stdin && st.state.status == ContainerStatus::Running {
+        match shim_call(spec::socket_path(&c.dir), proto::Request::Attach).await {
+            Ok((proto::Response::Attached, fds)) => Some(fd_stream(fds)?),
+            // The container exited meanwhile (shim still up, or already gone): still
+            // replay its output, just without stdin.
+            Ok((proto::Response::Error { message, setup: None }, _))
+                if message == RuntimeError::NotRunning.to_string() =>
+            {
+                None
+            }
+            Ok((proto::Response::Error { message, setup }, _)) => {
+                return Err(shim_error("attach", message, setup).into());
+            }
+            Ok((other, _)) => {
+                return Err(ApiErr(ApiError::internal(format!("attach: unexpected shim reply {other:?}"))));
+            }
+            Err(e) if e.code == ErrorCode::Conflict => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match on_upgrade.await {
@@ -1023,6 +1031,36 @@ mod tests {
         let req = upgrade_request(Method::POST, "/v1/containers/web/attach", "");
         let (_, _, body) = upgrade_call(&state, req).await;
         assert_eq!(frames(&body), vec![Frame::Exit(4)]);
+    }
+
+    #[tokio::test]
+    async fn attach_stdin_to_just_exited_container_still_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = running(&state, false).await;
+        let mut log = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"hi\n", &mut log);
+        logfmt::encode_exit(0, &mut log);
+        fs::write(spec::log_path(&c.dir), &log).unwrap();
+        // The shim already recorded the exit; the daemon's monitor has not caught up yet.
+        fake_shim(&spec::socket_path(&c.dir), |_| {
+            (proto::Response::Error { message: RuntimeError::NotRunning.to_string(), setup: None }, vec![])
+        });
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c2.update_state(|s| {
+                s.state.status = ContainerStatus::Exited;
+                s.state.exit_code = Some(0);
+            })
+            .unwrap();
+            c2.notify_exit();
+        });
+
+        let req = upgrade_request(Method::POST, "/v1/containers/web/attach?logs=true&stdin=true", "");
+        let (status, _, body) = upgrade_call(&state, req).await;
+        assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(frames(&body), vec![Frame::Stdout(b"hi\n".to_vec()), Frame::Exit(0)]);
     }
 
     #[tokio::test]
