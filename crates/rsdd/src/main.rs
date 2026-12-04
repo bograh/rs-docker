@@ -1,7 +1,7 @@
 //! `rsdd`: startup checks, socket setup, serve, graceful shutdown.
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -116,8 +116,10 @@ fn run(flags: Flags) -> Result<(), String> {
 /// restrict its permissions.
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+        // Only directories we create get 0755; never touch an existing parent (e.g. /tmp).
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::DirBuilder::new().recursive(true).mode(0o755).create(parent)?;
+        }
     }
     match fs::remove_file(path) {
         Ok(()) => tracing::info!("removed stale socket {}", path.display()),
