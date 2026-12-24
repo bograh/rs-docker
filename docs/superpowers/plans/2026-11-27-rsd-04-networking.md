@@ -350,3 +350,20 @@ fn tagged_handles(json: &serde_json::Value, tag: &str) -> Vec<(String, u64)> {
 - **Hairpin NAT** (a container reaching another container via the host's published port), **`--network container:<id>`**.
 - **Live rule repair** if someone deletes the rsd table or bridge while containers run (the next `attach` re-creates the table/bridge, existing containers are not re-wired).
 - **Benchmarks** (container-start latency including network setup): Plan 5.
+
+## Execution notes (carry-forward)
+
+- **Status:** all 6 tasks are implemented and reviewed. Workspace tests, clippy (all root-tests features, including `rsd-net/root-tests`) and fmt are clean. **The root suites (`rsd-net`, `rsdd`) have not run**, because no sudo secret was available:
+  `sudo -S -p '' -E env "PATH=$PATH" CARGO_TARGET_DIR=target/root sh -c 'cargo build -p rsd-shim && cargo test -p rsd-net --features rsd-net/root-tests && cargo test -p rsdd --features rsdd/root-tests' < "$RSD_SUDO_FILE"`
+  After the run, check the host for leaks: `ip link | grep -E 'rsdt|rsdzzz'`, `nft list tables | grep rsd_test`, `iptables -S DOCKER-USER | grep rsdt`.
+- **Deviations from this plan:**
+  - **Docker coexistence (`rsd_net::docker`):** when the `DOCKER-USER` chain exists, rsd inserts `-i <bridge> -j ACCEPT` and `-o <bridge> --ctstate RELATED,ESTABLISHED,DNAT -j ACCEPT`. Docker's FORWARD DROP (with `br_netfilter`) otherwise breaks container egress, container-to-container traffic and external access to published ports. Test cleanup revokes them.
+  - **nft base ruleset:** gains a `guard` chain at prerouting priority -300 that drops bridge → 127.0.0.0/8, which closes the exposure `route_localnet` would open, plus a hairpin masquerade (`ct status dnat`). `route_localnet` is enabled only after the table exists.
+  - **Validation:** `ContainerCreate.network` is skipped when `None`, for compatibility with older daemons. `PortMapping` is validated in rsdd at create time.
+  - **NLMSG_DONE:** a negative errno in its payload is treated as a dump failure.
+- **Open for later (see `.superpowers/sdd/minor.md`):**
+  - `ensure_table` doesn't upgrade an existing table, so ruleset changes need `nft delete table ip rsd`.
+  - Overlapping wildcard and specific host-port bindings pass create but fail at start.
+  - An unassigned `host_ip` returns 500 instead of 400.
+  - `NLM_F_DUMP_INTR` is not retried.
+  - The root-test robustness items.
