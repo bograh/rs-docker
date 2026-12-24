@@ -1,0 +1,74 @@
+[
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) p50",
+    "unit": "ms",
+    "values": {
+      "docker": 365.58452600000004,
+      "rsd": 115.75390100000001
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) p95",
+    "unit": "ms",
+    "values": {
+      "docker": 529.048276,
+      "rsd": 140.14637499999998
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) mean",
+    "unit": "ms",
+    "values": {
+      "docker": 385.85799,
+      "rsd": 115.760567
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) p50",
+    "unit": "ms",
+    "values": {
+      "docker": 282.507348,
+      "rsd": 49.848616
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) p95",
+    "unit": "ms",
+    "values": {
+      "docker": 372.610673,
+      "rsd": 73.995707
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) mean",
+    "unit": "ms",
+    "values": {
+      "docker": 303.430618,
+      "rsd": 53.092926
+    }
+  },
+  {
+    "scenario": "logs",
+    "metric": "logs read 64 MiB",
+    "unit": "MiB/s",
+    "values": {
+      "docker": 62.4196845504206,
+      "rsd": 158.3375169869424
+    }
+  },
+  {
+    "scenario": "logs",
+    "metric": "bytes read",
+    "unit": "",
+    "values": {
+      "docker": 67174464.0,
+      "rsd": 67174464.0
+    }
+  }
+]

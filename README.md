@@ -15,7 +15,7 @@ rsd is a container engine and command-line tool for Linux, written in Rust, for 
 - Keep containers running while the rsd daemon restarts.
 - Run on the same machine as Docker.
 
-In [one test on a WSL2 laptop](bench/results-2026-12-24.md), `run --rm alpine true` took a median of 304 ms with rsd and 1844 ms with Docker 29. The idle daemon used 10 MiB of memory, against 234 MiB for Docker.
+In [tests on a WSL2 laptop](bench/results-2026-12-24-rounds.md), `run --rm alpine true` took a median of 112 ms with rsd and 366 ms with Docker 29. The idle daemon used 10 MiB of memory, against 175 MiB for Docker.
 
 rsd can't build images from a Dockerfile yet.
 
@@ -77,3 +77,7 @@ rsd can't build images from a Dockerfile yet.
    ```sh
    sudo target/release/rsd run --rm -it alpine sh
    ```
+
+## Licence
+
+MIT or Apache 2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

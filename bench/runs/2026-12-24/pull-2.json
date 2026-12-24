@@ -1,0 +1,20 @@
+[
+  {
+    "scenario": "pull",
+    "metric": "cold pull nginx:latest",
+    "unit": "s",
+    "values": {
+      "docker": 17.805546966,
+      "rsd": 20.745246641
+    }
+  },
+  {
+    "scenario": "pull",
+    "metric": "cold pull python:3-slim",
+    "unit": "s",
+    "values": {
+      "docker": 8.361928954,
+      "rsd": 4.914238541
+    }
+  }
+]

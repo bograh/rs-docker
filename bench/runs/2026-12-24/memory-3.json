@@ -1,0 +1,47 @@
+[
+  {
+    "scenario": "idle",
+    "metric": "daemon RSS",
+    "unit": "MiB",
+    "values": {
+      "docker": 178.16015625,
+      "rsd": 10.23828125
+    }
+  },
+  {
+    "scenario": "idle",
+    "metric": "daemon processes",
+    "unit": "",
+    "values": {
+      "docker": 2.0,
+      "rsd": 1.0
+    }
+  },
+  {
+    "scenario": "per-container",
+    "metric": "engine RSS per container",
+    "unit": "KiB",
+    "values": {
+      "docker": 11436.0,
+      "rsd": 1306.48
+    }
+  },
+  {
+    "scenario": "per-container",
+    "metric": "shim RSS (mean)",
+    "unit": "KiB",
+    "values": {
+      "docker": 10927.52,
+      "rsd": 1306.0
+    }
+  },
+  {
+    "scenario": "per-container",
+    "metric": "rm -f 50 containers",
+    "unit": "s",
+    "values": {
+      "docker": 4.202701843,
+      "rsd": 3.117235444
+    }
+  }
+]

@@ -1,0 +1,11 @@
+{"kind":"memory","round":1,"order":"rsd,docker","cpuIdlePct":91,"load1":3.77,"startedAt":"2026-12-24T05:46:40Z"}
+{"kind":"memory","round":2,"order":"docker,rsd","cpuIdlePct":93,"load1":3.99,"startedAt":"2026-12-24T05:47:28Z"}
+{"kind":"memory","round":3,"order":"rsd,docker","cpuIdlePct":96,"load1":3.06,"startedAt":"2026-12-24T05:48:11Z"}
+{"kind":"latency","round":1,"order":"rsd,docker","cpuIdlePct":99,"load1":4.78,"startedAt":"2026-12-24T05:48:59Z"}
+{"kind":"latency","round":2,"order":"docker,rsd","cpuIdlePct":99,"load1":3.89,"startedAt":"2026-12-24T05:49:52Z"}
+{"kind":"latency","round":3,"order":"rsd,docker","cpuIdlePct":96,"load1":3.17,"startedAt":"2026-12-24T05:51:10Z"}
+{"kind":"latency","round":4,"order":"docker,rsd","cpuIdlePct":98,"load1":2.80,"startedAt":"2026-12-24T05:52:00Z"}
+{"kind":"latency","round":5,"order":"rsd,docker","cpuIdlePct":99,"load1":3.35,"startedAt":"2026-12-24T05:52:52Z"}
+{"kind":"pull","round":1,"order":"rsd,docker","cpuIdlePct":93,"load1":3.03,"startedAt":"2026-12-24T05:54:01Z"}
+{"kind":"pull","round":2,"order":"docker,rsd","cpuIdlePct":98,"load1":2.95,"startedAt":"2026-12-24T05:56:04Z"}
+{"kind":"pull","round":3,"order":"rsd,docker","cpuIdlePct":93,"load1":1.31,"startedAt":"2026-12-24T05:57:11Z"}
