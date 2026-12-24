@@ -37,7 +37,7 @@ pub struct ContainerCreate {
     #[serde(default)]
     pub pids_limit: Option<u64>,
     /// `None` lets the daemon pick its default.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkSetting>,
     /// Published ports (`-p`).
     #[serde(default)]
