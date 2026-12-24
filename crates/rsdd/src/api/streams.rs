@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hyper_util::rt::TokioIo;
-use rsd_api::container::{ContainerStatus, ExecCreate, ExecStarted, StatsSample};
+use rsd_api::container::{ContainerStatus, ExecCreate, ExecStarted, NetworkSetting, StatsSample};
 use rsd_api::stream::{CONTENT_TYPE, STDERR, STDOUT, UPGRADE_PROTO, encode_exit, encode_frame};
 use rsd_api::system::DiskUsage;
 use rsd_api::{ApiError, ErrorCode};
@@ -195,8 +195,17 @@ async fn read_stats(path: PathBuf) -> Result<CgroupStats, ApiErr> {
     .await
 }
 
+/// The container's `(rx, tx)` bytes; zero unless it is on the bridge.
+async fn read_net(d: &AppState, c: &Container) -> Result<(u64, u64), ApiErr> {
+    if c.config.network != NetworkSetting::Bridge {
+        return Ok((0, 0));
+    }
+    let (network, id) = (d.network.clone(), c.id().to_string());
+    blocking(move || Ok::<_, ApiError>(network.stats(&id).unwrap_or_default())).await
+}
+
 /// A sample from `cur`; `prev` (cpu usage µs, when) gives the CPU percentage.
-fn sample(cur: &CgroupStats, at: Instant, prev: Option<(u64, Instant)>) -> StatsSample {
+fn sample(cur: &CgroupStats, net: (u64, u64), at: Instant, prev: Option<(u64, Instant)>) -> StatsSample {
     let cpu_percent = match prev {
         Some((cpu, when)) => {
             let wall = at.saturating_duration_since(when).as_micros() as f64;
@@ -213,8 +222,8 @@ fn sample(cur: &CgroupStats, at: Instant, prev: Option<(u64, Instant)>) -> Stats
         pids: cur.pids_current,
         io_read_bytes: cur.io_read_bytes,
         io_write_bytes: cur.io_write_bytes,
-        net_rx_bytes: 0,
-        net_tx_bytes: 0,
+        net_rx_bytes: net.0,
+        net_tx_bytes: net.1,
     }
 }
 
@@ -238,10 +247,12 @@ pub async fn stats(
         let t0 = Instant::now();
         tokio::time::sleep(ONE_SHOT_GAP).await;
         let second = read_stats(path).await?;
-        return Ok(Json(sample(&second, Instant::now(), Some((first.cpu_usage_usec, t0)))).into_response());
+        let at = Instant::now();
+        let net = read_net(&d, &c).await?;
+        return Ok(Json(sample(&second, net, at, Some((first.cpu_usage_usec, t0)))).into_response());
     }
-    let lines = stream::unfold(Some((c, path, None::<(u64, Instant)>)), |state| async move {
-        let (c, path, prev) = state?;
+    let lines = stream::unfold(Some((d, c, path, None::<(u64, Instant)>)), |state| async move {
+        let (d, c, path, prev) = state?;
         if prev.is_some() {
             tokio::time::sleep(STATS_INTERVAL).await;
         }
@@ -256,8 +267,9 @@ pub async fn stats(
             }
         };
         let now = Instant::now();
-        let s = sample(&cur, now, prev);
-        Some((Ok::<_, Infallible>(ndjson_line(&s)), Some((c, path, Some((cur.cpu_usage_usec, now))))))
+        let net = read_net(&d, &c).await.ok()?;
+        let s = sample(&cur, net, now, prev);
+        Some((Ok::<_, Infallible>(ndjson_line(&s)), Some((d, c, path, Some((cur.cpu_usage_usec, now))))))
     });
     Ok(ndjson_response(Body::from_stream(lines)))
 }
@@ -706,7 +718,7 @@ pub async fn disk_usage(State(d): State<AppState>) -> Result<Json<DiskUsage>, Ap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::containers::tests::{create, put_image};
+    use crate::api::containers::tests::{FakeBridge, create, put_image};
     use crate::api::tests::call;
     use axum::http::{Method, StatusCode};
     use rsd_api::ErrorCode;
@@ -816,10 +828,24 @@ mod tests {
             pids_current: 3,
             ..CgroupStats::default()
         };
-        let s = sample(&cur, t0 + Duration::from_secs(1), Some((1_000_000, t0)));
+        let s = sample(&cur, (0, 0), t0 + Duration::from_secs(1), Some((1_000_000, t0)));
         assert!((s.cpu_percent - 50.0).abs() < 1e-9, "{}", s.cpu_percent);
         assert_eq!((s.memory_usage, s.pids, s.memory_limit), (700, 3, None));
-        assert_eq!(sample(&cur, t0, None).cpu_percent, 0.0);
+        assert_eq!(sample(&cur, (0, 0), t0, None).cpu_percent, 0.0);
+    }
+
+    #[tokio::test]
+    async fn stats_sample_includes_net_counters_from_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests_with(dir.path(), Arc::new(FakeBridge));
+        let c = created(&state).await;
+        state.containers.resolve("web").unwrap().update_state(|s| s.state.status = ContainerStatus::Running).unwrap();
+        fs::create_dir_all(state.config.cgroup_parent.join(&c.id)).unwrap();
+
+        let (status, body) = call(state.clone(), Method::GET, "/v1/containers/web/stats?stream=false", None).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let s: StatsSample = serde_json::from_slice(&body).unwrap();
+        assert_eq!((s.net_rx_bytes, s.net_tx_bytes), (5, 7));
     }
 
     // -- attach / exec / resize -------------------------------------------------------

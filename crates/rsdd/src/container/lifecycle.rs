@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufReader, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,7 +165,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
     let log_offset = log_resume_offset(&spec::log_path(&c.dir)).map_err(|e| internal("reading container log", e))?;
 
     let mut undo = Undo::default();
-    let spec = match prepare(d, c, &mut undo) {
+    let (spec, ip) = match prepare(d, c, &mut undo) {
         Ok(s) => s,
         Err(e) => {
             undo.run(d, c.id());
@@ -196,7 +197,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
                     signal: None,
                     oom_killed: false,
                     error: None,
-                    ip_address: None,
+                    ip_address: ip.map(|ip| ip.to_string()),
                 };
                 s.shim_pid = Some(shim_pid);
                 s.log_offset = log_offset;
@@ -265,8 +266,9 @@ fn kill_and_wait_blocking(sock: &Path) {
     }
 }
 
-/// Overlay → cgroup → network → files → spec, registering each undo step.
-fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<RuntimeSpec, ApiError> {
+/// Overlay → cgroup → network → files → spec, registering each undo step. Also returns the
+/// container's bridge address.
+fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, Option<Ipv4Addr>), ApiError> {
     // 1. Overlay rootfs. upper/ becomes the container's `/` (overlayfs takes the merged
     // root's mode from it), so it is 0755; the container dir above it is 0700.
     let merged = c.rootfs();
@@ -297,7 +299,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<RuntimeSpec, Ap
 
     // 3. Network. Teardown is idempotent, so it is registered before a partial prepare.
     undo.network = true;
-    let net = d.network.prepare(c.id(), &c.config.network)?;
+    let net = d.network.prepare(c.id(), &c.config.network, &c.config.ports)?;
 
     // 4. hostname/hosts/resolv.conf in the state dir, never in merged/.
     let mut mounts = write_files(&c.dir, &c.config.hostname, &net)?;
@@ -327,7 +329,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<RuntimeSpec, Ap
         cleanup: Cleanup::default(),
     };
     spec.validate().map_err(|e| ApiError::invalid(e.to_string()))?;
-    Ok(spec)
+    Ok((spec, net.ip))
 }
 
 fn read_or_empty(path: &str) -> Result<String, ApiError> {
@@ -340,7 +342,13 @@ fn read_or_empty(path: &str) -> Result<String, ApiError> {
 
 /// Write `hostname`, `hosts` and `resolv.conf` into `dir`; returns their bind mounts.
 fn write_files(dir: &Path, hostname: &str, net: &PreparedNetwork) -> Result<Vec<BindMount>, ApiError> {
-    let hosts = if net.use_host_files { read_or_empty(HOST_HOSTS)? } else { render_hosts(hostname, &net.hosts_extra) };
+    let hosts = if net.use_host_files {
+        read_or_empty(HOST_HOSTS)?
+    } else if let Some(ip) = net.ip {
+        render_hosts(hostname, &[format!("{ip}\t{hostname}")])
+    } else {
+        render_hosts(hostname, &net.hosts_extra)
+    };
     let resolv = if net.use_host_files {
         read_or_empty(HOST_RESOLV)?
     } else {
@@ -504,6 +512,7 @@ async fn record_exit(d: &AppState, c: &Arc<Container>, outcome: Outcome) {
                 }
             }
             s.state.pid = None;
+            s.state.ip_address = None;
             s.shim_pid = None;
         });
         if let Err(e) = res {
@@ -741,14 +750,17 @@ pub fn parse_signal(s: &str) -> Result<i32, ApiError> {
     })
 }
 
-/// The container's `/etc/hosts` (non-host networking).
+/// The container's `/etc/hosts` (non-host networking). `extra` names the container's own
+/// address; without it the hostname resolves to 127.0.1.1.
 pub fn render_hosts(hostname: &str, extra: &[String]) -> String {
     let mut out = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     for line in extra {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str(&format!("127.0.1.1\t{hostname}\n"));
+    if extra.is_empty() {
+        out.push_str(&format!("127.0.1.1\t{hostname}\n"));
+    }
     out
 }
 
@@ -832,11 +844,35 @@ mod tests {
 
     #[test]
     fn render_hosts_has_localhost_and_hostname() {
-        let h = render_hosts("abc123", &["10.0.0.2 abc123".to_string()]);
+        let h = render_hosts("abc123", &[]);
         assert!(h.starts_with("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"), "{h}");
-        assert!(h.contains("10.0.0.2 abc123\n"));
         assert!(h.ends_with("127.0.1.1\tabc123\n"), "{h}");
-        assert_eq!(render_hosts("x", &[]).lines().count(), 3);
+        assert_eq!(h.lines().count(), 3);
+    }
+
+    #[test]
+    fn render_hosts_with_container_ip_omits_loopback_alias() {
+        let h = render_hosts("abc123", &["10.0.0.2\tabc123".to_string()]);
+        assert!(h.ends_with("10.0.0.2\tabc123\n"), "{h}");
+        assert!(!h.contains("127.0.1.1"), "{h}");
+        assert_eq!(h.lines().count(), 3);
+    }
+
+    #[test]
+    fn write_files_bridge_uses_container_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        let ip = Ipv4Addr::new(172, 29, 0, 9);
+        let net = PreparedNetwork {
+            mode: rsd_runtime::NetworkMode::Netns("/n".into()),
+            hosts_extra: vec![format!("{ip}\tshortid")],
+            use_host_files: false,
+            ip: Some(ip),
+        };
+        let mounts = write_files(dir.path(), "myhost", &net).unwrap();
+        assert_eq!(mounts.len(), 3);
+        let hosts = fs::read_to_string(dir.path().join("hosts")).unwrap();
+        assert!(hosts.contains("172.29.0.9\tmyhost\n"), "{hosts}");
+        assert!(!hosts.contains("shortid") && !hosts.contains("127.0.1.1"), "{hosts}");
     }
 
     #[test]

@@ -218,7 +218,8 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         memory: None,
         cpus: None,
         pids_limit: None,
-        network: Default::default(),
+        network: Some(rsd_api::container::NetworkSetting::None),
+        ports: Vec::new(),
         hostname: None,
         auto_remove: false,
     }

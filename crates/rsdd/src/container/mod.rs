@@ -88,6 +88,9 @@ impl Container {
 
     pub fn summary(&self) -> ContainerSummary {
         let c = &self.config;
+        let state = self.state().state;
+        // As Docker: listed only while they are published.
+        let ports = if state.status == ContainerStatus::Running { c.ports.clone() } else { Vec::new() };
         ContainerSummary {
             id: c.id.clone(),
             name: c.name.clone(),
@@ -95,8 +98,8 @@ impl Container {
             image_id: c.image_id.to_string(),
             command: c.args.join(" "),
             created: c.created,
-            state: self.state().state,
-            ports: Vec::new(),
+            state,
+            ports,
         }
     }
 
@@ -115,7 +118,7 @@ impl Container {
             state_dir: self.dir.display().to_string(),
             rootfs: self.rootfs().display().to_string(),
             network: c.network,
-            ports: Vec::new(),
+            ports: c.ports.clone(),
         }
     }
 }
@@ -489,6 +492,7 @@ pub(crate) mod tests {
             mounts: vec![],
             limits: Default::default(),
             network: Default::default(),
+            ports: vec![],
             hostname: id.get(..12).unwrap_or(id).to_string(),
             stop_signal: None,
             auto_remove: false,

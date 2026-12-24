@@ -6,8 +6,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use rsd_api::ApiError;
 use rsd_api::container::{
-    ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, PruneResponse,
-    WaitResponse,
+    ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, NetworkSetting,
+    PruneResponse, WaitResponse,
 };
 use rsd_image::ImageError;
 use rsd_image::oci::ImageConfigFile;
@@ -66,7 +66,14 @@ pub async fn create(
 
     let daemon = d.clone();
     let c = blocking(move || {
-        let stored = config::merge(&id, &name, &req, &image, &cfg)?;
+        let default_network = daemon.network.default_setting();
+        // Fail now rather than at the first start.
+        if req.network == Some(NetworkSetting::Bridge) && default_network != NetworkSetting::Bridge {
+            return Err(ApiError::invalid(
+                "bridge networking is unavailable (needs nft and CAP_NET_ADMIN); use --network none or host",
+            ));
+        }
+        let stored = config::merge(&id, &name, &req, &image, &cfg, default_network)?;
         let dir = daemon.containers.dir_of(&stored.id);
         let result = sys::private_dir(&dir)
             .and_then(|()| sys::private_dir(&dir.join(container::LOGS_DIR)))
@@ -233,9 +240,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::tests::call;
     use crate::daemon::Daemon;
+    use crate::network::{Network, PreparedNetwork};
     use axum::http::Method;
     use rsd_api::ErrorCode;
+    use rsd_api::container::PortMapping;
     use rsd_image::{Digest, ImageRecord, Store};
+    use std::sync::Arc;
 
     /// Store an image whose config has `Cmd: ["sh"]`; returns its ID.
     pub(crate) fn put_image(store: &Store, reference: &str) -> Digest {
@@ -452,5 +462,57 @@ pub(crate) mod tests {
         let resp: PruneResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(resp.deleted, vec![done.id]);
         assert_eq!(state.containers.list().len(), 1);
+    }
+
+    /// Bridge as the default, without touching the host.
+    pub(crate) struct FakeBridge;
+
+    impl Network for FakeBridge {
+        fn prepare(&self, id: &str, _: &NetworkSetting, ports: &[PortMapping]) -> Result<PreparedNetwork, ApiError> {
+            crate::network::BasicNetwork.prepare(id, &NetworkSetting::None, ports)
+        }
+        fn teardown(&self, _: &str) {}
+        fn reconcile(&self, _: &std::collections::HashSet<String>) {}
+        fn default_setting(&self) -> NetworkSetting {
+            NetworkSetting::Bridge
+        }
+        fn stats(&self, _: &str) -> Option<(u64, u64)> {
+            Some((5, 7))
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_shows_ports_only_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests_with(dir.path(), Arc::new(FakeBridge));
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        let body = r#"{"image":"alpine:3.20","name":"web","ports":[{"host_port":8080,"container_port":80}]}"#;
+        let (status, body) = create(&state, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+
+        let c = state.containers.resolve("web").unwrap();
+        assert_eq!(c.inspect().network, NetworkSetting::Bridge);
+        assert_eq!(c.inspect().ports.len(), 1);
+        assert!(c.summary().ports.is_empty());
+        c.update_state(|s| s.state.status = ContainerStatus::Running).unwrap();
+        assert_eq!(c.summary().ports, c.inspect().ports);
+        c.update_state(|s| s.state.status = ContainerStatus::Exited).unwrap();
+        assert!(c.summary().ports.is_empty());
+        assert_eq!(c.inspect().ports.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_bridge_without_support_and_bad_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        for body in [
+            r#"{"image":"alpine:3.20","network":"bridge"}"#,
+            r#"{"image":"alpine:3.20","ports":[{"host_port":8080,"container_port":80}]}"#,
+        ] {
+            let (status, body) = create(&state, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        }
+        assert!(state.containers.list().is_empty());
     }
 }

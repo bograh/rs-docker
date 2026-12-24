@@ -1167,6 +1167,7 @@ dependencies = [
  "rsd",
  "rsd-api",
  "rsd-image",
+ "rsd-net",
  "rsd-runtime",
  "serde",
  "serde_json",

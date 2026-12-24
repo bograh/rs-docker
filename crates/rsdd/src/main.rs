@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use clap::Parser;
 use rsd_image::{ImageError, RegistryClient, Store};
+use rsd_net::{NetConfig, Subnet};
 use rsdd::container::{ContainerStore, lifecycle};
 use rsdd::daemon::{Config, Daemon};
-use rsdd::network::BasicNetwork;
+use rsdd::network::BridgeNetwork;
 use rsdd::{api, sys};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -41,6 +42,15 @@ struct Flags {
     /// Docker-style registry credentials file.
     #[arg(long, env = "RSDD_AUTH_FILE", default_value = "/etc/rsd/auth.json")]
     auth_file: PathBuf,
+    /// Name of the bridge of bridge networking.
+    #[arg(long, env = "RSDD_BRIDGE", default_value = "rsd0")]
+    bridge_name: String,
+    /// Subnet of the bridge network.
+    #[arg(long, env = "RSDD_BRIDGE_SUBNET", default_value = "172.29.0.0/16")]
+    bridge_subnet: String,
+    /// nftables table holding rsd's NAT and port rules.
+    #[arg(long, env = "RSDD_NFT_TABLE", default_value = "rsd")]
+    nft_table: String,
 }
 
 impl Flags {
@@ -52,6 +62,11 @@ impl Flags {
                 exe.parent().unwrap_or_else(|| Path::new("/")).join("rsd-shim")
             }
         };
+        let subnet: Subnet = self.bridge_subnet.parse().map_err(|e| format!("--bridge-subnet: {e}"))?;
+        let mut net = NetConfig::new(self.root.join("network"));
+        net.bridge = self.bridge_name;
+        net.subnet = subnet;
+        net.nft_table = self.nft_table;
         Ok(Config {
             root: self.root,
             socket: self.socket,
@@ -59,6 +74,7 @@ impl Flags {
             cgroup_parent: self.cgroup_parent,
             shim_cgroup: self.shim_cgroup,
             auth_file: self.auth_file,
+            net,
         })
     }
 }
@@ -95,6 +111,7 @@ fn run(flags: Flags) -> Result<(), String> {
     sys::private_dir(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
     // Mount-table comparisons (overlay::is_mounted) need the real path, not a symlink.
     config.root = std::fs::canonicalize(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
+    config.net.dir = config.root.join("network");
     let containers = config.containers_dir();
     sys::private_dir(&containers).map_err(|e| format!("{}: {e}", containers.display()))?;
     let store = match Store::open(&config.root) {
@@ -141,7 +158,8 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
     let containers_dir = config.containers_dir();
     let containers = ContainerStore::load(&containers_dir)
         .map_err(|e| format!("loading containers from {}: {e}", containers_dir.display()))?;
-    let daemon = Daemon::new(config, store, client, containers, Arc::new(BasicNetwork));
+    let network = Arc::new(BridgeNetwork::new(config.net.clone()));
+    let daemon = Daemon::new(config, store, client, containers, network);
     // Before serving: reattach to live shims, record exits that happened while we were down.
     lifecycle::recover(&daemon).await;
 
@@ -188,5 +206,32 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(args: &[&str]) -> Result<Config, String> {
+        let argv = ["rsdd", "--root", "/r", "--shim", "/s"].iter().chain(args);
+        Flags::try_parse_from(argv).map_err(|e| e.to_string())?.into_config()
+    }
+
+    #[test]
+    fn flags_parse_bridge_options() {
+        let net = config(&[]).unwrap().net;
+        assert_eq!((net.bridge.as_str(), net.nft_table.as_str()), ("rsd0", "rsd"));
+        assert_eq!(net.subnet.to_string(), "172.29.0.0/16");
+        assert_eq!(net.dir, Path::new("/r/network"));
+
+        let net = config(&["--bridge-name", "rsdt0", "--bridge-subnet", "172.31.250.0/24", "--nft-table", "rsd_test"])
+            .unwrap()
+            .net;
+        assert_eq!((net.bridge.as_str(), net.nft_table.as_str()), ("rsdt0", "rsd_test"));
+        assert_eq!(net.subnet.to_string(), "172.31.250.0/24");
+
+        let e = config(&["--bridge-subnet", "172.31.250.1/24"]).unwrap_err();
+        assert!(e.contains("--bridge-subnet"), "{e}");
     }
 }

@@ -13,6 +13,7 @@ root-tests = ["rsd-runtime/test-support"]
 rsd-api.workspace = true
 rsd-image.workspace = true
 rsd-runtime.workspace = true
+rsd-net.workspace = true
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

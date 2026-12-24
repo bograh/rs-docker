@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsd_image::{Digest, PullOptions, Puller, RegistryClient, Store};
+use rsd_net::NetConfig;
 use tokio::sync::RwLock;
 
 use crate::container::ContainerStore;
@@ -11,7 +12,7 @@ use crate::events::Events;
 use crate::network::Network;
 
 /// Paths the daemon works with; set from flags in `main`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// State root: the image store plus `containers/`.
     pub root: PathBuf,
@@ -25,6 +26,8 @@ pub struct Config {
     pub shim_cgroup: PathBuf,
     /// Docker-style registry credentials file.
     pub auth_file: PathBuf,
+    /// Bridge network settings; its `dir` is `<root>/network`.
+    pub net: NetConfig,
 }
 
 impl Config {
@@ -44,7 +47,7 @@ pub struct Daemon {
     /// races a pull whose layers are committed but whose image is not recorded yet.
     pub image_gate: RwLock<()>,
     pub containers: ContainerStore,
-    /// Container networking (Plan 3: `BasicNetwork`; Plan 4 plugs bridge in here).
+    /// Container networking.
     pub network: Arc<dyn Network>,
 }
 
@@ -102,6 +105,12 @@ impl Daemon {
     /// A daemon on a temp root, without root/kernel checks or credentials.
     #[cfg(test)]
     pub fn for_tests(root: &std::path::Path) -> AppState {
+        Self::for_tests_with(root, Arc::new(crate::network::BasicNetwork))
+    }
+
+    /// `for_tests` with another network hook.
+    #[cfg(test)]
+    pub fn for_tests_with(root: &std::path::Path, network: Arc<dyn Network>) -> AppState {
         let config = Config {
             root: root.to_path_buf(),
             socket: root.join("rsd.sock"),
@@ -109,10 +118,11 @@ impl Daemon {
             cgroup_parent: root.join("cgroup/rsd"),
             shim_cgroup: root.join("cgroup/rsd-shims"),
             auth_file: root.join("auth.json"),
+            net: NetConfig::new(root.join("network")),
         };
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
         let containers = ContainerStore::load(&config.containers_dir()).unwrap();
-        Self::new(config, store, RegistryClient::new().unwrap(), containers, Arc::new(crate::network::BasicNetwork))
+        Self::new(config, store, RegistryClient::new().unwrap(), containers, network)
     }
 }
