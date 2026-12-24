@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 rsd-api = { path = "crates/rsd-api" }
 rsd-image = { path = "crates/rsd-image" }
 rsd-runtime = { path = "crates/rsd-runtime" }
+rsd-net = { path = "crates/rsd-net" }
 rsd = { path = "crates/rsd" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

@@ -1116,6 +1116,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsd-net"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rsd-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "rsd-runtime"
 version = "0.1.0"
 dependencies = [
