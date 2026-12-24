@@ -49,6 +49,10 @@ struct Cli {
     /// Images for the pull and disk scenarios.
     #[arg(long, value_delimiter = ',', default_value = "nginx:latest,python:3-slim")]
     pull_images: Vec<String>,
+    /// Let `pull` remove (`rmi -f`) and re-download pull images you already have. Without this,
+    /// images already present are skipped, so your existing images are never touched.
+    #[arg(long)]
+    replace_present_images: bool,
     /// Path of the rsd CLI (default: `rsd` on PATH).
     #[arg(long)]
     rsd_cli: Option<PathBuf>,
@@ -96,7 +100,13 @@ fn run(cli: Cli) -> Result<bool, BenchError> {
         return Err(BenchError::NotFound("no usable engine".to_owned()));
     }
 
-    let opts = Opts { runs: cli.runs, containers: cli.containers, image: cli.image, pull_images: cli.pull_images };
+    let opts = Opts {
+        runs: cli.runs,
+        containers: cli.containers,
+        image: cli.image,
+        pull_images: cli.pull_images,
+        replace_present: cli.replace_present_images,
+    };
     let mut rows = Vec::new();
     let mut ok = true;
     let chosen: Vec<_> = scenarios::all().into_iter().filter(|s| selected(&cli.scenarios, s.name())).collect();

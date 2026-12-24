@@ -26,6 +26,13 @@ impl Scenario for Pull {
         for image in &opts.pull_images {
             let reference = normalize(image);
             if is_present(engine, &reference)? {
+                if !opts.replace_present {
+                    eprintln!(
+                        "warning: {reference} is already on {}; skipping its cold pull (see --replace-present-images)",
+                        engine.name()
+                    );
+                    continue;
+                }
                 engine.cmd(&["rmi", "-f", &reference], DEFAULT_TIMEOUT)?;
             } else {
                 self.added.register(engine, &reference);
@@ -146,6 +153,7 @@ old latest ID N/A 1MB""#,
             containers: 1,
             image: "img".to_owned(),
             pull_images: vec!["old".to_owned(), "new".to_owned()],
+            replace_present: true,
         };
         let measurements = pull.run(&fake.engine, &opts).unwrap();
         assert_eq!(measurements.len(), 2);
@@ -154,5 +162,26 @@ old latest ID N/A 1MB""#,
             std::fs::read_to_string(&fake.log).unwrap(),
             "images\nrmi -f old:latest\npull old:latest\nimages\npull new:latest\nrmi new:latest\n"
         );
+    }
+
+    #[test]
+    fn pull_skips_present_images_by_default() {
+        let fake = FakeEngine::with_script(
+            "pull-skip",
+            r#"[ "$1" != images ] || echo "REPOSITORY TAG ID N/A 1MB
+old latest ID N/A 1MB""#,
+        );
+        let added = AddedImages::default();
+        let pull = Pull::new(added.clone());
+        let opts = Opts {
+            runs: 1,
+            containers: 1,
+            image: "img".to_owned(),
+            pull_images: vec!["old".to_owned()],
+            replace_present: false,
+        };
+        assert!(pull.run(&fake.engine, &opts).unwrap().is_empty());
+        drop((pull, added));
+        assert_eq!(std::fs::read_to_string(&fake.log).unwrap(), "images\n");
     }
 }

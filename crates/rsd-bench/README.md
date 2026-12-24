@@ -37,8 +37,9 @@ A shorter run of some scenarios:
 - Containers are named `rsdbench-*` and force-removed afterwards, including after errors. A run
   that is interrupted or killed cleans up nothing.
 - `--image` (default `alpine:latest`) is pulled for the scenarios that start containers, and kept.
-- **`pull` removes each `--pull-images` image you already have (`rmi -f`) and downloads it again.**
-  If that download fails, the image stays removed.
+- `pull` skips any `--pull-images` image you already have, so your images are never touched.
+  With `--replace-present-images` it removes such an image (`rmi -f`) and downloads it again
+  instead; if that download fails, the image stays removed.
 - Images that were absent before `pull` or `disk` downloaded them are removed again at the end.
 
 ## Metrics

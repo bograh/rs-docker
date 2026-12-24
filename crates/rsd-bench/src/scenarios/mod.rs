@@ -19,6 +19,8 @@ pub struct Opts {
     pub image: String,
     /// Images for the pull and disk scenarios, pulled in this order.
     pub pull_images: Vec<String>,
+    /// Let `pull` remove and re-download images that are already present.
+    pub replace_present: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

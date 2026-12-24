@@ -60,7 +60,8 @@ mod tests {
     #[test]
     fn latency_scenario_with_fake_engine_reports_three_metrics() {
         let fake = FakeEngine::new("latency");
-        let opts = Opts { runs: 3, containers: 1, image: "img".to_owned(), pull_images: Vec::new() };
+        let opts =
+            Opts { runs: 3, containers: 1, image: "img".to_owned(), pull_images: Vec::new(), replace_present: false };
         let measurements = Run.run(&fake.engine, &opts).unwrap();
 
         // Three metrics for each of the two network variants.
