@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 pub mod bridge;
+pub mod docker;
 pub mod ipam;
 pub mod netlink;
 pub mod netns;

@@ -232,9 +232,11 @@ impl BridgeNet {
         nl.set_up(index)?;
 
         enable_ip_forward()?;
+        // The table (with its loopback guard) goes in before route_localnet is enabled.
+        self.nft.ensure_table()?;
         write_sysctl(&format!("/proc/sys/net/ipv4/conf/{bridge}/route_localnet"))?;
-
-        self.nft.ensure_table()
+        crate::docker::allow(bridge);
+        Ok(())
     }
 
     fn detach_locked(&self, id: &str) {

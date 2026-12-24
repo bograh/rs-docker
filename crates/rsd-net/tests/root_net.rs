@@ -80,6 +80,7 @@ impl Drop for Fixture {
             let _ = nl.del_link(index);
         }
         let _ = self.nft().delete_table();
+        rsd_net::docker::revoke(&self.net.config().bridge);
     }
 }
 
