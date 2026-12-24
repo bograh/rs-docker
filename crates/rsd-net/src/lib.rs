@@ -7,11 +7,13 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+pub mod bridge;
 pub mod ipam;
 pub mod netlink;
 pub mod netns;
 pub mod nft;
 
+pub use bridge::{Attached, BridgeNet};
 pub use ipam::Ipam;
 pub use netlink::Netlink;
 pub use nft::Nft;
