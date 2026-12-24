@@ -160,7 +160,7 @@ fn attach_creates_bridge_veth_netns_and_address() {
     assert_eq!(a.veth, veth_name("a1"));
     assert_eq!(fx.net.address("a1"), Some(a.ip));
     TcpListener::bind((GATEWAY, 0)).expect("the bridge holds the gateway address");
-    assert_eq!(fx.bridge_ports(), [a.veth.clone()]);
+    assert_eq!(fx.bridge_ports(), std::slice::from_ref(&a.veth));
     assert!(netns::is_mounted(&a.netns));
     assert!(has_link(&a.netns, "eth0"));
 
@@ -295,7 +295,7 @@ fn reconcile_removes_orphans_keeps_running() {
     assert_eq!(fx.net.address("r2"), None);
     assert_eq!(fx.rules_of("r2"), 0);
 
-    assert_eq!(fx.bridge_ports(), [r1.veth.clone()]);
+    assert_eq!(fx.bridge_ports(), std::slice::from_ref(&r1.veth));
     assert!(netns::is_mounted(&r1.netns));
     assert_eq!(fx.net.address("r1"), Some(r1.ip));
     assert_eq!(fx.rules_of("r1"), 2);
@@ -336,7 +336,7 @@ fn attach_is_idempotent_for_same_id() {
     let second = fx.attach("a1", &ports).unwrap();
 
     assert_eq!(first, second);
-    assert_eq!(fx.bridge_ports(), [second.veth.clone()]);
+    assert_eq!(fx.bridge_ports(), std::slice::from_ref(&second.veth));
     assert_eq!(fx.rules_of("a1"), 2);
     assert_reaches_gateway(&second.netns);
 }
