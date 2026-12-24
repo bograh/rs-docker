@@ -1,86 +1,79 @@
 # rsd
 
-A Docker-like container engine and CLI written in Rust. It provides real Linux isolation
-(namespaces, `pivot_root`, cgroup v2, overlayfs) and is built for fast container startup and a
-small memory footprint.
+rsd is a container engine and command-line tool for Linux, written in Rust, for developers who want to run Docker images with faster startup and less memory use than Docker.
 
-| | rsd | Docker 29 |
-|---|---:|---:|
-| `run --rm alpine true`, p50 | 304 ms | 1844 ms |
-| idle daemon RSS | 10 MiB | 234 MiB |
-| engine RSS per running container | 1.3 MiB | 11.3 MiB |
+## What it can do
 
-These numbers come from one WSL2 machine. See [bench/results-2026-12-24.md](bench/results-2026-12-24.md).
+- Pull images from Docker Hub and other registries.
+- Run containers in the background or interactively, with a terminal.
+- Start, stop, restart, kill and remove containers, and run commands inside running ones.
+- Show a container's logs, resource usage, configuration and exit code.
+- Isolate each container with its own processes, filesystem and network.
+- Limit a container's memory, CPU and number of processes.
+- Mount host folders into a container.
+- Give containers internet access and publish their ports on the host.
+- Keep containers running while the rsd daemon restarts.
+- Run on the same machine as Docker.
 
-## Components
+In [one test on a WSL2 laptop](bench/results-2026-12-24.md), `run --rm alpine true` took a median of 304 ms with rsd and 1844 ms with Docker 29. The idle daemon used 10 MiB of memory, against 234 MiB for Docker.
 
-| Crate | What it is |
-|---|---|
-| `rsd` | CLI (`pull`, `images`, `rmi`, `create`, `run`, `exec`, `start`, `stop`, `restart`, `kill`, `rm`, `ps`, `logs`, `inspect`, `stats`, `wait`, `version`) |
-| `rsdd` | Daemon: a REST API over a unix socket (`/run/rsd/rsd.sock`) |
-| `rsd-shim` | A small per-container supervisor; containers outlive daemon restarts |
-| `rsd-runtime` | Namespaces, mounts, cgroups, and process setup |
-| `rsd-image` | OCI/Docker registry client, layer store, and overlay unpacking |
-| `rsd-net` | Bridge networking: a hand-rolled rtnetlink client, IPAM, and nftables rules |
-| `rsd-api` | Wire types shared by the CLI and daemon |
-| `rsd-bench` | Benchmark harness comparing against Docker |
+rsd can't build images from a Dockerfile yet.
 
 ## Requirements
 
-- Linux with cgroup v2 and overlayfs.
-- Root for the daemon.
-- `nft` (nftables) for bridge networking. Without it, containers fall back to `--network none`.
-- Rust 1.88+ to build.
+| Requirement | Needed for |
+|---|---|
+| Linux with cgroup v2 and overlayfs | Running containers |
+| Root access through `sudo` | Installing rsd and running its daemon, `rsdd` |
+| Rust 1.88 or newer | Building rsd |
+| A C compiler, such as `gcc` | Building rsd |
+| `nft`, from the nftables package | Container networking and published ports. Without it, containers have no network by default. |
+| systemd (optional) | Starting the daemon automatically |
 
 ## Install
 
-    contrib/install.sh --add-user "$USER"
+1. Get the code:
 
-This builds release binaries and installs them to `/usr/local/bin`. It also creates an `rsd`
-group that may use the socket, adds you to it, and starts the `rsdd` systemd service. Log in
-again, or run `newgrp rsd`, after being added to the group.
+   ```sh
+   git clone https://github.com/bograh/rs-docker.git
+   cd rs-docker
+   ```
 
-To run the daemon by hand instead:
+2. Run the installer as your normal user. It asks for your `sudo` password when it needs root.
 
-    cargo build --release -p rsd -p rsdd && cargo build --profile shim -p rsd-shim
-    sudo target/release/rsdd --shim "$PWD/target/shim/rsd-shim"
+   ```sh
+   contrib/install.sh --add-user "$USER"
+   ```
 
-## Usage
+   It builds rsd, installs it to `/usr/local/bin` and starts the daemon as a systemd service. It also creates an `rsd` group and adds you to it, so you can use rsd without `sudo`. Members of that group effectively have root access to the machine, so add only people you trust.
 
-    rsd pull alpine
-    rsd run --rm -it alpine sh
-    rsd run -d --name web -p 8080:80 nginx
-    curl localhost:8080
-    rsd ps
-    rsd logs -f web
-    rsd exec -it web sh
-    rsd stats web
-    rsd rm -f web
+3. Log out and back in, or run `newgrp rsd`, so the group change takes effect.
 
-Set `RSD_HOST=unix:///path/to.sock` to talk to a daemon on a non-default socket.
+4. If you don't use systemd, start the daemon yourself and leave it running:
 
-### Networking
+   ```sh
+   sudo /usr/local/bin/rsdd
+   ```
 
-- **Default:** `bridge`. Each container gets an address on `rsd0` (172.29.0.0/16) with NAT for outbound traffic.
-- **`-p [ip:]host:container[/udp]`:** publishes a port. The port is reachable from localhost, the host's addresses, and other containers.
-- **Other modes:** `--network host` and `--network none` are also supported.
-- **Docker on the same host:** rsd adds two accept rules for its bridge to Docker's `DOCKER-USER` chain, so Docker's `FORWARD` drop policy does not block it.
+5. Start a web server in a container, then open <http://localhost:8080>:
 
-## Development
+   ```sh
+   rsd run -d --name web -p 8080:80 nginx
+   ```
 
-    cargo test --workspace                 # unit tests, no root needed
-    cargo clippy --workspace --all-targets -- -D warnings
+   Remove it with `rsd rm -f web`. Run `rsd --help` to see every command.
 
-Root integration suites run in a separate target dir, because root owns those build files:
+### Run without installing
 
-    sudo -E env "PATH=$PATH" CARGO_TARGET_DIR=target/root sh -c \
-      'cargo build -p rsd-shim && cargo test -p rsd-runtime -p rsd-shim -p rsd-image -p rsd-net -p rsdd \
-         --features rsd-runtime/root-tests,rsd-shim/root-tests,rsd-image/root-tests,rsd-net/root-tests,rsdd/root-tests'
+1. From the `rs-docker` folder, build rsd and start the daemon:
 
-The design is in `docs/superpowers/specs/`, and the implementation plans and their execution notes
-are in `docs/superpowers/plans/`.
+   ```sh
+   cargo build --release -p rsd -p rsdd && cargo build --profile shim -p rsd-shim
+   sudo target/release/rsdd --shim "$PWD/target/shim/rsd-shim"
+   ```
 
-## Not yet
+2. In a second terminal, run commands with `sudo`:
 
-`build` (Dockerfiles), a TUI, a desktop app, log rotation, seccomp, user-namespace remapping,
-`--ulimit`, and the `attach`/`login`/`prune`/`system df` CLI verbs.
+   ```sh
+   sudo target/release/rsd run --rm -it alpine sh
+   ```
