@@ -1,6 +1,4 @@
 //! `rsd-bench`: compare rsd with Docker by driving both CLIs.
-// `Opts::pull_images` and some `Summary` fields wait for the pull, disk and logs scenarios.
-#![allow(dead_code)]
 
 mod cmd;
 mod engine;

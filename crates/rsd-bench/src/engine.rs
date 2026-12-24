@@ -63,6 +63,11 @@ impl Engine {
         cmd::run_timed(self.cli.as_os_str(), args, &self.env_refs(), timeout)
     }
 
+    /// Time a command, counting its stdout bytes without keeping them.
+    pub fn cmd_counted(&self, args: &[&str], timeout: Duration) -> Result<(Duration, u64), BenchError> {
+        cmd::run_counted(self.cli.as_os_str(), args, &self.env_refs(), timeout)
+    }
+
     /// `comm` names of the daemon processes and of the per-container shims.
     pub fn process_names(&self) -> (&'static [&'static str], &'static [&'static str]) {
         match self.kind {

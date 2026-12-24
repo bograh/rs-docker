@@ -1,6 +1,9 @@
 //! Benchmark scenarios and their registry.
+mod disk;
 mod latency;
+mod logs;
 mod memory;
+mod pull;
 
 use crate::cmd::{BenchError, DEFAULT_TIMEOUT, PULL_TIMEOUT};
 use crate::engine::Engine;
@@ -33,12 +36,21 @@ pub trait Scenario {
 
 /// Every scenario, in the order they run.
 pub fn all() -> Vec<Box<dyn Scenario>> {
-    vec![Box::new(latency::Run), Box::new(memory::Idle), Box::new(memory::PerContainer)]
+    // Shared by pull and disk: the images they added are removed once both are dropped.
+    let added = pull::AddedImages::default();
+    vec![
+        Box::new(latency::Run),
+        Box::new(memory::Idle),
+        Box::new(memory::PerContainer),
+        Box::new(pull::Pull::new(added.clone())),
+        Box::new(disk::Disk::new(added)),
+        Box::new(logs::Logs),
+    ]
 }
 
 /// Whether the named scenario runs `opts.image`, which must then be pulled first.
 pub fn needs_image(name: &str) -> bool {
-    matches!(name, "run" | "per-container")
+    matches!(name, "run" | "per-container" | "logs")
 }
 
 /// Pull the image the containers run, so that no scenario times a download.
@@ -104,14 +116,24 @@ mod testing {
 
     impl FakeEngine {
         pub fn new(tag: &str) -> FakeEngine {
+            FakeEngine::with_script(tag, "")
+        }
+
+        /// A fake engine that runs `body` after logging. It must not contain `'` or `%`.
+        pub fn with_script(tag: &str, body: &str) -> FakeEngine {
             let dir = std::env::temp_dir().join(format!("rsd-bench-{tag}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let (cli, log) = (dir.join("cli"), dir.join("log"));
             // A child writes the script: a write descriptor held here could be inherited by another
             // test's fork and make the exec fail with ETXTBSY.
             let status = Command::new("sh")
-                .args(["-c", r#"printf '#!/bin/sh\necho "$*" >> "$FAKE_LOG"\n' > "$1" && chmod 755 "$1""#, "sh"])
+                .args([
+                    "-c",
+                    r#"printf '#!/bin/sh\necho "$*" >> "$FAKE_LOG"\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                    "sh",
+                ])
                 .arg(&cli)
+                .arg(body)
                 .status()
                 .unwrap();
             assert!(status.success());

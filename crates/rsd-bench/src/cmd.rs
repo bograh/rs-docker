@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,35 @@ pub fn run_timed(
     env: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Result<(Duration, Output), BenchError> {
+    let (elapsed, done) = run_with(program, args, env, timeout, read_all)?;
+    Ok((elapsed, Output { status: done.status, stdout: done.stdout, stderr: done.stderr }))
+}
+
+/// Like [`run_timed`], but stdout is counted and thrown away as it arrives, so that large output
+/// does not add the cost of buffering it to the time.
+pub fn run_counted(
+    program: &OsStr,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> Result<(Duration, u64), BenchError> {
+    let count = |mut pipe: ChildStdout| io::copy(&mut pipe, &mut io::sink());
+    run_with(program, args, env, timeout, count).map(|(elapsed, output)| (elapsed, output.stdout))
+}
+
+struct Finished<T> {
+    status: ExitStatus,
+    stdout: T,
+    stderr: Vec<u8>,
+}
+
+fn run_with<T: Default + Send + 'static>(
+    program: &OsStr,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    timeout: Duration,
+    read_stdout: impl FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
+) -> Result<(Duration, Finished<T>), BenchError> {
     let cmdline = cmdline(program, args);
     let io_err = |source| BenchError::Io { context: cmdline.clone(), source };
     let start = Instant::now();
@@ -67,8 +96,8 @@ pub fn run_timed(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(io_err)?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let stdout = drain(child.stdout.take(), read_stdout);
+    let stderr = drain(child.stderr.take(), read_all);
 
     let status = wait_deadline(&mut child, start, timeout).map_err(io_err)?;
     let elapsed = start.elapsed();
@@ -77,11 +106,11 @@ pub fn run_timed(
     };
 
     // A grandchild can keep a pipe open after the child exits, so collecting is bounded too.
-    let collect = |rx: Receiver<io::Result<Vec<u8>>>| match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
-        Ok(read) => read.map_err(io_err),
-        Err(_) => Err(BenchError::Timeout { cmdline: cmdline.clone() }),
-    };
-    let output = Output { status, stdout: collect(stdout)?, stderr: collect(stderr)? };
+    let left = || timeout.saturating_sub(start.elapsed());
+    let timed_out = |_| BenchError::Timeout { cmdline: cmdline.clone() };
+    let stdout = stdout.recv_timeout(left()).map_err(timed_out)?.map_err(io_err)?;
+    let stderr = stderr.recv_timeout(left()).map_err(timed_out)?.map_err(io_err)?;
+    let output = Finished { status, stdout, stderr };
     if !output.status.success() {
         return Err(BenchError::Failed {
             status: exit_code(output.status),
@@ -109,19 +138,24 @@ fn wait_deadline(child: &mut Child, start: Instant, timeout: Duration) -> io::Re
     }
 }
 
-/// Read a pipe to its end on a thread, so a full pipe never stalls the child.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<io::Result<Vec<u8>>> {
+/// Consume a pipe on a thread, so a full pipe never stalls the child.
+fn drain<R, T>(pipe: Option<R>, read: impl FnOnce(R) -> io::Result<T> + Send + 'static) -> Receiver<io::Result<T>>
+where
+    R: Send + 'static,
+    T: Default + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        let read = match pipe {
-            Some(mut pipe) => pipe.read_to_end(&mut buf).map(|_| buf),
-            None => Ok(buf),
-        };
         // The receiver is gone when the command timed out.
-        let _ = tx.send(read);
+        let _ = tx.send(pipe.map_or_else(|| Ok(T::default()), read));
     });
     rx
+}
+
+fn read_all<R: Read>(mut pipe: R) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    pipe.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn cmdline(program: &OsStr, args: &[&str]) -> String {

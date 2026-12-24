@@ -39,7 +39,7 @@ pub fn markdown(rows: &[Row], engines: &[&str]) -> String {
         let metric = if row.unit.is_empty() { row.metric.clone() } else { format!("{} ({})", row.metric, row.unit) };
         out.push_str(&format!("| {} | {} |", cell(&row.scenario), cell(&metric)));
         for engine in engines {
-            let value = row.values.get(engine).copied().flatten();
+            let value = row.values.get(engine).copied().flatten().filter(|v| v.is_finite());
             out.push_str(&format!(" {} |", value.map_or_else(|| "n/a".to_owned(), number)));
         }
         out.push('\n');
@@ -78,6 +78,8 @@ mod tests {
              | run | p50 (ms) | 12 | 100.5 |\n\
              | run | p95 (ms) | 3.46 | n/a |\n"
         );
+        merge(&mut rows, "disk", "rsd", vec![measurement("du", f64::NAN)]);
+        assert!(markdown(&rows, &["rsd"]).ends_with("| disk | du (ms) | n/a |\n"));
         assert_eq!(number(-0.001), "0");
         assert_eq!(number(100.0), "100");
     }
