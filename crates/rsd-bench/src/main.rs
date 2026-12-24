@@ -1,5 +1,5 @@
 //! `rsd-bench`: compare rsd with Docker by driving both CLIs.
-// Parts of the measurement API have no caller until the scenarios are registered.
+// `Opts::pull_images` and some `Summary` fields wait for the pull, disk and logs scenarios.
 #![allow(dead_code)]
 
 mod cmd;
@@ -101,10 +101,17 @@ fn run(cli: Cli) -> Result<bool, BenchError> {
     let opts = Opts { runs: cli.runs, containers: cli.containers, image: cli.image, pull_images: cli.pull_images };
     let mut rows = Vec::new();
     let mut ok = true;
-    for scenario in scenarios::all() {
-        if !selected(&cli.scenarios, scenario.name()) {
-            continue;
+    let chosen: Vec<_> = scenarios::all().into_iter().filter(|s| selected(&cli.scenarios, s.name())).collect();
+    if chosen.iter().any(|s| scenarios::needs_image(s.name())) {
+        for engine in &engines {
+            eprintln!("pulling {} on {}", opts.image, engine.name());
+            // Not fatal: the image may already be there, and if not the scenarios say so.
+            if let Err(e) = scenarios::prepare_image(engine, &opts.image) {
+                eprintln!("warning: pulling {} on {} failed: {e}", opts.image, engine.name());
+            }
         }
+    }
+    for scenario in chosen {
         for engine in &engines {
             eprintln!("running {} on {}", scenario.name(), engine.name());
             match scenario.run(engine, &opts) {

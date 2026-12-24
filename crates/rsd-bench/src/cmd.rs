@@ -34,6 +34,9 @@ pub enum BenchError {
     },
     #[error("parse error: {0}")]
     Parse(String),
+    /// The machine or an engine is not in the state a measurement needs.
+    #[error("{0}")]
+    Unexpected(String),
 }
 
 /// Run `program` to completion, killing it when `timeout` expires.
