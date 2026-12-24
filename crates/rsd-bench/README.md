@@ -66,3 +66,10 @@ A shorter run of some scenarios:
   only between engines holding the same images and containers. A custom `rsdd --root` is not
   detected.
 - Run on an idle machine.
+
+## Interpreting sizes
+
+`image size` is what each engine reports. rsd reports the unpacked size; Docker with the containerd
+image store (the default since Docker 29) reports the compressed size, so the two are not
+comparable. `storage root` (root only; pass `--rsd-root` if rsdd does not use `/var/lib/rsd`)
+counts everything under the root, including images that were there before the run.

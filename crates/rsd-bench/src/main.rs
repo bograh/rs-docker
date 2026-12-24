@@ -53,6 +53,9 @@ struct Cli {
     /// images already present are skipped, so your existing images are never touched.
     #[arg(long)]
     replace_present_images: bool,
+    /// rsdd's storage root (its `--root`), sized by the disk scenario.
+    #[arg(long, default_value = "/var/lib/rsd")]
+    rsd_root: PathBuf,
     /// Path of the rsd CLI (default: `rsd` on PATH).
     #[arg(long)]
     rsd_cli: Option<PathBuf>,
@@ -106,6 +109,7 @@ fn run(cli: Cli) -> Result<bool, BenchError> {
         image: cli.image,
         pull_images: cli.pull_images,
         replace_present: cli.replace_present_images,
+        rsd_root: cli.rsd_root,
     };
     let mut rows = Vec::new();
     let mut ok = true;

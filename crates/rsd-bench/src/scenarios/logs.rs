@@ -49,8 +49,14 @@ mod tests {
     fn logs_scenario_fails_on_short_output() {
         let body = r#"case "$1" in wait) echo 0 ;; logs) echo 123456789 ;; esac"#;
         let fake = FakeEngine::with_script("logs", body);
-        let opts =
-            Opts { runs: 1, containers: 1, image: "img".to_owned(), pull_images: Vec::new(), replace_present: false };
+        let opts = Opts {
+            runs: 1,
+            containers: 1,
+            image: "img".to_owned(),
+            pull_images: Vec::new(),
+            replace_present: false,
+            rsd_root: Default::default(),
+        };
         let err = Logs.run(&fake.engine, &opts).unwrap_err();
         assert!(err.to_string().contains("returned 10 of"), "{err}");
         let log = std::fs::read_to_string(&fake.log).unwrap();

@@ -21,6 +21,8 @@ pub struct Opts {
     pub pull_images: Vec<String>,
     /// Let `pull` remove and re-download images that are already present.
     pub replace_present: bool,
+    /// rsdd's `--root`, sized by the disk scenario.
+    pub rsd_root: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq)]

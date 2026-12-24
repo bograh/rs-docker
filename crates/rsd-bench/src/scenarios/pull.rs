@@ -154,6 +154,7 @@ old latest ID N/A 1MB""#,
             image: "img".to_owned(),
             pull_images: vec!["old".to_owned(), "new".to_owned()],
             replace_present: true,
+            rsd_root: Default::default(),
         };
         let measurements = pull.run(&fake.engine, &opts).unwrap();
         assert_eq!(measurements.len(), 2);
@@ -179,6 +180,7 @@ old latest ID N/A 1MB""#,
             image: "img".to_owned(),
             pull_images: vec!["old".to_owned()],
             replace_present: false,
+            rsd_root: Default::default(),
         };
         assert!(pull.run(&fake.engine, &opts).unwrap().is_empty());
         drop((pull, added));

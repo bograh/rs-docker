@@ -11,8 +11,6 @@ use crate::scenarios::pull::{self, AddedImages};
 use crate::scenarios::{Measurement, Opts, Scenario};
 
 const MIB: f64 = 1024.0 * 1024.0;
-/// Where `rsdd` keeps its state unless told otherwise.
-const RSD_ROOT: &str = "/var/lib/rsd";
 
 pub struct Disk {
     added: AddedImages,
@@ -48,7 +46,7 @@ impl Scenario for Disk {
             metric: "storage root".to_owned(),
             unit: "MiB",
             // NaN renders as `n/a`.
-            value: storage_root_mib(engine).unwrap_or_else(|e| {
+            value: storage_root_mib(engine, &opts.rsd_root).unwrap_or_else(|e| {
                 eprintln!("warning: storage root of {}: {e}", engine.name());
                 f64::NAN
             }),
@@ -84,13 +82,13 @@ fn parse_rsd_human_size(size: &str) -> Result<f64, BenchError> {
     Ok(number * 1000f64.powi(power as i32) / MIB)
 }
 
-fn storage_root_mib(engine: &Engine) -> Result<f64, BenchError> {
+fn storage_root_mib(engine: &Engine, rsd_root: &Path) -> Result<f64, BenchError> {
     // Both roots are only readable by root; a partial walk would under-report.
     if !is_root() {
         return Err(BenchError::Unexpected("run as root to measure it".to_owned()));
     }
     let root = match engine.kind {
-        EngineKind::Rsd => PathBuf::from(RSD_ROOT),
+        EngineKind::Rsd => rsd_root.to_path_buf(),
         EngineKind::Docker => {
             let output = engine.cmd(&["info", "-f", "{{.DockerRootDir}}"], DEFAULT_TIMEOUT)?;
             PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
