@@ -188,7 +188,13 @@ fn scan_reply(buf: &[u8], seq: u32, op: &'static str, links: &mut Vec<Link>) -> 
                     e => Err(NetError::Netlink { op, errno: e.saturating_neg() }),
                 });
             }
-            NLMSG_DONE => return Some(Ok(())),
+            // A failed dump reports a negative errno in the DONE payload.
+            NLMSG_DONE => {
+                return Some(match read_u32(msg.payload, 0).map(u32::cast_signed) {
+                    Some(e) if e < 0 => Err(NetError::Netlink { op, errno: e.saturating_neg() }),
+                    _ => Ok(()),
+                });
+            }
             RTM_NEWLINK => links.extend(parse_link(msg.payload)),
             _ => {}
         }
