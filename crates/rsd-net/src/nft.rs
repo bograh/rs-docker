@@ -214,8 +214,11 @@ add chain ip {table} prerouting {{ type nat hook prerouting priority -100; polic
 add chain ip {table} output {{ type nat hook output priority -100; policy accept; }}
 add chain ip {table} postrouting {{ type nat hook postrouting priority 100; policy accept; }}
 add chain ip {table} forward {{ type filter hook forward priority 0; policy accept; }}
+add chain ip {table} guard {{ type filter hook prerouting priority -300; policy accept; }}
+add rule ip {table} guard iifname \"{bridge}\" ip daddr 127.0.0.0/8 drop
 add rule ip {table} postrouting ip saddr {subnet} oifname != \"{bridge}\" masquerade
 add rule ip {table} postrouting ip saddr 127.0.0.0/8 oifname \"{bridge}\" masquerade
+add rule ip {table} postrouting ip saddr {subnet} oifname \"{bridge}\" ct status dnat masquerade
 add rule ip {table} forward iifname \"{bridge}\" accept
 add rule ip {table} forward oifname \"{bridge}\" accept
 "
@@ -322,8 +325,11 @@ mod tests {
             "add chain ip rsd_test output { type nat hook output priority -100; policy accept; }\n",
             "add chain ip rsd_test postrouting { type nat hook postrouting priority 100; policy accept; }\n",
             "add chain ip rsd_test forward { type filter hook forward priority 0; policy accept; }\n",
+            "add chain ip rsd_test guard { type filter hook prerouting priority -300; policy accept; }\n",
+            "add rule ip rsd_test guard iifname \"rsdt0\" ip daddr 127.0.0.0/8 drop\n",
             "add rule ip rsd_test postrouting ip saddr 172.31.250.0/24 oifname != \"rsdt0\" masquerade\n",
             "add rule ip rsd_test postrouting ip saddr 127.0.0.0/8 oifname \"rsdt0\" masquerade\n",
+            "add rule ip rsd_test postrouting ip saddr 172.31.250.0/24 oifname \"rsdt0\" ct status dnat masquerade\n",
             "add rule ip rsd_test forward iifname \"rsdt0\" accept\n",
             "add rule ip rsd_test forward oifname \"rsdt0\" accept\n",
         );
