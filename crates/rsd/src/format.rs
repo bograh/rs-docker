@@ -308,6 +308,7 @@ mod tests {
             signal: None,
             oom_killed: false,
             error: None,
+            ip_address: None,
         };
         assert_eq!(status_text(&base, now), "Created");
         let running =

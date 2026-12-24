@@ -43,6 +43,7 @@ impl Network for BasicNetwork {
             NetworkSetting::Host => {
                 PreparedNetwork { mode: NetworkMode::Host, hosts_extra: Vec::new(), use_host_files: true }
             }
+            NetworkSetting::Bridge => return Err(ApiError::invalid("bridge networking is not yet supported")),
         })
     }
 

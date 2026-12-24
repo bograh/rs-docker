@@ -66,6 +66,7 @@ impl Default for StoredState {
                 signal: None,
                 oom_killed: false,
                 error: None,
+                ip_address: None,
             },
             shim_pid: None,
             log_offset: 0,
@@ -123,9 +124,14 @@ pub fn merge(
     if let Some(h) = &req.hostname {
         validate_hostname(h)?;
     }
-    let hostname = match req.network {
+    let network = req.network.unwrap_or_default();
+    if !req.ports.is_empty() {
+        return Err(ApiError::invalid("publishing ports is not yet supported"));
+    }
+    let hostname = match network {
         NetworkSetting::Host => host_hostname().unwrap_or_else(|| short(id).to_string()),
         NetworkSetting::None => non_empty(&req.hostname).unwrap_or(short(id)).to_string(),
+        NetworkSetting::Bridge => return Err(ApiError::invalid("bridge networking is not yet supported")),
     };
 
     for m in &req.mounts {
@@ -157,7 +163,7 @@ pub fn merge(
         stdin: req.stdin,
         mounts: req.mounts.clone(),
         limits,
-        network: req.network,
+        network,
         hostname,
         stop_signal: ic.stop_signal.clone(),
         auto_remove: req.auto_remove,

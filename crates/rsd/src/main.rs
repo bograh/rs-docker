@@ -13,7 +13,7 @@ use rsd::run::{forward_resize, pump};
 use rsd::tty::{self, RawMode};
 use rsd_api::container::{
     ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
-    MountSpec, NetworkSetting, StatsSample, WaitResponse,
+    MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
 };
 use rsd_api::image::{ImageSummary, PullProgress, PullRequest};
 use rsd_api::stream::{Frame, FrameDecoder};
@@ -171,6 +171,7 @@ pub enum OutputFormat {
 pub enum NetworkArg {
     None,
     Host,
+    Bridge,
 }
 
 /// Flags shared by `create` and `run`.
@@ -203,9 +204,12 @@ pub struct CreateFlags {
     /// Maximum number of processes.
     #[arg(long)]
     pub pids_limit: Option<u64>,
-    /// Network mode.
+    /// Network mode: bridge (default when available), host, none.
     #[arg(long, value_enum)]
     pub network: Option<NetworkArg>,
+    /// Publish a port (`[hostip:]hostport:containerport[/tcp|udp]`), repeatable.
+    #[arg(short = 'p', long = "publish")]
+    pub publish: Vec<String>,
     /// Container hostname.
     #[arg(short = 'h', long)]
     pub hostname: Option<String>,
@@ -243,10 +247,16 @@ impl CreateFlags {
         }
         let memory = self.memory.as_deref().map(format::parse_memory).transpose()?;
         let entrypoint = self.entrypoint.as_ref().map(|e| if e.is_empty() { Vec::new() } else { vec![e.clone()] });
-        let network = match self.network {
-            None | Some(NetworkArg::None) => NetworkSetting::None,
-            Some(NetworkArg::Host) => NetworkSetting::Host,
-        };
+        let network = self.network.map(|n| match n {
+            NetworkArg::None => NetworkSetting::None,
+            NetworkArg::Host => NetworkSetting::Host,
+            NetworkArg::Bridge => NetworkSetting::Bridge,
+        });
+        let ports = self
+            .publish
+            .iter()
+            .map(|p| p.parse::<PortMapping>().map_err(|e| format!("invalid publish {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ContainerCreate {
             image,
             name: self.name.clone(),
@@ -262,6 +272,7 @@ impl CreateFlags {
             cpus: self.cpus,
             pids_limit: self.pids_limit,
             network,
+            ports,
             hostname: self.hostname.clone(),
             auto_remove: self.rm,
         })
@@ -831,11 +842,12 @@ async fn ps(client: &Client, all: bool, quiet: bool, format: Option<OutputFormat
                 format!("\"{}\"", truncate(&c.command, 20)),
                 human_ago(c.created, now),
                 status_text(&c.state, now),
+                ports_column(&c.ports),
                 c.name.clone(),
             ]
         })
         .collect();
-    out!("{}", table(&["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "NAMES"], &rows));
+    out!("{}", table(&["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"], &rows));
     0
 }
 
@@ -908,6 +920,11 @@ async fn inspect(client: &Client, targets: &[String]) -> i32 {
     if failed { 1 } else { code }
 }
 
+/// `0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp`, empty when nothing is published.
+fn ports_column(ports: &[PortMapping]) -> String {
+    ports.iter().map(PortMapping::to_string).collect::<Vec<_>>().join(", ")
+}
+
 fn stats_row(id: &str, name: &str, s: &StatsSample) -> Vec<String> {
     let (limit, mem_pct) = match s.memory_limit {
         Some(l) if l > 0 => (human_size_binary(l), format!("{:.2}%", s.memory_usage as f64 / l as f64 * 100.0)),
@@ -920,11 +937,13 @@ fn stats_row(id: &str, name: &str, s: &StatsSample) -> Vec<String> {
         format!("{} / {limit}", human_size_binary(s.memory_usage)),
         mem_pct,
         format!("{} / {}", human_size(s.io_read_bytes), human_size(s.io_write_bytes)),
+        format!("{} / {}", human_size(s.net_rx_bytes), human_size(s.net_tx_bytes)),
         s.pids.to_string(),
     ]
 }
 
-const STATS_HEADERS: [&str; 7] = ["CONTAINER ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "MEM %", "BLOCK I/O", "PIDS"];
+const STATS_HEADERS: [&str; 8] =
+    ["CONTAINER ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "MEM %", "BLOCK I/O", "NET I/O", "PIDS"];
 
 async fn stats(client: &Client, container: &str, no_stream: bool) -> Result<(), ClientError> {
     let path = format!("/containers/{}", encode_segment(container));
@@ -994,7 +1013,7 @@ mod tests {
         let req = a.flags.to_request(a.image.clone(), a.cmd.clone()).unwrap();
         assert_eq!(req.cmd, Some(vec!["ls".to_string(), "-la".into(), "--name".into(), "x".into()]));
         assert_eq!(req.env, vec!["A=1"]);
-        assert_eq!(req.network, NetworkSetting::None);
+        assert_eq!(req.network, None);
 
         let req = request(&["rsd", "create", "alpine"]).unwrap();
         assert_eq!(req.cmd, None);
@@ -1029,7 +1048,7 @@ mod tests {
         assert_eq!(req.pids_limit, Some(20));
         assert_eq!(req.working_dir.as_deref(), Some("/tmp"));
         assert_eq!(req.user.as_deref(), Some("1000"));
-        assert_eq!(req.network, NetworkSetting::Host);
+        assert_eq!(req.network, Some(NetworkSetting::Host));
         assert!(request(&["rsd", "create", "-m", "lots", "alpine"]).is_err());
     }
 
@@ -1074,9 +1093,42 @@ mod tests {
     }
 
     #[test]
-    fn network_rejects_bridge_for_now() {
-        assert!(Cli::try_parse_from(["rsd", "create", "--network", "bridge", "alpine"]).is_err());
+    fn network_bridge_accepted() {
+        let req = request(&["rsd", "create", "--network", "bridge", "alpine"]).unwrap();
+        assert_eq!(req.network, Some(NetworkSetting::Bridge));
         assert!(Cli::try_parse_from(["rsd", "create", "--network", "none", "alpine"]).is_ok());
+    }
+
+    #[test]
+    fn publish_flags_parse_into_ports() {
+        let req = request(&["rsd", "create", "-p", "8080:80", "--publish", "127.0.0.1:53:53/udp", "alpine"]).unwrap();
+        assert_eq!(req.ports.len(), 2);
+        assert_eq!(req.ports[0].to_string(), "0.0.0.0:8080->80/tcp");
+        assert_eq!(req.ports[1].host_ip.as_deref(), Some("127.0.0.1"));
+        assert!(request(&["rsd", "create", "alpine"]).unwrap().ports.is_empty());
+    }
+
+    #[test]
+    fn publish_invalid_is_client_error() {
+        let err = request(&["rsd", "create", "-p", "80", "alpine"]).unwrap_err();
+        assert!(err.starts_with("invalid publish \"80\": "), "{err}");
+        assert!(err.contains("random host ports are not supported"), "{err}");
+    }
+
+    #[test]
+    fn default_network_is_left_to_the_daemon() {
+        assert_eq!(request(&["rsd", "create", "alpine"]).unwrap().network, None);
+        assert_eq!(
+            request(&["rsd", "create", "--network", "none", "alpine"]).unwrap().network,
+            Some(NetworkSetting::None)
+        );
+    }
+
+    #[test]
+    fn ps_ports_column_formats() {
+        assert_eq!(ports_column(&[]), "");
+        let ports: Vec<PortMapping> = ["8080:80", "127.0.0.1:53:53/udp"].iter().map(|p| p.parse().unwrap()).collect();
+        assert_eq!(ports_column(&ports), "0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp");
     }
 
     #[test]

@@ -196,6 +196,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
                     signal: None,
                     oom_killed: false,
                     error: None,
+                    ip_address: None,
                 };
                 s.shim_pid = Some(shim_pid);
                 s.log_offset = log_offset;

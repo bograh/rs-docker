@@ -96,6 +96,7 @@ impl Container {
             command: c.args.join(" "),
             created: c.created,
             state: self.state().state,
+            ports: Vec::new(),
         }
     }
 
@@ -114,6 +115,7 @@ impl Container {
             state_dir: self.dir.display().to_string(),
             rootfs: self.rootfs().display().to_string(),
             network: c.network,
+            ports: Vec::new(),
         }
     }
 }

@@ -213,6 +213,8 @@ fn sample(cur: &CgroupStats, at: Instant, prev: Option<(u64, Instant)>) -> Stats
         pids: cur.pids_current,
         io_read_bytes: cur.io_read_bytes,
         io_write_bytes: cur.io_write_bytes,
+        net_rx_bytes: 0,
+        net_tx_bytes: 0,
     }
 }
 
