@@ -7,10 +7,14 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+pub mod ipam;
 pub mod netlink;
 pub mod netns;
+pub mod nft;
 
+pub use ipam::Ipam;
 pub use netlink::Netlink;
+pub use nft::Nft;
 
 /// Errors from the networking layer.
 #[derive(Debug, thiserror::Error)]
