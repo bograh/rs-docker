@@ -2,15 +2,19 @@
 #![cfg(feature = "root-tests")]
 #![allow(dead_code)]
 
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rsd::client::Client;
 use rsd_api::container::{ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse};
-use rsd_api::container::{ExecCreate, WaitResponse};
+use rsd_api::container::{ExecCreate, NetworkSetting, PortMapping, WaitResponse};
 use rsd_api::stream::{Frame, FrameDecoder};
 use rsd_image::Store;
+use rsd_net::{BridgeNet, NetConfig, Netlink, Nft, Subnet};
 use rsd_runtime::testing::fixture_image;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,16 +24,53 @@ pub const FIXTURE: &str = "rsd-test/fixture:latest";
 pub const CGROUP_PARENT: &str = "/sys/fs/cgroup/rsd-test";
 pub const SHIM_CGROUP: &str = "/sys/fs/cgroup/rsd-test-shims";
 
+static DAEMONS: AtomicU32 = AtomicU32::new(0);
+
+/// Host-wide names of one test daemon. Never the defaults: startup reconcile would
+/// otherwise delete a real install's rules and links.
+#[derive(Debug, Clone)]
+pub struct NetNames {
+    pub bridge: String,
+    pub subnet: Subnet,
+    pub nft_table: String,
+}
+
+impl NetNames {
+    fn unique() -> Self {
+        let pid = std::process::id();
+        let n = DAEMONS.fetch_add(1, Ordering::Relaxed);
+        let third = 100 + (pid.wrapping_add(n) % 100) as u8;
+        Self {
+            // At most 15 bytes (IFNAMSIZ).
+            bridge: format!("rsdt{}d{n}", pid % 100_000),
+            subnet: format!("172.31.{third}.0/24").parse().expect("test subnet"),
+            nft_table: format!("rsd_test_d{pid}_{n}"),
+        }
+    }
+}
+
 pub struct Daemon {
     pub root: TempDir,
     pub socket: PathBuf,
     child: Option<Child>,
     pub client: Client,
+    pub net: NetNames,
+    /// `PATH` of the daemon, when not the test's own.
+    path_env: Option<String>,
 }
 
 impl Daemon {
     /// Seed a temp root with the fixture image and start `rsdd` on it.
     pub fn start() -> Self {
+        Self::start_in(None)
+    }
+
+    /// `start` with `PATH` overridden for the daemon (e.g. to hide `nft`).
+    pub fn start_with_path_env(path: &str) -> Self {
+        Self::start_in(Some(path.to_string()))
+    }
+
+    fn start_in(path_env: Option<String>) -> Self {
         let root = tempfile::tempdir().expect("temp root");
         {
             // The store lock is exclusive, so release it before the daemon opens the root.
@@ -38,7 +79,7 @@ impl Daemon {
         }
         let socket = root.path().join("rsd.sock");
         let client = Client::new(socket.clone());
-        let mut d = Self { root, socket, child: None, client };
+        let mut d = Self { root, socket, child: None, client, net: NetNames::unique(), path_env };
         d.spawn();
         d
     }
@@ -46,7 +87,11 @@ impl Daemon {
     fn spawn(&mut self) {
         let exe = PathBuf::from(env!("CARGO_BIN_EXE_rsdd"));
         let shim = exe.parent().expect("rsdd directory").join("rsd-shim");
-        let child = Command::new(&exe)
+        let mut command = Command::new(&exe);
+        if let Some(path) = &self.path_env {
+            command.env("PATH", path);
+        }
+        let child = command
             .arg("--root")
             .arg(self.root.path())
             .arg("--socket")
@@ -54,6 +99,8 @@ impl Daemon {
             .arg("--shim")
             .arg(&shim)
             .args(["--cgroup-parent", CGROUP_PARENT, "--shim-cgroup", SHIM_CGROUP])
+            .args(["--bridge-name", &self.net.bridge, "--nft-table", &self.net.nft_table])
+            .args(["--bridge-subnet", &self.net.subnet.to_string()])
             .stdin(Stdio::null())
             .spawn()
             .expect("spawn rsdd");
@@ -90,6 +137,35 @@ impl Daemon {
     pub fn restart(&mut self) {
         self.kill_daemon();
         self.spawn();
+    }
+
+    /// The daemon's network configuration, for inspecting (or adding to) its state.
+    pub fn net_config(&self) -> NetConfig {
+        // The daemon canonicalizes its root.
+        let root = std::fs::canonicalize(self.root.path()).expect("canonical root");
+        let mut cfg = NetConfig::new(root.join("network"));
+        cfg.bridge = self.net.bridge.clone();
+        cfg.subnet = self.net.subnet;
+        cfg.nft_table = self.net.nft_table.clone();
+        cfg
+    }
+
+    pub fn gateway(&self) -> Ipv4Addr {
+        self.net.subnet.gateway()
+    }
+
+    /// Remove everything this daemon put on the host: containers' links, namespaces and
+    /// rules, the bridge, the table and the Docker accept rules. Best effort.
+    fn clean_network(&self) {
+        let cfg = self.net_config();
+        BridgeNet::new(cfg.clone()).reconcile(&HashSet::new());
+        if let Ok(mut nl) = Netlink::open()
+            && let Ok(Some(index)) = nl.link_index(&cfg.bridge)
+        {
+            let _ = nl.del_link(index);
+        }
+        let _ = Nft::new(&cfg).delete_table();
+        rsd_net::docker::revoke(&cfg.bridge);
     }
 
     pub fn container_dir(&self, id: &str) -> PathBuf {
@@ -199,6 +275,7 @@ impl Drop for Daemon {
         });
         let _ = cleanup.join();
         self.kill_daemon();
+        self.clean_network();
     }
 }
 
@@ -218,11 +295,43 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         memory: None,
         cpus: None,
         pids_limit: None,
-        network: Some(rsd_api::container::NetworkSetting::None),
+        network: Some(NetworkSetting::None),
         ports: Vec::new(),
         hostname: None,
         auto_remove: false,
     }
+}
+
+/// `req` on the bridge network, publishing `ports`.
+pub fn req_net(cmd: &[&str], ports: Vec<PortMapping>) -> ContainerCreate {
+    ContainerCreate { network: Some(NetworkSetting::Bridge), ports, ..req(cmd) }
+}
+
+/// A host port that was free a moment ago.
+pub fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|l| l.local_addr()).expect("free port").port()
+}
+
+/// Output of a host command, or an empty string if it fails.
+pub fn host_output(program: &str, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `nft list table ip <name>`; empty when the table is missing.
+pub fn host_nft_table(name: &str) -> String {
+    host_output("nft", &["list", "table", "ip", name])
+}
+
+/// Docker's user chain as `iptables -S` prints it; empty without Docker.
+pub fn docker_user_rules() -> String {
+    host_output("iptables", &["-w", "5", "-S", "DOCKER-USER"])
+}
+
+pub fn link_exists(name: &str) -> bool {
+    Netlink::open().and_then(|mut nl| nl.link_index(name)).expect("query link").is_some()
 }
 
 /// Create, start and attach; returns stdout, stderr and the exit code.

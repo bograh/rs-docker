@@ -19,7 +19,7 @@ use crate::spec::{Cleanup, NetworkMode, ProcessSpec, RuntimeSpec};
 pub const TEST_CGROUP_PARENT: &str = "/sys/fs/cgroup/rsd-test";
 pub const HOSTNAME: &str = "rsd-test";
 /// Copied from the host into the image's `/bin` (with their libraries).
-pub const BINARIES: [&str; 6] = ["sh", "cat", "sleep", "id", "dd", "mknod"];
+pub const BINARIES: [&str; 7] = ["sh", "cat", "sleep", "id", "dd", "mknod", "nc"];
 /// The image's real passwd; `/etc/passwd` is an absolute symlink to it.
 pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
                           app:x:1000:1000:app:/home/app:/bin/sh\n\
@@ -33,7 +33,7 @@ pub fn unique_id(tag: &str) -> String {
     format!("{tag}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-const BIN_LAYER: &str = "rsd-test-layer-bin-v2";
+const BIN_LAYER: &str = "rsd-test-layer-bin-v3";
 const ETC_LAYER: &str = "rsd-test-layer-etc-v1";
 
 /// Commit the fixture image's layers to `store` (idempotent); returns layer dirs top-first.
@@ -121,11 +121,15 @@ fn build_etc_layer(root: &Path) -> io::Result<()> {
 }
 
 fn host_binary(name: &str) -> io::Result<PathBuf> {
-    ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        .iter()
-        .map(|d| Path::new(d).join(name))
-        .find(|p| p.exists())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("host binary {name} not found")))
+    ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.exists()).ok_or_else(
+        || {
+            let message = match name {
+                "nc" => "nc is required for the networking root tests (apt install netcat-openbsd)".to_string(),
+                _ => format!("host binary {name} not found"),
+            };
+            io::Error::new(io::ErrorKind::NotFound, message)
+        },
+    )
 }
 
 fn shared_libs(bin: &Path) -> io::Result<Vec<PathBuf>> {

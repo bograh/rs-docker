@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # Enables tests that must run as root (they start a real daemon and containers).
-root-tests = ["rsd-runtime/test-support"]
+root-tests = ["rsd-runtime/test-support", "rsd-net/root-tests"]
 
 [dependencies]
 rsd-api.workspace = true
