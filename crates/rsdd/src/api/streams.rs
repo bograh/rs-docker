@@ -129,17 +129,13 @@ pub async fn logs(
     let opts = query(params)?.options()?;
     let c = d.containers.resolve(&id)?;
     let log = spec::log_path(&c.dir);
-    let from = opts.from_offset.unwrap_or(0);
     let (records, end) = {
-        let log = log.clone();
-        blocking(move || read_snapshot(&log, from)).await?
-    };
-    let records = match opts.tail {
-        Some(n) => {
-            let wanted: Vec<Record> = records.into_iter().filter(|r| opts.wants(r.stream)).collect();
-            logs::tail_lines(&wanted, n)
-        }
-        None => records,
+        let (log, opts) = (log.clone(), opts.clone());
+        blocking(move || match opts.tail {
+            Some(n) => logs::read_tail(&log, n, |s| opts.wants(s)),
+            None => read_snapshot(&log, opts.from_offset.unwrap_or(0)),
+        })
+        .await?
     };
     let follow = opts.follow;
     let mut enc = LogEncoder::new(opts);
