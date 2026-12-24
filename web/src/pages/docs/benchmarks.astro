@@ -1,0 +1,256 @@
+---
+import BarPair from '../../components/BarPair.astro';
+import Command from '../../components/Command.astro';
+import ResultTable from '../../components/ResultTable.astro';
+import Docs from '../../layouts/Docs.astro';
+import { benchmarks, formatRatio, formatValue, metric } from '../../lib/format';
+import { REPO } from '../../lib/site';
+
+const { meta, conditions } = benchmarks;
+const pick = (...ids: string[]) => ids.map(metric);
+const count = (kind: string) => conditions.filter((c) => c.kind === kind).length;
+
+const start = metric('start-bridge-p50');
+const bare = metric('start-none-p50');
+const idle = metric('idle-rss');
+const perContainer = metric('container-rss');
+const shim = metric('shim-rss');
+const logs = metric('logs-read');
+const nginx = metric('pull-nginx');
+const show = (m: typeof start, engine: 'rsd' | 'docker') => formatValue(m[engine].median, m.unit);
+const range = (m: typeof start, engine: 'rsd' | 'docker') =>
+  `${formatValue(m[engine].min, m.unit)} to ${formatValue(m[engine].max, m.unit)}`;
+
+const raw = `${REPO}/tree/main/bench/runs/${meta.runId}`;
+const date = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(meta.date));
+
+const sections = [
+  { id: 'startup', title: 'Startup' },
+  { id: 'memory', title: 'Memory' },
+  { id: 'logs', title: 'Reading logs' },
+  { id: 'pulls', title: 'Pulling images' },
+  { id: 'targets', title: 'Against our targets' },
+  { id: 'method', title: 'Method' },
+  { id: 'conditions', title: 'Machine and conditions' },
+  { id: 'limits', title: 'What this doesn’t show' },
+  { id: 'reproduce', title: 'Run it yourself' },
+];
+---
+
+<Docs
+  title="Benchmarks: rsd vs Docker | rsd"
+  heading="rsd and Docker, measured"
+  description={`Startup, memory, log and pull benchmarks of rsd ${meta.versions.rsd} against Docker ${meta.versions.docker}, with method and raw data.`}
+  sections={sections}
+>
+  <p>
+    On one laptop, rsd ran a container {formatRatio(start)} faster than Docker with normal networking. Its daemon used
+    {formatRatio(idle)} less memory when idle, and the engine used {formatRatio(perContainer)} less for each running
+    container. Docker was faster at pulling <code>nginx</code>.
+  </p>
+  <p class="quiet">
+    Measured on {date} with rsd {meta.versions.rsd} and Docker {meta.versions.docker}. Every figure is the median across
+    rounds. On the charts, the thin line runs from the lowest to the highest round.
+  </p>
+
+  <section id="startup">
+    <h2>Startup</h2>
+    <p>
+      The time for <code>run --rm alpine true</code>, from pressing Enter to getting the prompt back. That covers creating
+      the container, running a command that does nothing, and removing it.
+    </p>
+    <BarPair metric={start} />
+    <BarPair metric={bare} />
+    <p>
+      Without a network, rsd takes {show(bare, 'rsd')}. Setting up the bridge, address and firewall rules accounts for the
+      rest.
+    </p>
+    <ResultTable
+      caption={`Startup and removal: median, with the lowest and highest round`}
+      metrics={pick('start-bridge-p50', 'start-bridge-p95', 'start-none-p50', 'start-none-p95', 'remove-50')}
+    />
+  </section>
+
+  <section id="memory">
+    <h2>Memory</h2>
+    <p>
+      Resident memory of the engine’s own processes. For Docker that is <code>dockerd</code>, <code>containerd</code> and
+      one shim per container. For rsd it is <code>rsdd</code> and one shim per container.
+    </p>
+    <BarPair metric={idle} />
+    <BarPair metric={perContainer} />
+    <p>
+      Only the first round measured daemons that had never run a container. The later rounds show what they hold on to
+      afterwards: rsd went from {formatValue(idle.rsd.rounds[0]!, idle.unit)} to {
+        formatValue(idle.rsd.rounds.at(-1)!, idle.unit)
+      }, and Docker from {formatValue(idle.docker.rounds[0]!, idle.unit)} to {
+        formatValue(idle.docker.rounds.at(-1)!, idle.unit)
+      }.
+    </p>
+    <ResultTable
+      caption="Memory: median, with the lowest and highest round"
+      metrics={pick('idle-rss', 'container-rss', 'shim-rss')}
+    />
+  </section>
+
+  <section id="logs">
+    <h2>Reading logs</h2>
+    <p>How fast <code>logs</code> prints the output of a finished container that wrote 64 MiB. Higher is better.</p>
+    <BarPair metric={logs} />
+    <p>
+      rsd was ahead in every round, but its own speed ranged from {range(logs, 'rsd')}. That is too wide a spread to give
+      one multiplier.
+    </p>
+    <ResultTable caption="Log reading: median, with the lowest and highest round" metrics={pick('logs-read')} />
+  </section>
+
+  <section id="pulls">
+    <h2>Pulling images</h2>
+    <p>
+      A cold pull from Docker Hub, with the image removed first. The network and the registry decide most of this, so treat
+      it as a check that rsd isn’t far off rather than as a contest.
+    </p>
+    <BarPair metric={nginx} />
+    <BarPair metric={metric('pull-python')} />
+    <ResultTable
+      caption="Cold pulls: median, with the lowest and highest round"
+      metrics={pick('pull-nginx', 'pull-python')}
+    />
+  </section>
+
+  <section id="targets">
+    <h2>Against our targets</h2>
+    <p>The design for this version set four targets before any code was written. It misses most of them so far.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Targets and results">
+      <table>
+        <thead>
+          <tr><th scope="col">Target</th><th scope="col">Result</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Start at least 5× faster than Docker</th>
+            <td>Missed with bridge networking ({formatRatio(start)}). Met without a network ({formatRatio(bare)}).</td>
+          </tr>
+          <tr>
+            <th scope="row">Idle daemon under 10 MB</th>
+            <td>Narrowly missed: {show(idle, 'rsd')}, which is {(idle.rsd.median * 1.048576).toFixed(1)} MB.</td>
+          </tr>
+          <tr>
+            <th scope="row">Shim under 1 MB per container</th>
+            <td>Missed: {show(shim, 'rsd')}.</td>
+          </tr>
+          <tr>
+            <th scope="row">Pulls no slower than Docker</th>
+            <td>Mixed. Docker was faster for <code>nginx</code>, and <code>python</code> varied too much to call.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="method">
+    <h2>Method</h2>
+    <ul>
+      <li>
+        <strong>Same commands.</strong> The harness drives both engines through their command-line tools, so client startup
+        is part of every timing.
+      </li>
+      <li>
+        <strong>Rounds.</strong> {count('latency')} rounds for startup and logs, with 30 timed runs per engine and network
+        mode in each. {count('memory')} rounds for memory, with 50 containers. {count('pull')} rounds for pulls.
+      </li>
+      <li>
+        <strong>Alternating order.</strong> rsd goes first in odd rounds and Docker in even ones, so a slow spell doesn’t
+        always hit the same engine.
+      </li>
+      <li>
+        <strong>Quiet machine.</strong> A round only starts if the processor was at least 85% idle for the previous 10
+        seconds.
+      </li>
+      <li>
+        <strong>Fresh daemons.</strong> Both engines were restarted before the first memory round
+        {meta.dockerOtherContainers === 0
+          ? ', with no other containers running.'
+          : `. Docker was also running ${meta.dockerOtherContainers} unrelated containers.`}
+      </li>
+      <li>
+        <strong>Nothing dropped.</strong> Every completed round is in the results and in the <a href={raw}>raw data</a>.
+      </li>
+      <li>
+        <strong>Rounded down.</strong> A multiplier compares the two medians and is always rounded down. If either engine’s
+        highest round is more than 1.5 times its lowest, we show “varies between runs” instead.
+      </li>
+    </ul>
+    <p>
+      An <a href={`${REPO}/blob/main/bench/results-2026-12-24.md`}>earlier single run</a> showed a 6× startup advantage. It
+      was taken on a busy machine and didn’t hold up, so we replaced it.
+    </p>
+  </section>
+
+  <section id="conditions">
+    <h2>Machine and conditions</h2>
+    <p>
+      {meta.cpu} with {meta.threads} threads and {meta.memoryGiB} GiB of memory, running {meta.os} (kernel {meta.kernel}).
+      Docker {meta.versions.docker} with containerd {meta.versions.containerd} and runc {meta.versions.runc}.
+    </p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Conditions before each round">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Round</th><th scope="col">Went first</th><th scope="col">Processor idle before</th>
+            <th scope="col">Started (UTC)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            conditions.map((c) => (
+              <tr>
+                <th scope="row">
+                  {{ latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls' }[c.kind]} {c.round}
+                </th>
+                <td>{c.order.startsWith('rsd') ? 'rsd' : 'Docker'}</td>
+                <td>{c.cpuIdlePct}%</td>
+                <td>{c.startedAt.slice(11, 16)}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="limits">
+    <h2>What this doesn’t show</h2>
+    <ul>
+      <li><strong>Other machines.</strong> This is one laptop running WSL2. Expect different numbers on a server.</li>
+      <li>
+        <strong>Speed inside the container.</strong> Both engines use the same kernel features, and we haven’t compared
+        processor, disk or network performance of running workloads.
+      </li>
+      <li>
+        <strong>Image sizes.</strong> rsd reports unpacked size and Docker 29 reports compressed size, so the numbers can’t
+        be compared.
+      </li>
+      <li>
+        <strong>Equal features.</strong> Docker does more. For example, it applies a seccomp filter to every container and
+        rsd doesn’t yet, which saves rsd a little work.
+      </li>
+    </ul>
+  </section>
+
+  <section id="reproduce">
+    <h2>Run it yourself</h2>
+    <p>
+      You need both daemons running. The harness removes the containers it creates, and skips pulling any image you already
+      have.
+    </p>
+    <Command
+      label="benchmark commands"
+      code={`cargo build --release -p rsd-bench\nsudo ./target/release/rsd-bench \\\n  --rsd-cli "$PWD/target/release/rsd" \\\n  --json results.json`}
+    />
+    <p>
+      The published rounds came from <a href={`${REPO}/blob/main/bench/run-rounds.sh`}><code>bench/run-rounds.sh</code></a>.
+      The <a href={`${REPO}/blob/main/crates/rsd-bench/README.md`}>harness README</a> covers every option.
+    </p>
+  </section>
+</Docs>

@@ -1,0 +1,252 @@
+/* Hallmark · macrostructure: Stat-Led (custom) · tone: technical · anchor hue: vermilion 34
+ * theme: custom · paper: light grey-green · display: Archivo (wide) · body: Archivo · mono: Martian Mono
+ */
+@import '@fontsource-variable/archivo/standard.css';
+@import '@fontsource-variable/martian-mono/standard.css';
+
+:root {
+  color-scheme: light dark;
+
+  --color-paper: oklch(95.6% 0.004 175);
+  --color-paper-2: oklch(92.4% 0.006 175);
+  --color-ink: oklch(23% 0.018 180);
+  --color-ink-2: oklch(43% 0.018 190);
+  --color-rule: oklch(82% 0.01 180);
+  /* Vermilion marks rsd's data and the primary action, nothing else. */
+  --color-accent: oklch(56% 0.195 34);
+  --color-accent-hover: oklch(50% 0.18 34);
+  --color-accent-ink: oklch(98.5% 0.006 60);
+  --color-docker: oklch(53% 0.022 225);
+  --color-docker-ink: oklch(99% 0.003 225);
+  --color-focus: oklch(45% 0.12 230);
+
+  --font-sans: 'Archivo Variable', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'Martian Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+  --text-xs: 0.8125rem;
+  --text-sm: 0.9375rem;
+  --text-md: 1.0625rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.5rem;
+  --text-2xl: clamp(1.75rem, 1.4rem + 1.5vw, 2.375rem);
+  --text-display: clamp(2.375rem, 1.3rem + 4.7vw, 4.75rem);
+
+  --space-2xs: 0.25rem;
+  --space-xs: 0.5rem;
+  --space-sm: 0.75rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --space-xl: 2.5rem;
+  --space-2xl: 4rem;
+  --space-3xl: 6.5rem;
+
+  --radius: 3px;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --page: 72rem;
+  --measure: 66ch;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-paper: oklch(20.5% 0.013 182);
+    --color-paper-2: oklch(25% 0.015 182);
+    --color-ink: oklch(94% 0.006 175);
+    --color-ink-2: oklch(76% 0.012 185);
+    --color-rule: oklch(37% 0.015 182);
+    --color-accent: oklch(66% 0.195 36);
+    --color-accent-hover: oklch(72% 0.17 38);
+    --color-accent-ink: oklch(18% 0.02 40);
+    --color-docker: oklch(64% 0.022 225);
+    --color-docker-ink: oklch(17% 0.015 225);
+    --color-focus: oklch(80% 0.1 220);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+  scroll-padding-top: var(--space-lg);
+}
+
+body {
+  margin: 0;
+  overflow-x: clip;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font: 400 var(--text-md) / 1.6 var(--font-sans);
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.15;
+}
+
+h1,
+h2 {
+  font-weight: 680;
+  font-stretch: 112%;
+  letter-spacing: -0.02em;
+}
+
+h2 {
+  font-size: var(--text-2xl);
+}
+
+h3 {
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+
+p,
+ul,
+ol,
+dl,
+figure,
+pre {
+  margin: 0;
+}
+
+p,
+li,
+dd {
+  max-width: var(--measure);
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+a:active {
+  color: var(--color-ink-2);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 3px;
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  font-stretch: 87%;
+}
+
+pre {
+  overflow-x: auto;
+  padding: var(--space-md);
+  border-radius: var(--radius);
+  background: var(--color-paper-2);
+  font-size: var(--text-xs);
+  line-height: 1.75;
+  tab-size: 2;
+}
+
+pre code {
+  font-size: inherit;
+}
+
+:not(pre) > code {
+  overflow-wrap: anywhere;
+}
+
+/* Keeps a flag such as -p from breaking after its hyphen. */
+:is(p, li) > code {
+  white-space: nowrap;
+}
+
+button {
+  font: 600 var(--text-sm) / 1 var(--font-sans);
+  min-height: 2.5rem;
+  padding: 0 var(--space-md);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--color-ink);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--color-paper-2);
+}
+
+button:active {
+  border-color: var(--color-ink-2);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.wrap {
+  width: min(100% - 2 * var(--space-lg), var(--page));
+  margin-inline: auto;
+}
+
+.quiet {
+  color: var(--color-ink-2);
+}
+
+.small {
+  font-size: var(--text-sm);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0 var(--space-lg);
+  border-radius: var(--radius);
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.button:hover {
+  background: var(--color-accent-hover);
+}
+
+.button:active {
+  color: var(--color-accent-ink);
+  opacity: 0.9;
+}
+
+.skip {
+  position: absolute;
+  left: var(--space-md);
+  top: var(--space-md);
+  z-index: 1;
+  padding: var(--space-xs) var(--space-md);
+  background: var(--color-ink);
+  color: var(--color-paper);
+}
+
+.skip:not(:focus) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  padding: 0;
+}

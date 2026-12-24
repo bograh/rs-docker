@@ -78,6 +78,10 @@ rsd can't build images from a Dockerfile yet.
    sudo target/release/rsd run --rm -it alpine sh
    ```
 
+## Website
+
+The landing page, docs and benchmark pages are in [web](web/README.md).
+
 ## Licence
 
 MIT or Apache 2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

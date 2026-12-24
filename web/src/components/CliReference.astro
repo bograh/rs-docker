@@ -1,0 +1,105 @@
+---
+import cli from '../data/cli.json';
+import type { CliCommand } from '../lib/types';
+
+const commands: CliCommand[] = cli;
+
+/** Splits help text on backticks, so that the odd parts are code. */
+const parts = (text: string) => text.split('`').map((part, i) => ({ part, code: i % 2 === 1 }));
+---
+
+{
+  commands.map(({ name, about, usage, args, options }) => {
+    const rows = [
+      ...args.filter((a) => a.help).map((a) => ({ term: a.name, help: a.help })),
+      ...options.map((o) => ({ term: o.flags, help: o.help })),
+    ];
+    return (
+      <details id={`cli-${name}`}>
+        <summary>
+          <code>rsd {name}</code>
+          <span class="quiet">{about}</span>
+        </summary>
+        <pre tabindex="0"><code>{usage}</code></pre>
+        {rows.length > 0 && (
+          <dl>
+            {rows.map(({ term, help }) => (
+              <div>
+                <dt><code>{term}</code></dt>
+                <dd>{parts(help).map(({ part, code }) => (code ? <code>{part}</code> : part))}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </details>
+    );
+  })
+}
+
+<style>
+  details {
+    border-block-end: 1px solid var(--color-rule);
+  }
+
+  details + details {
+    margin-block-start: 0;
+  }
+
+  summary {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0 var(--space-md);
+    padding-block: var(--space-sm);
+    padding-inline-end: var(--space-xl);
+    cursor: pointer;
+  }
+
+  summary::after {
+    content: '+' / '';
+    position: absolute;
+    inset-block-start: var(--space-sm);
+    inset-inline-end: var(--space-2xs);
+    font-weight: 600;
+  }
+
+  details[open] summary::after {
+    content: '−' / '';
+  }
+
+  summary:hover code {
+    text-decoration: underline;
+    text-underline-offset: 0.3em;
+  }
+
+  summary code {
+    font-weight: 600;
+  }
+
+  dl {
+    display: grid;
+    gap: var(--space-sm);
+    padding-block: var(--space-md);
+    font-size: var(--text-sm);
+  }
+
+  dl div {
+    display: grid;
+    gap: 0 var(--space-md);
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  @media (min-width: 40rem) {
+    summary {
+      grid-template-columns: 9rem minmax(0, 1fr);
+      align-items: baseline;
+    }
+
+    dl div {
+      grid-template-columns: 16rem minmax(0, 1fr);
+    }
+  }
+</style>

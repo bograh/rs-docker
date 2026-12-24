@@ -1,0 +1,291 @@
+---
+import BarPair from '../components/BarPair.astro';
+import Command from '../components/Command.astro';
+import StartupRace from '../components/StartupRace.astro';
+import Base from '../layouts/Base.astro';
+import { benchmarks, formatValue, metric } from '../lib/format';
+import { INSTALL, sessionStep } from '../lib/site';
+
+const { meta } = benchmarks;
+const nginx = metric('pull-nginx');
+
+const steps = [
+  { say: 'Start nginx in the background and publish a port.', ...sessionStep('rsd run -d') },
+  { say: 'It answers on the host straight away.', ...sessionStep('curl') },
+  { say: 'See what is running.', ...sessionStep('rsd ps') },
+  { say: 'Run a command inside it.', ...sessionStep('rsd exec') },
+  { say: 'Stop and remove it.', ...sessionStep('rsd rm') },
+];
+
+const parts = [
+  { name: 'rsd', text: 'The command you type. It talks to the daemon over a Unix socket.' },
+  { name: 'rsdd', text: 'The daemon. It pulls images, mounts filesystems and sets up networking.' },
+  { name: 'rsd-shim', text: 'One small process per container. It launches the container, keeps its logs and records how it exited.' },
+  { name: 'Your process', text: 'Runs with its own processes, filesystem, hostname and network, under the limits you set.' },
+];
+
+const missing = [
+  { name: 'Production hardening', text: 'There is no seccomp filter and no user namespace remapping yet. Don’t run images you don’t trust.' },
+  { name: 'Rootless mode', text: 'The daemon runs as root, and anyone who can use its socket effectively has root too.' },
+  { name: 'Other systems', text: 'Linux only, with kernel 5.12 or newer and cgroup v2. WSL2 works.' },
+  { name: 'Compose, volumes and custom networks', text: 'You get bind mounts, published ports and one shared bridge network.' },
+];
+---
+
+<Base
+  title="rsd: a small, fast container engine for Linux"
+  description="rsd is a container engine for Linux, written in Rust. It runs Docker images, starts them sooner than Docker and uses far less memory."
+>
+  <section class="wrap hero">
+    <h1>Containers without the wait</h1>
+    <p class="lede">
+      rsd is a container engine for Linux, written in Rust. It runs the images you already use from Docker Hub, starts
+      them sooner than Docker and keeps far less in memory.
+    </p>
+    <p class="actions">
+      <a class="button" href="#install">Install rsd</a>
+      <a href="/docs">Read the docs</a>
+    </p>
+    <StartupRace />
+  </section>
+
+  <section class="wrap memory">
+    <div class="intro">
+      <h2>A daemon you can forget about</h2>
+      <p>
+        Docker’s engine runs two daemons and a Go process beside every container. rsd has one daemon and a much smaller
+        helper, so the engine leaves more memory for what you’re actually running.
+      </p>
+      <p class="small quiet">
+        Measured on one laptop ({meta.cpu}, WSL2) against Docker {meta.versions.docker}. The thin line on each bar runs
+        from the lowest to the highest round.
+      </p>
+    </div>
+    <div class="charts">
+      <BarPair metric={metric('idle-rss')} />
+      <BarPair metric={metric('container-rss')} />
+      <p>
+        rsd doesn’t win everything. Pulling <code>nginx</code> took {formatValue(nginx.rsd.median, nginx.unit)} with rsd
+        and {formatValue(nginx.docker.median, nginx.unit)} with Docker. <a href="/docs/benchmarks">See every result</a>
+      </p>
+    </div>
+  </section>
+
+  <section class="wrap session">
+    <h2>The commands you already know</h2>
+    <p>The everyday commands and flags match Docker’s. This is a real session, recorded during the benchmark run.</p>
+    <ol>
+      {
+        steps.map(({ say, command, output }) => (
+          <li>
+            <p>{say}</p>
+            <pre tabindex="0"><code><b>$ {command}</b>{`\n${output}`}</code></pre>
+          </li>
+        ))
+      }
+    </ol>
+  </section>
+
+  <section class="wrap how">
+    <h2>Containers outlive the daemon</h2>
+    <p>
+      Each container belongs to its own shim rather than to the daemon. You can restart <code>rsdd</code> while
+      your containers keep running, and it picks them up again when it comes back.
+    </p>
+    <ol>
+      {
+        parts.map(({ name, text }) => (
+          <li>
+            <h3>{name}</h3>
+            <p class="small">{text}</p>
+          </li>
+        ))
+      }
+    </ol>
+  </section>
+
+  <section class="wrap missing">
+    <div>
+      <h2>What it can’t do yet</h2>
+      <p>
+        rsd is young. It’s good for trying things out on your own machine, and not ready to replace Docker in production.
+      </p>
+      <p>
+        Next up are a terminal interface, building images from a Dockerfile, and a desktop app, in that order.
+      </p>
+    </div>
+    <dl>
+      {
+        missing.map(({ name, text }) => (
+          <div>
+            <dt>{name}</dt>
+            <dd>{text}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </section>
+
+  <section class="wrap install" id="install">
+    <h2>Install it from source</h2>
+    <p>
+      You need Rust 1.88 or newer, a C compiler and <code>sudo</code>. The script builds rsd, installs it to
+      <code>/usr/local/bin</code>, and starts the daemon as a systemd service.
+    </p>
+    <Command code={INSTALL} label="install commands" />
+    <p>Log out and back in, then try your first container:</p>
+    <Command code="rsd run --rm -it alpine sh" />
+    <p><a href="/docs#install">Install options, and how to uninstall</a></p>
+  </section>
+</Base>
+
+<style>
+  section {
+    padding-block-start: var(--space-3xl);
+  }
+
+  /* :where keeps these weaker than each section's own spacing. */
+  :where(section > p + *, section > h2 + *) {
+    margin-block-start: var(--space-md);
+  }
+
+  .hero {
+    display: grid;
+    gap: var(--space-lg);
+    padding-block-start: var(--space-xl);
+  }
+
+  h1 {
+    font-size: var(--text-display);
+    font-stretch: 118%;
+    line-height: 1.02;
+    letter-spacing: -0.035em;
+  }
+
+  .lede {
+    max-width: 54ch;
+    font-size: var(--text-lg);
+    line-height: 1.5;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-lg);
+  }
+
+  .hero :global(.race) {
+    margin-block-start: var(--space-xl);
+  }
+
+  .memory,
+  .missing {
+    display: grid;
+    gap: var(--space-xl) var(--space-2xl);
+  }
+
+  .intro,
+  .charts,
+  .missing > div {
+    display: grid;
+    align-content: start;
+    gap: var(--space-md);
+  }
+
+  .charts {
+    gap: var(--space-xl);
+  }
+
+  .session ol,
+  .how ol {
+    display: grid;
+    padding: 0;
+    list-style: none;
+  }
+
+  .session ol {
+    gap: var(--space-lg);
+    margin-block-start: var(--space-xl);
+  }
+
+  .session li {
+    display: grid;
+    gap: var(--space-xs);
+    max-width: none;
+    min-width: 0;
+  }
+
+  .session b {
+    font-weight: 700;
+  }
+
+  .how ol {
+    gap: var(--space-lg);
+    margin-block-start: var(--space-xl);
+  }
+
+  .how li {
+    max-width: none;
+    padding-block-start: var(--space-md);
+    border-block-start: 2px solid var(--color-ink);
+  }
+
+  .how h3 {
+    margin-block-end: var(--space-2xs);
+  }
+
+  dl {
+    display: grid;
+    gap: var(--space-lg);
+  }
+
+  dt {
+    font-weight: 650;
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  .install {
+    display: grid;
+    gap: var(--space-md);
+  }
+
+  .install > :global(*) {
+    margin-block-start: 0;
+  }
+
+  .install :global(.command) {
+    max-width: 44rem;
+  }
+
+  @media (min-width: 56rem) {
+    .memory {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    }
+
+    .missing {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 8fr);
+    }
+
+    .session li {
+      grid-template-columns: 15rem minmax(0, 1fr);
+      gap: var(--space-xl);
+    }
+
+    .session li > p {
+      padding-block-start: var(--space-md);
+    }
+
+    .how ol {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+    }
+
+    .how li {
+      padding-inline-end: var(--space-lg);
+    }
+  }
+</style>

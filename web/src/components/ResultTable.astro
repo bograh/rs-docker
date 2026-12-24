@@ -1,0 +1,61 @@
+---
+import { formatRatio, formatValue } from '../lib/format';
+import type { Metric, Series } from '../lib/types';
+
+interface Props {
+  metrics: Metric[];
+  caption: string;
+}
+
+const { metrics, caption } = Astro.props;
+const range = (s: Series, unit: string) => `${formatValue(s.min, unit)} to ${formatValue(s.max, unit)}`;
+const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker faster' : formatRatio(m));
+---
+
+<div class="scroll" tabindex="0" role="region" aria-label={caption}>
+  <table>
+    <caption class="small quiet">{caption}</caption>
+    <thead>
+      <tr>
+        <th scope="col">Measurement</th>
+        <th scope="col">rsd</th>
+        <th scope="col">Docker</th>
+        <th scope="col">rsd advantage</th>
+      </tr>
+    </thead>
+    <tbody>
+      {
+        metrics.map((m) => (
+          <tr>
+            <th scope="row">{m.label}</th>
+            {[m.rsd, m.docker].map((s) => (
+              <td>
+                {formatValue(s.median, m.unit)}
+                <span class="range quiet">{range(s, m.unit)}</span>
+              </td>
+            ))}
+            <td data-verdict={m.id}>{verdict(m) ?? 'Varies between runs'}</td>
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</div>
+
+<style>
+  table {
+    min-width: 36rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  caption {
+    padding-block-end: var(--space-xs);
+    text-align: start;
+  }
+
+  .range {
+    display: block;
+    font-size: var(--text-xs);
+    white-space: nowrap;
+  }
+</style>

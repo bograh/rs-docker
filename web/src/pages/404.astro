@@ -1,0 +1,22 @@
+---
+import Base from '../layouts/Base.astro';
+---
+
+<Base title="Page not found | rsd" description="This page doesn’t exist.">
+  <section class="wrap">
+    <h1>This page doesn’t exist</h1>
+    <p>The link may be old or mistyped. Try the <a href="/docs">docs</a> or go to the <a href="/">home page</a>.</p>
+  </section>
+</Base>
+
+<style>
+  section {
+    display: grid;
+    gap: var(--space-md);
+    padding-block: var(--space-3xl);
+  }
+
+  h1 {
+    font-size: var(--text-2xl);
+  }
+</style>

@@ -1,0 +1,61 @@
+---
+interface Props {
+  sections: { id: string; title: string }[];
+}
+
+const { sections } = Astro.props;
+---
+
+<nav class="wide" aria-label="On this page">
+  <ul>{sections.map(({ id, title }) => <li><a href={`#${id}`}>{title}</a></li>)}</ul>
+</nav>
+<details class="narrow">
+  <summary>On this page</summary>
+  <ul>{sections.map(({ id, title }) => <li><a href={`#${id}`}>{title}</a></li>)}</ul>
+</details>
+
+<style>
+  ul {
+    display: grid;
+    gap: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--text-sm);
+  }
+
+  a {
+    display: block;
+    padding-block: var(--space-2xs);
+    text-decoration: none;
+  }
+
+  a:hover {
+    text-decoration: underline;
+  }
+
+  .wide {
+    display: none;
+  }
+
+  summary {
+    padding-block: var(--space-xs);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  @media (min-width: 60rem) {
+    .wide {
+      display: block;
+      position: sticky;
+      top: var(--space-lg);
+      align-self: start;
+      max-height: calc(100vh - 2 * var(--space-lg));
+      overflow-y: auto;
+      padding-block-start: var(--space-md);
+    }
+
+    .narrow {
+      display: none;
+    }
+  }
+</style>

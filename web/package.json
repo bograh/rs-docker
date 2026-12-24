@@ -10,6 +10,7 @@
     "build": "astro check && astro build",
     "preview": "astro preview",
     "test": "vitest run",
+    "check": "npm run build && npm test",
     "data": "node scripts/build-benchmarks.mjs && node scripts/capture-cli.mjs"
   },
   "dependencies": {

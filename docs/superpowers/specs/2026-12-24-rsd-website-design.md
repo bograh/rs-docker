@@ -1,7 +1,7 @@
 # rsd Website: Design
 
 **Date:** 2026-12-24
-**Status:** Awaiting review
+**Status:** Built
 
 ## Goal
 
@@ -56,7 +56,7 @@ The new protocol uses several short rounds, alternates which engine goes first, 
 
 The subject is time and memory, so the page is built around measurement drawn to scale.
 
-- **Signature element, the startup race:** two bars that fill in real time, each taking its engine's measured p50. The viewer waits as long as Docker takes. There is a replay button. With reduced motion or no JavaScript, both bars are shown complete with their values.
+- **Signature element, the startup race:** two bars that fill in proportion to each engine's measured p50. It plays once, 10× slower and labelled as such, because at real speed it is over in under half a second. Buttons replay it at either speed. The headline itself carries no figures. With reduced motion or no JavaScript, both bars are shown complete with their values.
 - **Colour:** cool light grey ground, near-black green-grey ink, vermilion for rsd, neutral slate for Docker. Vermilion is reserved for rsd's data and the primary action. There is a dark theme through `prefers-color-scheme`.
 - **Type:** Archivo Variable for headings and text, using its width axis for headings. Martian Mono Variable for commands and figures. Both are self-hosted.
 - **Layout:** left-aligned, one strong column with a measurement rule. No card grids, gradients, badges or decorative icons.

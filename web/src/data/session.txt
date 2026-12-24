@@ -1,0 +1,34 @@
+$ rsd pull nginx
+Pulling from docker.io/library/nginx:latest
+ab565037da21: Pull complete
+147fd8b14fd0: Pull complete
+d91fe17b82dc: Pull complete
+95e67d9a68c4: Pull complete
+c87a3ba02c07: Pull complete
+5a65bce0453a: Pull complete
+220eb3f9e8fb: Pull complete
+Digest: sha256:144b24fd704def7924df78fac0fc838b95c576bdf332d36884b285eca2a010ad
+Status: Downloaded newer image for nginx
+
+$ rsd run -d --name web -p 8080:80 nginx
+f1f19853f47b58038c29d2e4e0a12d928eec6d6555c959d3d2aac1f904916648
+
+$ curl -sI localhost:8080 | head -3
+HTTP/1.1 200 OK
+Server: nginx/1.31.11
+Date: Thu, 24 Dec 2026 05:57:42 GMT
+
+$ rsd ps
+CONTAINER ID   IMAGE   COMMAND                  CREATED        STATUS        PORTS                  NAMES
+f1f19853f47b   nginx   "/docker-entrypoint.…"   1 second ago   Up 1 second   0.0.0.0:8080->80/tcp   web
+
+$ rsd exec web nginx -v
+nginx version: nginx/1.31.11
+
+$ rsd logs --tail 2 web
+2026/12/24 05:57:41 [notice] 1#1: start worker process 31
+172.29.0.1 - - [24/Dec/2026:05:57:42 +0000] "HEAD / HTTP/1.1" 200 0 "-" "curl/8.5.0" "-"
+
+$ rsd rm -f web
+web
+

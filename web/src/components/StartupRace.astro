@@ -1,0 +1,184 @@
+---
+import { formatValue, metric } from '../lib/format';
+
+const { rsd, docker, unit } = metric('start-bridge-p50');
+const step = 100;
+const end = Math.ceil(docker.median / step) * step;
+const ticks = Array.from({ length: end / step + 1 }, (_, i) => i * step);
+const lanes = [
+  { name: 'rsd', kind: 'rsd', ms: rsd.median },
+  { name: 'Docker', kind: 'docker', ms: docker.median },
+];
+---
+
+<figure class="race" data-race>
+  <figcaption>
+    <strong>Time to run <code>true</code> in an Alpine container and clean up</strong>
+    <span class="quiet small">
+      Median of 5 rounds, 30 runs each, with bridge networking. <a href="/docs/benchmarks">How it was measured</a>
+    </span>
+  </figcaption>
+
+  <div class="plot">
+    {
+      lanes.map(({ name, kind, ms }) => (
+        <div class="lane">
+          <span class="name">{name}</span>
+          <span class="track">
+            <span class:list={['bar', kind]} data-ms={ms} style={`--v:${ms / end}`} />
+            <span class="value" style={`--v:${ms / end}`}>
+              {formatValue(ms, unit)}
+            </span>
+          </span>
+        </div>
+      ))
+    }
+    <div class="axis small quiet" aria-hidden="true">
+      {ticks.map((t) => <span style={`--v:${t / end}`}>{t === end ? `${t} ms` : t}</span>)}
+    </div>
+  </div>
+
+  <div class="controls" data-controls hidden>
+    <button type="button" data-slowdown="10">Play 10× slower</button>
+    <button type="button" data-slowdown="1">Play at real speed</button>
+  </div>
+</figure>
+
+<style>
+  .race {
+    display: grid;
+    gap: var(--space-lg);
+  }
+
+  figcaption {
+    display: grid;
+    gap: var(--space-2xs);
+  }
+
+  .plot {
+    display: grid;
+    gap: var(--space-sm);
+  }
+
+  .lane {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    align-items: center;
+  }
+
+  .name {
+    font-weight: 600;
+  }
+
+  .track {
+    position: relative;
+    height: clamp(3rem, 7vw, 4.5rem);
+    border-inline-start: 1px solid var(--color-ink-2);
+  }
+
+  .bar {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    width: calc(var(--v) * 100%);
+    transform-origin: left;
+  }
+
+  .bar.rsd {
+    background: var(--color-accent);
+  }
+
+  .bar.docker {
+    background: var(--color-docker);
+  }
+
+  .value {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: calc(var(--v) * 100% + var(--space-sm));
+    translate: 0 -50%;
+    font-family: var(--font-mono);
+    font-stretch: 87%;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* Docker's bar nearly fills the track, so its value sits inside the end of the bar. */
+  .lane:nth-child(2) .value {
+    inset-inline: auto calc((1 - var(--v)) * 100% + var(--space-sm));
+    color: var(--color-docker-ink);
+  }
+
+  .axis {
+    position: relative;
+    height: 1.5rem;
+    margin-inline-start: 4.5rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .axis span {
+    position: absolute;
+    inset-inline-start: calc(var(--v) * 100%);
+    translate: -50% 0;
+    white-space: nowrap;
+  }
+
+  .axis span:first-child {
+    translate: 0 0;
+  }
+
+  .axis span:last-child {
+    translate: -100% 0;
+  }
+
+  @media (max-width: 40rem) {
+    .axis span:nth-child(even) {
+      display: none;
+    }
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    margin-inline-start: 4.5rem;
+  }
+
+  .controls[hidden] {
+    display: none;
+  }
+</style>
+
+<script>
+  const race = document.querySelector<HTMLElement>('[data-race]');
+  const controls = race?.querySelector<HTMLElement>('[data-controls]');
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (race && controls && !calm) {
+    const play = (slowdown: number) => {
+      for (const bar of race.querySelectorAll<HTMLElement>('[data-ms]')) {
+        const duration = Number(bar.dataset.ms) * slowdown;
+        bar.getAnimations().forEach((a) => a.cancel());
+        bar.animate({ transform: ['scaleX(0)', 'scaleX(1)'] }, { duration, easing: 'linear' });
+        const value = bar.nextElementSibling;
+        value?.getAnimations().forEach((a) => a.cancel());
+        value?.animate({ opacity: [0, 0], offset: [0, 1] }, { duration });
+      }
+    };
+    controls.hidden = false;
+    controls.addEventListener('click', (event) => {
+      const button = (event.target as Element).closest<HTMLElement>('[data-slowdown]');
+      if (button) play(Number(button.dataset.slowdown));
+    });
+    // Once, when it first comes into view. Slowed down, because at real speed it is over in a blink.
+    const seen = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry?.isIntersecting) return;
+        seen.disconnect();
+        play(10);
+      },
+      { threshold: 0.6 },
+    );
+    seen.observe(race);
+  }
+</script>
