@@ -158,7 +158,13 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
     let containers_dir = config.containers_dir();
     let containers = ContainerStore::load(&containers_dir)
         .map_err(|e| format!("loading containers from {}: {e}", containers_dir.display()))?;
-    let network = Arc::new(BridgeNetwork::new(config.net.clone()));
+    // Probes nft and netlink, which block.
+    let net_config = config.net.clone();
+    let network = Arc::new(
+        tokio::task::spawn_blocking(move || BridgeNetwork::new(net_config))
+            .await
+            .map_err(|e| format!("network setup: {e}"))?,
+    );
     let daemon = Daemon::new(config, store, client, containers, network);
     // Before serving: reattach to live shims, record exits that happened while we were down.
     lifecycle::recover(&daemon).await;
