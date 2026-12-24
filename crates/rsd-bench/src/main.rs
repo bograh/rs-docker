@@ -1,0 +1,169 @@
+//! `rsd-bench`: compare rsd with Docker by driving both CLIs.
+// Parts of the measurement API have no caller until the scenarios are registered.
+#![allow(dead_code)]
+
+mod cmd;
+mod engine;
+mod procfs;
+mod report;
+mod scenarios;
+mod stats;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, ValueEnum};
+
+use crate::cmd::{BenchError, DEFAULT_TIMEOUT};
+use crate::engine::{Engine, EngineKind};
+use crate::scenarios::Opts;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Selection {
+    All,
+    Run,
+    Idle,
+    PerContainer,
+    Pull,
+    Disk,
+    Logs,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "rsd-bench", version, about = "Benchmark rsd against Docker")]
+struct Cli {
+    /// Engines to measure.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "rsd,docker")]
+    engines: Vec<EngineKind>,
+    /// Scenarios to run.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "all")]
+    scenarios: Vec<Selection>,
+    /// Timed runs of the latency scenario.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+    runs: u32,
+    /// Containers started by the per-container scenario.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+    containers: u32,
+    /// Image the containers run.
+    #[arg(long, default_value = "alpine:latest")]
+    image: String,
+    /// Images for the pull and disk scenarios.
+    #[arg(long, value_delimiter = ',', default_value = "nginx:latest,python:3-slim")]
+    pull_images: Vec<String>,
+    /// Path of the rsd CLI (default: `rsd` on PATH).
+    #[arg(long)]
+    rsd_cli: Option<PathBuf>,
+    /// Path of the docker CLI (default: `docker` on PATH).
+    #[arg(long)]
+    docker_cli: Option<PathBuf>,
+    /// rsdd socket, passed to rsd as RSD_HOST.
+    #[arg(long)]
+    rsd_host: Option<String>,
+    /// Also write the result rows to this file as JSON.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns `false` if any scenario failed; its cells are then `n/a`.
+fn run(cli: Cli) -> Result<bool, BenchError> {
+    let mut columns: Vec<&'static str> = Vec::new();
+    let mut engines = Vec::new();
+    for &kind in &cli.engines {
+        if columns.contains(&kind.name()) {
+            continue;
+        }
+        columns.push(kind.name());
+        let cli_override = match kind {
+            EngineKind::Rsd => cli.rsd_cli.clone(),
+            EngineKind::Docker => cli.docker_cli.clone(),
+        };
+        match Engine::detect(kind, cli_override, cli.rsd_host.clone()) {
+            Ok(engine) => engines.push(engine),
+            Err(e) => eprintln!("warning: {} is unavailable: {e}", kind.name()),
+        }
+    }
+    if engines.is_empty() {
+        return Err(BenchError::NotFound("no usable engine".to_owned()));
+    }
+
+    let opts = Opts { runs: cli.runs, containers: cli.containers, image: cli.image, pull_images: cli.pull_images };
+    let mut rows = Vec::new();
+    let mut ok = true;
+    for scenario in scenarios::all() {
+        if !selected(&cli.scenarios, scenario.name()) {
+            continue;
+        }
+        for engine in &engines {
+            eprintln!("running {} on {}", scenario.name(), engine.name());
+            match scenario.run(engine, &opts) {
+                Ok(measurements) => report::merge(&mut rows, scenario.name(), engine.name(), measurements),
+                Err(e) => {
+                    eprintln!("warning: {} on {} failed: {e}", scenario.name(), engine.name());
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    print!("{}", host_info(&engines));
+    print!("{}", report::markdown(&rows, &columns));
+    if let Some(path) = &cli.json {
+        let context = format!("writing {}", path.display());
+        let json = serde_json::to_vec_pretty(&rows).map_err(|e| BenchError::Parse(e.to_string()))?;
+        fs::write(path, json).map_err(|source| BenchError::Io { context, source })?;
+    }
+    Ok(ok)
+}
+
+fn selected(selections: &[Selection], name: &str) -> bool {
+    selections.iter().any(|s| *s == Selection::All || s.to_possible_value().is_some_and(|v| v.get_name() == name))
+}
+
+/// Kernel, CPU and engine versions, as Markdown.
+fn host_info(engines: &[Engine]) -> String {
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu = cpuinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("model name")?.split_once(':'))
+        .map_or("unknown", |(_, model)| model.trim());
+    let mut out = format!("- Kernel: {}\n- CPU: {cpu}\n\n", kernel.trim());
+    for engine in engines {
+        let version = match engine.cmd(&["version"], DEFAULT_TIMEOUT) {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).trim_end().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        out.push_str(&format!("{} version:\n\n```\n{version}\n```\n\n", engine.name()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn cli_parses_and_selects_scenarios() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["rsd-bench", "--scenarios", "run,per-container"]).unwrap();
+        assert!(selected(&cli.scenarios, "per-container"));
+        assert!(!selected(&cli.scenarios, "logs"));
+        assert!(selected(&[Selection::All], "logs"));
+        assert_eq!(cli.engines, [EngineKind::Rsd, EngineKind::Docker]);
+        assert!(Cli::try_parse_from(["rsd-bench", "--runs", "0"]).is_err());
+    }
+}
