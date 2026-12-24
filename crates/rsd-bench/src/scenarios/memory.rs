@@ -49,6 +49,8 @@ impl Scenario for PerContainer {
         let engine_names = [daemon, shim].concat();
         // Shims of containers that are not ours must not count towards the mean.
         let old_shims: HashSet<u32> = procfs::pids_by_comm(shim).into_iter().collect();
+        // Let shims of earlier scenarios finish exiting so they don't count in the baseline.
+        thread::sleep(SETTLE);
         let before = procfs::total_rss_kib(&engine_names);
 
         let mut guard = ContainerGuard::new(engine);

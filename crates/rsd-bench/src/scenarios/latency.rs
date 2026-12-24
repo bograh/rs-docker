@@ -10,7 +10,9 @@ use crate::stats::Summary;
 const WARMUP_RUNS: u32 = 5;
 
 /// Network variants, measured apart so that the cost of bridge setup shows.
-const VARIANTS: [(&str, &[&str]); 2] = [("default net", &[]), ("no net", &["--network", "none"])];
+/// Bridge is named explicitly: rsdd falls back to `none` when bridge networking is
+/// unavailable, which would silently compare no-network rsd with bridged Docker.
+const VARIANTS: [(&str, &[&str]); 2] = [("bridge net", &["--network", "bridge"]), ("no net", &["--network", "none"])];
 
 pub struct Run;
 
@@ -66,9 +68,9 @@ mod tests {
         assert_eq!(
             metrics,
             [
-                "run --rm true (default net) p50",
-                "run --rm true (default net) p95",
-                "run --rm true (default net) mean",
+                "run --rm true (bridge net) p50",
+                "run --rm true (bridge net) p95",
+                "run --rm true (bridge net) mean",
                 "run --rm true (no net) p50",
                 "run --rm true (no net) p95",
                 "run --rm true (no net) mean",
