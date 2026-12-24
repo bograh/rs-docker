@@ -1,0 +1,450 @@
+{
+  "meta": {
+    "runId": "2026-12-24",
+    "date": "2026-12-24",
+    "cpu": "Intel Core i7-10510U",
+    "threads": 8,
+    "memoryGiB": 15.5,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Ubuntu 24.04.3 LTS on WSL2",
+    "versions": {
+      "rsd": "0.1.0",
+      "docker": "29.1.3",
+      "containerd": "2.2.1",
+      "runc": "1.3.4"
+    },
+    "commit": "6bc3e80",
+    "dockerOtherContainers": 0
+  },
+  "conditions": [
+    {
+      "kind": "memory",
+      "round": 1,
+      "order": "rsd,docker",
+      "cpuIdlePct": 91,
+      "load1": 3.77,
+      "startedAt": "2026-12-24T05:46:40Z"
+    },
+    {
+      "kind": "memory",
+      "round": 2,
+      "order": "docker,rsd",
+      "cpuIdlePct": 93,
+      "load1": 3.99,
+      "startedAt": "2026-12-24T05:47:28Z"
+    },
+    {
+      "kind": "memory",
+      "round": 3,
+      "order": "rsd,docker",
+      "cpuIdlePct": 96,
+      "load1": 3.06,
+      "startedAt": "2026-12-24T05:48:11Z"
+    },
+    {
+      "kind": "latency",
+      "round": 1,
+      "order": "rsd,docker",
+      "cpuIdlePct": 99,
+      "load1": 4.78,
+      "startedAt": "2026-12-24T05:48:59Z"
+    },
+    {
+      "kind": "latency",
+      "round": 2,
+      "order": "docker,rsd",
+      "cpuIdlePct": 99,
+      "load1": 3.89,
+      "startedAt": "2026-12-24T05:49:52Z"
+    },
+    {
+      "kind": "latency",
+      "round": 3,
+      "order": "rsd,docker",
+      "cpuIdlePct": 96,
+      "load1": 3.17,
+      "startedAt": "2026-12-24T05:51:10Z"
+    },
+    {
+      "kind": "latency",
+      "round": 4,
+      "order": "docker,rsd",
+      "cpuIdlePct": 98,
+      "load1": 2.8,
+      "startedAt": "2026-12-24T05:52:00Z"
+    },
+    {
+      "kind": "latency",
+      "round": 5,
+      "order": "rsd,docker",
+      "cpuIdlePct": 99,
+      "load1": 3.35,
+      "startedAt": "2026-12-24T05:52:52Z"
+    },
+    {
+      "kind": "pull",
+      "round": 1,
+      "order": "rsd,docker",
+      "cpuIdlePct": 93,
+      "load1": 3.03,
+      "startedAt": "2026-12-24T05:54:01Z"
+    },
+    {
+      "kind": "pull",
+      "round": 2,
+      "order": "docker,rsd",
+      "cpuIdlePct": 98,
+      "load1": 2.95,
+      "startedAt": "2026-12-24T05:56:04Z"
+    },
+    {
+      "kind": "pull",
+      "round": 3,
+      "order": "rsd,docker",
+      "cpuIdlePct": 93,
+      "load1": 1.31,
+      "startedAt": "2026-12-24T05:57:11Z"
+    }
+  ],
+  "metrics": [
+    {
+      "id": "start-bridge-p50",
+      "unit": "ms",
+      "group": "startup",
+      "label": "Bridge network, median",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 112.153048,
+        "min": 102.687185,
+        "max": 128.906506,
+        "rounds": [
+          112.153048,
+          128.906506,
+          115.75390100000001,
+          102.687185,
+          111.582428
+        ]
+      },
+      "docker": {
+        "median": 365.58452600000004,
+        "min": 350.135519,
+        "max": 403.623582,
+        "rounds": [
+          350.135519,
+          387.170054,
+          365.58452600000004,
+          353.65089700000004,
+          403.623582
+        ]
+      },
+      "ratio": 3.2596931828370823,
+      "stable": true
+    },
+    {
+      "id": "start-bridge-p95",
+      "unit": "ms",
+      "group": "startup",
+      "label": "Bridge network, 95th percentile",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 140.14637499999998,
+        "min": 132.677717,
+        "max": 205.810642,
+        "rounds": [
+          136.094417,
+          205.810642,
+          140.14637499999998,
+          141.17581,
+          132.677717
+        ]
+      },
+      "docker": {
+        "median": 529.048276,
+        "min": 404.0634,
+        "max": 546.249825,
+        "rounds": [
+          404.0634,
+          536.1285489999999,
+          529.048276,
+          410.341252,
+          546.249825
+        ]
+      },
+      "ratio": 3.774969391823371,
+      "stable": false
+    },
+    {
+      "id": "start-none-p50",
+      "unit": "ms",
+      "group": "startup",
+      "label": "No network, median",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 53.348490999999996,
+        "min": 49.848616,
+        "max": 61.488142,
+        "rounds": [
+          52.020489000000005,
+          61.488142,
+          49.848616,
+          53.348490999999996,
+          56.070267
+        ]
+      },
+      "docker": {
+        "median": 276.098942,
+        "min": 273.327745,
+        "max": 282.507348,
+        "rounds": [
+          273.327745,
+          275.771715,
+          282.507348,
+          282.285185,
+          276.098942
+        ]
+      },
+      "ratio": 5.175384285939785,
+      "stable": true
+    },
+    {
+      "id": "start-none-p95",
+      "unit": "ms",
+      "group": "startup",
+      "label": "No network, 95th percentile",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 78.60331500000001,
+        "min": 71.10656999999999,
+        "max": 81.93583100000001,
+        "rounds": [
+          79.195242,
+          81.93583100000001,
+          73.995707,
+          71.10656999999999,
+          78.60331500000001
+        ]
+      },
+      "docker": {
+        "median": 336.978736,
+        "min": 294.82876200000004,
+        "max": 510.63916099999994,
+        "rounds": [
+          294.82876200000004,
+          336.978736,
+          372.610673,
+          510.63916099999994,
+          320.748325
+        ]
+      },
+      "ratio": 4.287080462191702,
+      "stable": false
+    },
+    {
+      "id": "idle-rss",
+      "unit": "MiB",
+      "group": "memory",
+      "label": "Daemon, idle",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 10.00390625,
+        "min": 9.34375,
+        "max": 10.23828125,
+        "rounds": [
+          9.34375,
+          10.00390625,
+          10.23828125
+        ]
+      },
+      "docker": {
+        "median": 174.76953125,
+        "min": 159.39453125,
+        "max": 178.16015625,
+        "rounds": [
+          159.39453125,
+          174.76953125,
+          178.16015625
+        ]
+      },
+      "ratio": 17.470128855915657,
+      "stable": true
+    },
+    {
+      "id": "container-rss",
+      "unit": "KiB",
+      "group": "memory",
+      "label": "Engine, per running container",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 1312.8,
+        "min": 1306.48,
+        "max": 1330.96,
+        "rounds": [
+          1330.96,
+          1312.8,
+          1306.48
+        ]
+      },
+      "docker": {
+        "median": 11472.24,
+        "min": 11436,
+        "max": 11528.88,
+        "rounds": [
+          11472.24,
+          11528.88,
+          11436
+        ]
+      },
+      "ratio": 8.738756855575868,
+      "stable": true
+    },
+    {
+      "id": "shim-rss",
+      "unit": "KiB",
+      "group": "memory",
+      "label": "Of which: shim process",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 1308.48,
+        "min": 1306,
+        "max": 1317.52,
+        "rounds": [
+          1317.52,
+          1308.48,
+          1306
+        ]
+      },
+      "docker": {
+        "median": 10923.76,
+        "min": 10908.72,
+        "max": 10927.52,
+        "rounds": [
+          10908.72,
+          10923.76,
+          10927.52
+        ]
+      },
+      "ratio": 8.348434825140622,
+      "stable": true
+    },
+    {
+      "id": "remove-50",
+      "unit": "s",
+      "group": "startup",
+      "label": "Remove 50 running containers",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 3.424161422,
+        "min": 3.117235444,
+        "max": 3.453957612,
+        "rounds": [
+          3.424161422,
+          3.453957612,
+          3.117235444
+        ]
+      },
+      "docker": {
+        "median": 4.467729564,
+        "min": 4.202701843,
+        "max": 4.529105281,
+        "rounds": [
+          4.467729564,
+          4.529105281,
+          4.202701843
+        ]
+      },
+      "ratio": 1.3047660473291787,
+      "stable": true
+    },
+    {
+      "id": "logs-read",
+      "unit": "MiB/s",
+      "group": "logs",
+      "label": "Read 64 MiB of logs",
+      "lowerIsBetter": false,
+      "rsd": {
+        "median": 158.3375169869424,
+        "min": 83.30752503039582,
+        "max": 167.04629771417245,
+        "rounds": [
+          167.04629771417245,
+          83.30752503039582,
+          158.3375169869424,
+          155.89512850984727,
+          161.69664519441486
+        ]
+      },
+      "docker": {
+        "median": 65.8532848467178,
+        "min": 56.018253409401225,
+        "max": 68.2754681411188,
+        "rounds": [
+          68.2754681411188,
+          65.8532848467178,
+          62.4196845504206,
+          67.28069391289334,
+          56.018253409401225
+        ]
+      },
+      "ratio": 2.404398161086328,
+      "stable": false
+    },
+    {
+      "id": "pull-nginx",
+      "unit": "s",
+      "group": "pull",
+      "label": "nginx:latest",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 20.745246641,
+        "min": 18.906899546,
+        "max": 21.666798315,
+        "rounds": [
+          21.666798315,
+          20.745246641,
+          18.906899546
+        ]
+      },
+      "docker": {
+        "median": 17.39814635,
+        "min": 14.854546402,
+        "max": 17.805546966,
+        "rounds": [
+          14.854546402,
+          17.805546966,
+          17.39814635
+        ]
+      },
+      "ratio": 0.8386570018220494,
+      "stable": true
+    },
+    {
+      "id": "pull-python",
+      "unit": "s",
+      "group": "pull",
+      "label": "python:3-slim",
+      "lowerIsBetter": true,
+      "rsd": {
+        "median": 5.742884991,
+        "min": 4.914238541,
+        "max": 7.870301326,
+        "rounds": [
+          7.870301326,
+          4.914238541,
+          5.742884991
+        ]
+      },
+      "docker": {
+        "median": 9.243412118,
+        "min": 8.361928954,
+        "max": 11.540856898,
+        "rounds": [
+          11.540856898,
+          8.361928954,
+          9.243412118
+        ]
+      },
+      "ratio": 1.609541568825751,
+      "stable": false
+    }
+  ]
+}

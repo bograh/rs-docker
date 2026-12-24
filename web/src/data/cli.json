@@ -1,0 +1,419 @@
+[
+  {
+    "name": "pull",
+    "about": "Pull an image from a registry",
+    "usage": "rsd pull <IMAGE>",
+    "args": [
+      {
+        "name": "<IMAGE>",
+        "help": ""
+      }
+    ],
+    "options": []
+  },
+  {
+    "name": "images",
+    "about": "List images",
+    "usage": "rsd images [OPTIONS]",
+    "args": [],
+    "options": [
+      {
+        "flags": "-q, --quiet",
+        "help": "Only show image IDs"
+      },
+      {
+        "flags": "--format <FORMAT>",
+        "help": "[possible values: json]"
+      }
+    ]
+  },
+  {
+    "name": "rmi",
+    "about": "Remove images",
+    "usage": "rsd rmi [OPTIONS] <IMAGES>...",
+    "args": [
+      {
+        "name": "<IMAGES>...",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-f, --force",
+        "help": "Remove the image even if stopped containers use it"
+      }
+    ]
+  },
+  {
+    "name": "create",
+    "about": "Create a container without starting it",
+    "usage": "rsd create [OPTIONS] <IMAGE> [CMD]...",
+    "args": [
+      {
+        "name": "<IMAGE>",
+        "help": ""
+      },
+      {
+        "name": "[CMD]...",
+        "help": "Command and arguments"
+      }
+    ],
+    "options": [
+      {
+        "flags": "-e, --env <ENV>",
+        "help": "Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell)"
+      },
+      {
+        "flags": "-v, --volume <VOLUME>",
+        "help": "Bind mount a host path (`host:container[:ro|:rw]`)"
+      },
+      {
+        "flags": "--name <NAME>",
+        "help": "Container name"
+      },
+      {
+        "flags": "--entrypoint <ENTRYPOINT>",
+        "help": "Override the image entrypoint (`\"\"` clears it)"
+      },
+      {
+        "flags": "-w, --workdir <WORKDIR>",
+        "help": "Working directory inside the container"
+      },
+      {
+        "flags": "-u, --user <USER>",
+        "help": "User (`name`, `uid` or `uid:gid`)"
+      },
+      {
+        "flags": "-m, --memory <MEMORY>",
+        "help": "Memory limit (`512m`, `1g`, …)"
+      },
+      {
+        "flags": "--cpus <CPUS>",
+        "help": "Number of CPUs"
+      },
+      {
+        "flags": "--pids-limit <PIDS_LIMIT>",
+        "help": "Maximum number of processes"
+      },
+      {
+        "flags": "--network <NETWORK>",
+        "help": "Network mode: bridge (default when available), host, none [possible values: none, host, bridge]"
+      },
+      {
+        "flags": "-p, --publish <PUBLISH>",
+        "help": "Publish a port (`[hostip:]hostport:containerport[/tcp|udp]`), repeatable"
+      },
+      {
+        "flags": "-h, --hostname <HOSTNAME>",
+        "help": "Container hostname"
+      },
+      {
+        "flags": "--rm",
+        "help": "Remove the container when it exits"
+      },
+      {
+        "flags": "-i, --interactive",
+        "help": "Keep stdin open"
+      },
+      {
+        "flags": "-t, --tty",
+        "help": "Allocate a pseudo-terminal"
+      }
+    ]
+  },
+  {
+    "name": "run",
+    "about": "Create and start a container, streaming its output",
+    "usage": "rsd run [OPTIONS] <IMAGE> [CMD]...",
+    "args": [
+      {
+        "name": "<IMAGE>",
+        "help": ""
+      },
+      {
+        "name": "[CMD]...",
+        "help": "Command and arguments"
+      }
+    ],
+    "options": [
+      {
+        "flags": "-d, --detach",
+        "help": "Run in the background and print the container ID"
+      },
+      {
+        "flags": "-e, --env <ENV>",
+        "help": "Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell)"
+      },
+      {
+        "flags": "-v, --volume <VOLUME>",
+        "help": "Bind mount a host path (`host:container[:ro|:rw]`)"
+      },
+      {
+        "flags": "--name <NAME>",
+        "help": "Container name"
+      },
+      {
+        "flags": "--entrypoint <ENTRYPOINT>",
+        "help": "Override the image entrypoint (`\"\"` clears it)"
+      },
+      {
+        "flags": "-w, --workdir <WORKDIR>",
+        "help": "Working directory inside the container"
+      },
+      {
+        "flags": "-u, --user <USER>",
+        "help": "User (`name`, `uid` or `uid:gid`)"
+      },
+      {
+        "flags": "-m, --memory <MEMORY>",
+        "help": "Memory limit (`512m`, `1g`, …)"
+      },
+      {
+        "flags": "--cpus <CPUS>",
+        "help": "Number of CPUs"
+      },
+      {
+        "flags": "--pids-limit <PIDS_LIMIT>",
+        "help": "Maximum number of processes"
+      },
+      {
+        "flags": "--network <NETWORK>",
+        "help": "Network mode: bridge (default when available), host, none [possible values: none, host, bridge]"
+      },
+      {
+        "flags": "-p, --publish <PUBLISH>",
+        "help": "Publish a port (`[hostip:]hostport:containerport[/tcp|udp]`), repeatable"
+      },
+      {
+        "flags": "-h, --hostname <HOSTNAME>",
+        "help": "Container hostname"
+      },
+      {
+        "flags": "--rm",
+        "help": "Remove the container when it exits"
+      },
+      {
+        "flags": "-i, --interactive",
+        "help": "Keep stdin open"
+      },
+      {
+        "flags": "-t, --tty",
+        "help": "Allocate a pseudo-terminal"
+      }
+    ]
+  },
+  {
+    "name": "exec",
+    "about": "Run a command in a running container",
+    "usage": "rsd exec [OPTIONS] <CONTAINER> <CMD>...",
+    "args": [
+      {
+        "name": "<CONTAINER>",
+        "help": ""
+      },
+      {
+        "name": "<CMD>...",
+        "help": "Command and arguments"
+      }
+    ],
+    "options": [
+      {
+        "flags": "-i, --interactive",
+        "help": "Keep stdin open"
+      },
+      {
+        "flags": "-t, --tty",
+        "help": "Allocate a pseudo-terminal"
+      },
+      {
+        "flags": "-d, --detach",
+        "help": "Run in the background"
+      },
+      {
+        "flags": "-e, --env <ENV>",
+        "help": "Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell)"
+      },
+      {
+        "flags": "-w, --workdir <WORKDIR>",
+        "help": "Working directory inside the container"
+      },
+      {
+        "flags": "-u, --user <USER>",
+        "help": "User (`name`, `uid` or `uid:gid`)"
+      }
+    ]
+  },
+  {
+    "name": "start",
+    "about": "Start containers",
+    "usage": "rsd start <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": []
+  },
+  {
+    "name": "stop",
+    "about": "Stop containers (SIGTERM, then SIGKILL after the timeout)",
+    "usage": "rsd stop [OPTIONS] <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-t, --time <TIME>",
+        "help": "Seconds to wait before killing"
+      }
+    ]
+  },
+  {
+    "name": "restart",
+    "about": "Restart containers",
+    "usage": "rsd restart [OPTIONS] <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-t, --time <TIME>",
+        "help": "Seconds to wait before killing"
+      }
+    ]
+  },
+  {
+    "name": "kill",
+    "about": "Send a signal to containers",
+    "usage": "rsd kill [OPTIONS] <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-s, --signal <SIGNAL>",
+        "help": "Signal name or number (default KILL)"
+      }
+    ]
+  },
+  {
+    "name": "rm",
+    "about": "Remove containers",
+    "usage": "rsd rm [OPTIONS] <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-f, --force",
+        "help": "Kill and remove running containers"
+      }
+    ]
+  },
+  {
+    "name": "ps",
+    "about": "List containers",
+    "usage": "rsd ps [OPTIONS]",
+    "args": [],
+    "options": [
+      {
+        "flags": "-a, --all",
+        "help": "Show all containers, not only running ones"
+      },
+      {
+        "flags": "-q, --quiet",
+        "help": "Only show container IDs"
+      },
+      {
+        "flags": "--format <FORMAT>",
+        "help": "[possible values: json]"
+      }
+    ]
+  },
+  {
+    "name": "logs",
+    "about": "Show a container's output",
+    "usage": "rsd logs [OPTIONS] <CONTAINER>",
+    "args": [
+      {
+        "name": "<CONTAINER>",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "-f, --follow",
+        "help": "Follow the output until the container exits"
+      },
+      {
+        "flags": "--tail <TAIL>",
+        "help": "Number of lines from the end to show (or `all`)"
+      },
+      {
+        "flags": "-t, --timestamps",
+        "help": "Prefix each line with its timestamp"
+      }
+    ]
+  },
+  {
+    "name": "inspect",
+    "about": "Show low-level information on containers or images, as a JSON array",
+    "usage": "rsd inspect <TARGETS>...",
+    "args": [
+      {
+        "name": "<TARGETS>...",
+        "help": ""
+      }
+    ],
+    "options": []
+  },
+  {
+    "name": "stats",
+    "about": "Show a container's resource usage",
+    "usage": "rsd stats [OPTIONS] <CONTAINER>",
+    "args": [
+      {
+        "name": "<CONTAINER>",
+        "help": ""
+      }
+    ],
+    "options": [
+      {
+        "flags": "--no-stream",
+        "help": "Print one sample and exit"
+      }
+    ]
+  },
+  {
+    "name": "wait",
+    "about": "Wait for containers to exit and print their exit codes",
+    "usage": "rsd wait <CONTAINERS>...",
+    "args": [
+      {
+        "name": "<CONTAINERS>...",
+        "help": ""
+      }
+    ],
+    "options": []
+  },
+  {
+    "name": "version",
+    "about": "Show client and daemon versions",
+    "usage": "rsd version",
+    "args": [],
+    "options": []
+  }
+]
