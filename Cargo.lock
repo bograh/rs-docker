@@ -1064,19 +1064,13 @@ dependencies = [
 name = "rsd"
 version = "0.1.0"
 dependencies = [
- "axum",
- "bytes",
  "clap",
  "futures",
- "http-body-util",
  "hyper",
- "hyper-util",
- "libc",
  "rsd-api",
+ "rsd-client",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror",
  "tokio",
 ]
 
@@ -1097,6 +1091,25 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "rsd-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rsd-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1174,8 +1187,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "rsd",
  "rsd-api",
+ "rsd-client",
  "rsd-image",
  "rsd-net",
  "rsd-runtime",

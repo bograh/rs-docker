@@ -1,0 +1,23 @@
+[package]
+name = "rsd-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rsd-api.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "io-std", "signal", "time", "sync"] }
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

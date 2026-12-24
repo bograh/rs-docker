@@ -29,7 +29,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-rsd.workspace = true
+rsd-client.workspace = true
 rsd-image.workspace = true
 rsd-runtime = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

@@ -6,9 +6,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use rsd::client::{ClientError, image_path};
 use rsd_api::ErrorCode;
 use rsd_api::container::{ContainerStatus, StatsSample};
+use rsd_client::client::{ClientError, image_path};
 use support::{Daemon, is_mounted, req, run_capture};
 
 #[tokio::test(flavor = "current_thread")]

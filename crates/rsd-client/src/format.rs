@@ -2,7 +2,7 @@
 //! parsing of size flags such as `--memory`.
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rsd_api::container::{ContainerState, ContainerStatus};
+use rsd_api::container::{ContainerState, ContainerStatus, PortMapping};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -248,6 +248,23 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// `0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp`, empty when nothing is published.
+pub fn ports_column(ports: &[PortMapping]) -> String {
+    ports.iter().map(PortMapping::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Split a familiar reference into repository and tag (`<none>` when absent).
+pub fn repo_and_tag(r: &str) -> (String, String) {
+    if let Some((repo, _digest)) = r.split_once('@') {
+        return (repo.to_string(), "<none>".to_string());
+    }
+    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
+    match r[last_slash..].rfind(':') {
+        Some(i) => (r[..last_slash + i].to_string(), r[last_slash + i + 1..].to_string()),
+        None => (r.to_string(), "<none>".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +367,20 @@ mod tests {
         assert_eq!(parse_rfc3339("2024-12-04T11:00:00.5+01:00"), Some(1_733_306_400_500_000_000));
         assert_eq!(parse_rfc3339("nope"), None);
         assert_eq!(parse_rfc3339("1969-12-31T23:59:59Z"), None);
+    }
+
+    #[test]
+    fn ps_ports_column_formats() {
+        assert_eq!(ports_column(&[]), "");
+        let ports: Vec<PortMapping> = ["8080:80", "127.0.0.1:53:53/udp"].iter().map(|p| p.parse().unwrap()).collect();
+        assert_eq!(ports_column(&ports), "0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp");
+    }
+
+    #[test]
+    fn repo_and_tag_split() {
+        assert_eq!(repo_and_tag("alpine:3.20"), ("alpine".into(), "3.20".into()));
+        assert_eq!(repo_and_tag("localhost:5000/a/b:1"), ("localhost:5000/a/b".into(), "1".into()));
+        assert_eq!(repo_and_tag("localhost:5000/a"), ("localhost:5000/a".into(), "<none>".into()));
+        assert_eq!(repo_and_tag("<none>:<none>"), ("<none>".into(), "<none>".into()));
     }
 }

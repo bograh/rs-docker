@@ -13,7 +13,7 @@ rsd-api = { path = "crates/rsd-api" }
 rsd-image = { path = "crates/rsd-image" }
 rsd-runtime = { path = "crates/rsd-runtime" }
 rsd-net = { path = "crates/rsd-net" }
-rsd = { path = "crates/rsd" }
+rsd-client = { path = "crates/rsd-client" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

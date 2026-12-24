@@ -9,10 +9,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use rsd::client::Client;
 use rsd_api::container::{ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse};
 use rsd_api::container::{ExecCreate, NetworkSetting, PortMapping, WaitResponse};
 use rsd_api::stream::{Frame, FrameDecoder};
+use rsd_client::client::Client;
 use rsd_image::Store;
 use rsd_net::{BridgeNet, NetConfig, Netlink, Nft, Subnet};
 use rsd_runtime::testing::fixture_image;

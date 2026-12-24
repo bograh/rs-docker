@@ -7,10 +7,6 @@ use std::process::ExitCode;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use hyper::Method;
-use rsd::client::{self, Client, ClientError, encode_segment, image_path, ndjson};
-use rsd::format::{self, human_ago, human_size, human_size_binary, short_id, status_text, table, truncate};
-use rsd::run::{forward_resize, pump};
-use rsd::tty::{self, RawMode};
 use rsd_api::container::{
     ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
     MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
@@ -19,6 +15,12 @@ use rsd_api::image::{ImageSummary, PullProgress, PullRequest};
 use rsd_api::stream::{Frame, FrameDecoder};
 use rsd_api::system::VersionInfo;
 use rsd_api::{ApiError, ErrorCode};
+use rsd_client::client::{self, Client, ClientError, encode_segment, image_path, ndjson};
+use rsd_client::format::{
+    self, human_ago, human_size, human_size_binary, ports_column, repo_and_tag, short_id, status_text, table, truncate,
+};
+use rsd_client::run::{forward_resize, pump};
+use rsd_client::tty::{self, RawMode};
 
 /// Write to stdout, exiting quietly when it is closed (`rsd ps | head`) instead of
 /// panicking like `print!`.
@@ -759,18 +761,6 @@ async fn exec(client: &Client, args: &ExecArgs) -> i32 {
     }
 }
 
-/// Split a familiar reference into repository and tag (`<none>` when absent).
-fn repo_and_tag(r: &str) -> (String, String) {
-    if let Some((repo, _digest)) = r.split_once('@') {
-        return (repo.to_string(), "<none>".to_string());
-    }
-    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
-    match r[last_slash..].rfind(':') {
-        Some(i) => (r[..last_slash + i].to_string(), r[last_slash + i + 1..].to_string()),
-        None => (r.to_string(), "<none>".to_string()),
-    }
-}
-
 fn print_json<T: serde::Serialize>(value: &T) -> i32 {
     match serde_json::to_string_pretty(value) {
         Ok(s) => {
@@ -918,11 +908,6 @@ async fn inspect(client: &Client, targets: &[String]) -> i32 {
     }
     let code = print_json(&found);
     if failed { 1 } else { code }
-}
-
-/// `0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp`, empty when nothing is published.
-fn ports_column(ports: &[PortMapping]) -> String {
-    ports.iter().map(PortMapping::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn stats_row(id: &str, name: &str, s: &StatsSample) -> Vec<String> {
@@ -1125,13 +1110,6 @@ mod tests {
     }
 
     #[test]
-    fn ps_ports_column_formats() {
-        assert_eq!(ports_column(&[]), "");
-        let ports: Vec<PortMapping> = ["8080:80", "127.0.0.1:53:53/udp"].iter().map(|p| p.parse().unwrap()).collect();
-        assert_eq!(ports_column(&ports), "0.0.0.0:8080->80/tcp, 127.0.0.1:53->53/udp");
-    }
-
-    #[test]
     fn other_commands_parse() {
         let cli = Cli::try_parse_from(["rsd", "stop", "-t", "3", "a", "b"]).unwrap();
         assert!(matches!(cli.command, Command::Stop { time: Some(3), ref containers } if containers.len() == 2));
@@ -1172,14 +1150,6 @@ mod tests {
         assert_eq!(a.create.flags.hostname.as_deref(), Some("box"));
         assert_eq!(a.create.image, "alpine");
         assert_eq!(a.create.cmd, vec!["echo", "-n", "x"]);
-    }
-
-    #[test]
-    fn repo_and_tag_split() {
-        assert_eq!(repo_and_tag("alpine:3.20"), ("alpine".into(), "3.20".into()));
-        assert_eq!(repo_and_tag("localhost:5000/a/b:1"), ("localhost:5000/a/b".into(), "1".into()));
-        assert_eq!(repo_and_tag("localhost:5000/a"), ("localhost:5000/a".into(), "<none>".into()));
-        assert_eq!(repo_and_tag("<none>:<none>"), ("<none>".into(), "<none>".into()));
     }
 
     impl Cli {

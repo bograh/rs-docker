@@ -8,9 +8,9 @@ use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use rsd::client::{ClientError, image_path};
 use rsd_api::ErrorCode;
 use rsd_api::container::{ContainerStatus, ContainerSummary, NetworkSetting, PortMapping, Protocol, WaitResponse};
+use rsd_client::client::{ClientError, image_path};
 use rsd_net::{BridgeNet, veth_name};
 use support::{
     Daemon, docker_user_rules, free_port, host_nft_table, host_output, link_exists, req, req_net, run_capture,
