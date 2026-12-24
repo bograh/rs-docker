@@ -17,7 +17,8 @@ const ESC: char = '\x1b';
 const BEL: char = '\x07';
 
 /// Makes one line of untrusted text safe to draw: invalid UTF-8 is replaced, tabs are expanded,
-/// and escape sequences and control characters (newlines included) are removed.
+/// and escape sequences, control characters (newlines included) and text direction overrides are
+/// removed.
 pub fn clean(raw: &[u8]) -> String {
     clean_up_to(raw, usize::MAX)
 }
@@ -41,6 +42,8 @@ fn clean_up_to(raw: &[u8], max: usize) -> String {
             }
             // C0, DEL and C1.
             c if c.is_control() => {}
+            // Line and paragraph separators, and marks that reorder the text around them.
+            '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {}
             c => {
                 if out.len() + c.len_utf8() > max {
                     break;
@@ -93,7 +96,10 @@ pub struct Line {
 
 impl Line {
     fn new(source: Source, raw: &[u8]) -> Self {
-        Line { source, text: clean_up_to(raw, MAX_LINE_BYTES) }
+        let mut text = clean_up_to(raw, MAX_LINE_BYTES);
+        // Thousands of these are kept.
+        text.shrink_to_fit();
+        Line { source, text }
     }
 }
 
@@ -188,7 +194,9 @@ impl LogBuf {
 
     /// One past the number of the newest line, unfinished ones included.
     pub fn end(&self) -> u64 {
-        self.first + self.lines.len() as u64 + self.unfinished().count() as u64
+        // Counted without cleaning the lines: this is called for every frame of output.
+        let unfinished = [&self.stdout, &self.stderr].into_iter().filter(|partial| !partial.raw.is_empty()).count();
+        self.first + (self.lines.len() + unfinished) as u64
     }
 
     pub fn get(&self, n: u64) -> Option<&Line> {
@@ -233,6 +241,7 @@ mod tests {
             (b"before\x1b]0;never ends", "before"),
             (b"a\x1b(Bb\x1b7c\x1b\\d", "abcd"),
             (b"lone\x1b", "lone"),
+            ("a\u{202E}b\u{2066}c\u{2069}\u{2028}d".as_bytes(), "abcd"),
             (b"a\x00\x07\x08\x0b\x0c\r\n\x7fb", "ab"),
             ("a\u{80}\u{9b}\u{9f}b é".as_bytes(), "ab é"),
             (b"bad \xff byte", "bad \u{fffd} byte"),
