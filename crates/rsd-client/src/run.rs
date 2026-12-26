@@ -75,7 +75,7 @@ where
             return Ok(None);
         }
         dec.push(&buf[..n]);
-        while let Some(frame) = dec.next().map_err(|e| ClientError::Decode(e.message))? {
+        while let Some(frame) = dec.next_run().map_err(|e| ClientError::Decode(e.message))? {
             let written = match frame {
                 Frame::Stdout(b) => write_flush(&mut out, &b).await,
                 Frame::Stderr(b) => write_flush(&mut err, &b).await,

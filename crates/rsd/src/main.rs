@@ -866,7 +866,7 @@ async fn logs(
     let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
     while let Some(chunk) = body.next().await {
         dec.push(&chunk?);
-        while let Some(frame) = dec.next().map_err(|e| ClientError::Decode(e.message))? {
+        while let Some(frame) = dec.next_run().map_err(|e| ClientError::Decode(e.message))? {
             let written = match frame {
                 Frame::Stdout(b) => stdout.write_all(&b).and_then(|()| stdout.flush()),
                 Frame::Stderr(b) => stderr.write_all(&b).and_then(|()| stderr.flush()),

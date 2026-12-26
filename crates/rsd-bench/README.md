@@ -53,7 +53,8 @@ A shorter run of some scenarios:
 | disk | image size (MiB) | The size the engine reports. `rsd images` rounds to three digits. |
 | disk | storage root (MiB) | Allocated blocks under `/var/lib/rsd` or Docker's root directory, hardlinks counted once. Needs root, otherwise `n/a`. |
 | logs | logs read 64 MiB (MiB/s) | Throughput of `logs` on a finished container that wrote 64 MiB. |
-| logs | bytes read | Bytes `logs` returned, as a sanity check. |
+| logs | bytes read | Bytes `logs` returned by that read, as a sanity check. |
+| logs | logs read 100k lines p50 (ms) | Wall time of `logs` for a container that wrote 100,000 lines of 64 bytes one at a time, median of 5 reads. |
 
 ## Caveats
 

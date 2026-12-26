@@ -49,6 +49,9 @@ pub enum Frame {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Bytes at the front of `buf` already returned as frames. They are dropped by the next
+    /// `push`, so a chunk of many small frames is shifted once, not once per frame.
+    pos: usize,
 }
 
 impl FrameDecoder {
@@ -57,6 +60,8 @@ impl FrameDecoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
         self.buf.extend_from_slice(bytes);
     }
 
@@ -64,7 +69,40 @@ impl FrameDecoder {
     /// malformed frame (unknown stream, oversized length, exit payload not 4 bytes).
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Frame>, ApiError> {
-        let Some(header) = self.buf.get(..HEADER_LEN) else { return Ok(None) };
+        let Some((stream, payload)) = self.peek()? else { return Ok(None) };
+        let payload = payload.to_vec();
+        self.pos += HEADER_LEN + payload.len();
+        Ok(Some(match stream {
+            STDOUT => Frame::Stdout(payload),
+            STDERR => Frame::Stderr(payload),
+            _ => Frame::Exit(i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])),
+        }))
+    }
+
+    /// Like `next`, but joins the buffered run of output frames on the same stream into one,
+    /// so a consumer can write it at once: line-by-line output has a frame per line. The
+    /// order across streams is kept. A malformed frame after the run is reported by the
+    /// next call.
+    pub fn next_run(&mut self) -> Result<Option<Frame>, ApiError> {
+        let mut frame = self.next()?;
+        let (id, data) = match &mut frame {
+            Some(Frame::Stdout(data)) => (STDOUT, data),
+            Some(Frame::Stderr(data)) => (STDERR, data),
+            Some(Frame::Exit(_)) | None => return Ok(frame),
+        };
+        while let Ok(Some((stream, payload))) = self.peek()
+            && stream == id
+        {
+            data.extend_from_slice(payload);
+            self.pos += HEADER_LEN + payload.len();
+        }
+        Ok(frame)
+    }
+
+    /// Stream id and payload of the next complete frame, without consuming it.
+    fn peek(&self) -> Result<Option<(u8, &[u8])>, ApiError> {
+        let buf = &self.buf[self.pos..];
+        let Some(header) = buf.get(..HEADER_LEN) else { return Ok(None) };
         let stream = header[0];
         let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         if !matches!(stream, STDOUT | STDERR | EXIT) {
@@ -76,20 +114,12 @@ impl FrameDecoder {
         if stream == EXIT && len != 4 {
             return Err(ApiError::invalid(format!("exit frame payload is {len} bytes, want 4")));
         }
-        if self.buf.len() < HEADER_LEN + len {
-            return Ok(None);
-        }
-        let payload: Vec<u8> = self.buf.drain(..HEADER_LEN + len).skip(HEADER_LEN).collect();
-        Ok(Some(match stream {
-            STDOUT => Frame::Stdout(payload),
-            STDERR => Frame::Stderr(payload),
-            _ => Frame::Exit(i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])),
-        }))
+        Ok(buf.get(HEADER_LEN..HEADER_LEN + len).map(|payload| (stream, payload)))
     }
 
     /// Bytes buffered but not yet returned as a frame.
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.pos
     }
 }
 
@@ -120,6 +150,31 @@ mod tests {
         }
         assert_eq!(frames, vec![Frame::Stdout(b"hello".to_vec()), Frame::Stderr(b"oops\n".to_vec()), Frame::Exit(-3)]);
         assert_eq!(dec.pending(), 0);
+    }
+
+    #[test]
+    fn next_run_joins_same_stream_frames_and_keeps_order() {
+        let mut wire = Vec::new();
+        for (stream, data) in [(STDOUT, "a\n"), (STDOUT, "b\n"), (STDERR, "e\n"), (STDOUT, "c\n"), (STDOUT, "d\n")] {
+            encode_frame(stream, data.as_bytes(), &mut wire);
+        }
+        encode_exit(3, &mut wire);
+        encode_frame(STDOUT, b"late", &mut wire);
+        let bad = wire.len();
+        wire.extend_from_slice(&[9, 0, 0, 0, 0]);
+
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire[..3]);
+        assert_eq!(dec.next_run().unwrap(), None);
+        dec.push(&wire[3..bad]);
+        assert_eq!(dec.next_run().unwrap(), Some(Frame::Stdout(b"a\nb\n".to_vec())));
+        assert_eq!(dec.next_run().unwrap(), Some(Frame::Stderr(b"e\n".to_vec())));
+        assert_eq!(dec.next_run().unwrap(), Some(Frame::Stdout(b"c\nd\n".to_vec())));
+        assert_eq!(dec.next_run().unwrap(), Some(Frame::Exit(3)));
+        // The malformed frame does not swallow the output before it.
+        dec.push(&wire[bad..]);
+        assert_eq!(dec.next_run().unwrap(), Some(Frame::Stdout(b"late".to_vec())));
+        assert_eq!(dec.next_run().unwrap_err().code, crate::ErrorCode::Invalid);
     }
 
     #[test]
