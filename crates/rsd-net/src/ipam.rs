@@ -36,6 +36,11 @@ impl Ipam {
         Ipam { path: cfg.dir.join("ipam.json"), lock_path: cfg.dir.join("lock"), subnet: cfg.subnet }
     }
 
+    /// Whether there is a lease file. Unlike the other calls, creates nothing.
+    pub fn exists(&self) -> Result<bool, NetError> {
+        self.path.try_exists().map_err(|e| NetError::io(format!("checking {}", self.path.display()), e))
+    }
+
     /// Lease the lowest free address to `id`, or return the one it holds.
     pub fn allocate(&self, id: &str) -> Result<Ipv4Addr, NetError> {
         let _lock = self.lock()?;

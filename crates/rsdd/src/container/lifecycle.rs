@@ -481,7 +481,8 @@ fn cleanup_runtime(d: &Daemon, c: &Container) {
 
 /// Record the end of a run: clean up after a vanished shim, tear the network down, then
 /// persist the state, emit `die` and wake waiters. The network goes first so a start that
-/// follows the state change never has its fresh network torn down.
+/// follows the state change never has its fresh network torn down (the veth, deleted in the
+/// background, is matched by index, so that is safe too).
 async fn record_exit(d: &AppState, c: &Arc<Container>, outcome: Outcome) {
     let (d2, c2) = (d.clone(), c.clone());
     let needs_cleanup = !matches!(outcome, Outcome::Exited(_));

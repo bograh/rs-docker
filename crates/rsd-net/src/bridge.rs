@@ -1,13 +1,15 @@
 //! The bridge network: lazy host setup and per-container attach, detach and
 //! reconcile, built on netlink, netns, IPAM and nftables.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rsd_api::container::{PortMapping, Protocol};
 
@@ -15,6 +17,8 @@ use crate::{Ipam, NetConfig, NetError, Netlink, Nft, netns, veth_name};
 
 /// Name of the interface inside a container.
 const CONTAINER_IF: &str = "eth0";
+/// How long `attach` waits for an address held by a link that is being deleted.
+const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 
 /// What `attach` set up for a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,17 +36,48 @@ pub struct BridgeNet {
     cfg: NetConfig,
     ipam: Ipam,
     nft: Nft,
-    /// Whether the host side is set up. The lock also serialises attach,
-    /// detach and reconcile, which keeps the port conflict check and the rule
-    /// insertion atomic within this process.
-    ready: Mutex<bool>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    /// The lock also serialises attach, detach and reconcile, which keeps the
+    /// port conflict check and the rule insertion atomic within this process.
+    state: Mutex<State>,
+    /// Notified whenever an entry leaves `State::deleting`.
+    deleted: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// Whether the host side is set up.
+    ready: bool,
+    /// Detached containers whose veth is being deleted in the background. They
+    /// keep their lease until it is gone, so nobody else gets an address the
+    /// old link could still answer for. The number tells deletions of one ID
+    /// apart: a deletion overtaken by a new attach must not release its lease.
+    deleting: HashMap<String, u64>,
+    last_deletion: u64,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // The state is valid whatever happened while it was held.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for a background deletion to finish, at most until `deadline`.
+    fn wait_deleted<'a>(&self, state: MutexGuard<'a, State>, deadline: Instant) -> MutexGuard<'a, State> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.deleted.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0
+    }
 }
 
 impl BridgeNet {
     pub fn new(cfg: NetConfig) -> Self {
         let ipam = Ipam::new(&cfg);
         let nft = Nft::new(&cfg);
-        BridgeNet { cfg, ipam, nft, ready: Mutex::new(false) }
+        let shared = Arc::new(Shared { state: Mutex::default(), deleted: Condvar::new() });
+        BridgeNet { cfg, ipam, nft, shared }
     }
 
     pub fn config(&self) -> &NetConfig {
@@ -68,25 +103,63 @@ impl BridgeNet {
         if !valid_id(id) {
             return Err(NetError::Invalid(format!("container id {id:?}")));
         }
-        let mut ready = self.lock();
-        let result = self.attach_locked(&mut ready, id, ports);
-        if result.is_err() {
-            // The host setup may have been removed behind our back.
-            *ready = false;
+        let deadline = Instant::now() + ADDRESS_WAIT;
+        let mut state = self.shared.lock();
+        loop {
+            let result = self.attach_locked(&mut state, id, ports);
+            if matches!(result, Err(NetError::Exhausted)) && !state.deleting.is_empty() && Instant::now() < deadline {
+                state = self.shared.wait_deleted(state, deadline);
+                continue;
+            }
+            if result.is_err() {
+                // The host setup may have been removed behind our back.
+                state.ready = false;
+            }
+            return result;
         }
-        result
     }
 
     /// Removes everything belonging to `id`. Idempotent and best-effort.
+    ///
+    /// The port rules and the namespace are gone on return. The host's veth and
+    /// the address lease follow in the background, because deleting a link
+    /// blocks for tens of milliseconds in the kernel; see [`Self::settle`]. If
+    /// the process exits first, `reconcile` finishes the job.
     pub fn detach(&self, id: &str) {
-        let _guard = self.lock();
-        self.detach_locked(id);
+        let mut state = self.shared.lock();
+        self.remove_rules_and_netns(id);
+        if state.deleting.contains_key(id) {
+            return;
+        }
+        let veth = veth_name(id);
+        match Netlink::open().and_then(|mut nl| nl.link_index(&veth)) {
+            Ok(Some(index)) => self.delete_in_background(&mut state, id, index),
+            Ok(None) => release(&self.ipam, id),
+            Err(e) => {
+                tracing::warn!(id = %id, veth = %veth, error = %e, "cannot find veth");
+                release(&self.ipam, id);
+            }
+        }
+    }
+
+    /// Waits until the links of all detached containers are deleted and their
+    /// addresses released, at most `timeout`. Returns whether they are.
+    pub fn settle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        while !state.deleting.is_empty() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            state = self.shared.wait_deleted(state, deadline);
+        }
+        true
     }
 
     /// Removes the state of every container not in `running`. Never creates
     /// the bridge or the table.
     pub fn reconcile(&self, running: &HashSet<String>) {
-        let _guard = self.lock();
+        let _guard = self.shared.lock();
 
         match self.leases() {
             Ok(leases) => {
@@ -126,32 +199,27 @@ impl BridgeNet {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, bool> {
-        // The flag is valid whatever happened while it was held.
-        self.ready.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// All leases, without creating the state directory when there are none.
     fn leases(&self) -> Result<BTreeMap<String, Ipv4Addr>, NetError> {
-        let path = self.cfg.dir.join("ipam.json");
-        if !path.try_exists().map_err(|e| NetError::io(format!("checking {}", path.display()), e))? {
-            return Ok(BTreeMap::new());
-        }
-        self.ipam.leases()
+        existing_leases(&self.ipam)
     }
 
-    fn attach_locked(&self, ready: &mut bool, id: &str, ports: &[PortMapping]) -> Result<Attached, NetError> {
+    fn attach_locked(&self, state: &mut State, id: &str, ports: &[PortMapping]) -> Result<Attached, NetError> {
         if !ports.is_empty() {
             self.check_ports(id, ports)?;
         }
-        if *ready {
+        if state.ready {
             // Cheap when present; restores a table flushed by someone else.
             self.nft.ensure_table().map_err(unavailable)?;
         } else {
             self.ensure_host().map_err(unavailable)?;
-            *ready = true;
+            state.ready = true;
         }
         let ip = self.ipam.allocate(id)?;
+        // The lease is ours again: an unfinished deletion must not release it.
+        if state.deleting.remove(id).is_some() {
+            self.shared.deleted.notify_all();
+        }
 
         // Leftovers of an earlier run of this container.
         let path = self.cfg.netns_path(id);
@@ -239,11 +307,17 @@ impl BridgeNet {
         Ok(())
     }
 
+    /// `detach`, all of it before returning.
     fn detach_locked(&self, id: &str) {
         let veth = veth_name(id);
         if let Err(e) = Netlink::open().and_then(|mut nl| delete_link(&mut nl, &veth)) {
             tracing::warn!(id = %id, veth = %veth, error = %e, "cannot delete veth");
         }
+        self.remove_rules_and_netns(id);
+        release(&self.ipam, id);
+    }
+
+    fn remove_rules_and_netns(&self, id: &str) {
         if let Err(e) = self.nft.delete_container(id) {
             tracing::warn!(id = %id, error = %e, "cannot delete port rules");
         }
@@ -251,12 +325,30 @@ impl BridgeNet {
         if valid_id(id) {
             netns::destroy(&self.cfg.netns_path(id));
         }
-        let released = self.leases().and_then(|leases| match leases.contains_key(id) {
-            true => self.ipam.release(id),
-            false => Ok(()),
+    }
+
+    /// Deletes link `index` of `id` on its own thread, then releases the lease
+    /// unless `id` was attached again meanwhile.
+    fn delete_in_background(&self, state: &mut State, id: &str, index: u32) {
+        state.last_deletion += 1;
+        let deletion = state.last_deletion;
+        state.deleting.insert(id.to_string(), deletion);
+        let (shared, ipam, owned_id) = (self.shared.clone(), self.ipam.clone(), id.to_string());
+        let spawned = thread::Builder::new().name("rsd-veth".to_string()).spawn(move || {
+            // By index, not by name: a new attach may already have reused the name.
+            delete_index(&owned_id, index);
+            let mut state = shared.lock();
+            if state.deleting.get(&owned_id) == Some(&deletion) {
+                release(&ipam, &owned_id);
+                state.deleting.remove(&owned_id);
+                shared.deleted.notify_all();
+            }
         });
-        if let Err(e) = released {
-            tracing::warn!(id = %id, error = %e, "cannot release address");
+        if let Err(e) = spawned {
+            tracing::warn!(id = %id, error = %e, "cannot spawn veth thread; deleting it now");
+            delete_index(id, index);
+            release(&self.ipam, id);
+            state.deleting.remove(id);
         }
     }
 
@@ -277,6 +369,26 @@ impl BridgeNet {
             }
         }
         Ok(())
+    }
+}
+
+fn delete_index(id: &str, index: u32) {
+    if let Err(e) = Netlink::open().and_then(|mut nl| nl.del_link(index)) {
+        tracing::warn!(id = %id, error = %e, "cannot delete veth");
+    }
+}
+
+fn existing_leases(ipam: &Ipam) -> Result<BTreeMap<String, Ipv4Addr>, NetError> {
+    if ipam.exists()? { ipam.leases() } else { Ok(BTreeMap::new()) }
+}
+
+fn release(ipam: &Ipam, id: &str) {
+    let released = existing_leases(ipam).and_then(|leases| match leases.contains_key(id) {
+        true => ipam.release(id),
+        false => Ok(()),
+    });
+    if let Err(e) = released {
+        tracing::warn!(id = %id, error = %e, "cannot release address");
     }
 }
 

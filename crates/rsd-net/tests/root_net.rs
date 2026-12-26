@@ -198,13 +198,61 @@ fn detach_removes_everything() {
 
     for _ in 0..2 {
         fx.net.detach("a1");
-        assert_eq!(link_index(&a.veth), None);
         assert!(!a.netns.exists());
-        assert_eq!(fx.net.address("a1"), None);
         assert_eq!(fx.rules_of("a1"), 0);
+        assert!(fx.net.settle(TIMEOUT));
+        assert_eq!(link_index(&a.veth), None);
+        assert_eq!(fx.net.address("a1"), None);
         // The bridge is shared and stays.
         fx.bridge_index();
     }
+}
+
+/// The veth is deleted in the background, but an address is never leased to
+/// another container while the link that had it still exists.
+#[test]
+fn address_is_not_reused_before_the_old_link_is_gone() {
+    let mut fx = fixture();
+    let mut old = fx.attach("a0", &[]).unwrap();
+    for n in 1..10 {
+        fx.net.detach(&format!("a{}", n - 1));
+        let new = fx.attach(&format!("a{n}"), &[]).unwrap();
+        assert!(new.ip != old.ip || link_index(&old.veth).is_none(), "{} was reused early", old.ip);
+        assert_reaches_gateway(&new.netns);
+        old = new;
+    }
+}
+
+#[test]
+fn reattach_right_after_detach_keeps_the_lease() {
+    let mut fx = fixture();
+    let first = fx.attach("a1", &[]).unwrap();
+    for _ in 0..5 {
+        fx.net.detach("a1");
+        assert_eq!(fx.attach("a1", &[]).unwrap(), first);
+        assert!(fx.net.settle(TIMEOUT));
+        // Give an overtaken deletion time to do damage.
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(fx.net.address("a1"), Some(first.ip));
+        assert_eq!(fx.bridge_ports(), std::slice::from_ref(&first.veth));
+        assert_reaches_gateway(&first.netns);
+    }
+}
+
+#[test]
+fn attach_waits_for_an_address_that_is_being_released() {
+    let mut fx = fixture();
+    let mut cfg = fx.net.config().clone();
+    // Five addresses besides the gateway.
+    cfg.subnet = "172.31.250.0/29".parse().unwrap();
+    fx.net = BridgeNet::new(cfg);
+    let first = fx.attach("a1", &[]).unwrap();
+    for n in 2..=5 {
+        fx.attach(&format!("a{n}"), &[]).unwrap();
+    }
+    assert!(matches!(fx.attach("a6", &[]), Err(NetError::Exhausted)));
+    fx.net.detach("a1");
+    assert_eq!(fx.attach("a6", &[]).unwrap().ip, first.ip);
 }
 
 #[test]

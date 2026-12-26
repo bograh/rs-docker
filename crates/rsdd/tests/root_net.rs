@@ -107,13 +107,17 @@ fn rule_tag(id: &str) -> String {
 /// Nothing of the container's network is left on the host or in the daemon's state.
 fn assert_released(d: &Daemon, id: &str) {
     let cfg = d.net_config();
+    // The link and then the lease go in the background, soon after the container.
+    let deadline = Instant::now() + TIMEOUT;
+    let leased = || cfg.dir.join("ipam.json").exists() && leases(d).contains_key(id);
+    while (link_exists(&veth_name(id)) || leased()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(!link_exists(&veth_name(id)), "veth of {id} is left");
     let table = host_nft_table(&cfg.nft_table);
     assert!(!table.contains(&rule_tag(id)), "nft rules of {id} are left: {table}");
     // No lease file means nothing was ever allocated.
-    if cfg.dir.join("ipam.json").exists() {
-        assert!(!leases(d).contains_key(id), "lease of {id} is left");
-    }
+    assert!(!leased(), "lease of {id} is left");
     assert!(std::fs::symlink_metadata(cfg.netns_path(id)).is_err(), "netns file of {id} is left");
 }
 
