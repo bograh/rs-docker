@@ -1,0 +1,3 @@
+{"kind":"memory","round":1,"order":"rsd,docker","cpuIdlePct":99,"load1":11.38,"startedAt":"2026-12-26T02:35:47Z"}
+{"kind":"memory","round":2,"order":"docker,rsd","cpuIdlePct":99,"load1":5.47,"startedAt":"2026-12-26T02:36:50Z"}
+{"kind":"memory","round":3,"order":"rsd,docker","cpuIdlePct":97,"load1":4.55,"startedAt":"2026-12-26T02:37:50Z"}
