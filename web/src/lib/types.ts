@@ -6,9 +6,9 @@ export type Metric = {
   label: string;
   unit: string;
   lowerIsBetter: boolean;
-  rsd: Series;
+  tug: Series;
   docker: Series;
-  /** How many times better rsd is. Below 1, Docker is better. */
+  /** How many times better tug is. Below 1, Docker is better. */
   ratio: number;
   /** Whether both engines stayed within the allowed spread, so a multiplier may be shown. */
   stable: boolean;
@@ -31,7 +31,7 @@ export type Meta = {
   memoryGiB: number;
   kernel: string;
   os: string;
-  versions: { rsd: string; docker: string; containerd: string; runc: string };
+  versions: { tug: string; docker: string; containerd: string; runc: string };
   commit: string;
   dockerOtherContainers: number;
 };
@@ -42,7 +42,7 @@ export type Row = {
   scenario: string;
   metric: string;
   unit: string;
-  values: { rsd?: number | null; docker?: number | null };
+  values: { tug?: number | null; docker?: number | null };
 };
 
 export type Round = { kind: string; round: number; rows: Row[] };

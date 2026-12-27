@@ -1,9 +1,9 @@
 import session from '../data/session.txt?raw';
 
-export const REPO = 'https://github.com/bograh/rs-docker';
+export const REPO = 'https://github.com/bograh/tug';
 
 export const INSTALL = `git clone ${REPO}.git
-cd rs-docker
+cd tug
 contrib/install.sh --add-user "$USER"`;
 
 /** The recorded output of the command that starts with `command` in the benchmark run's terminal session. */

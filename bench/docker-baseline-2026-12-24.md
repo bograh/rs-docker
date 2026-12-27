@@ -2,10 +2,10 @@
 
 This is a harness validation run on the development machine (WSL2, kernel 6.18, Docker 29.1.3,
 containerd 2.2.1, runc 1.3.4). It used reduced counts (`--runs 10 --containers 5`), so these are not
-publication numbers. rsd was not measured because `rsdd` needs root and no sudo session was
+publication numbers. tug was not measured because `tugd` needs root and no sudo session was
 available.
 
-    rsd-bench --engines docker --scenarios run,idle,per-container,logs --runs 10 --containers 5
+    tug-bench --engines docker --scenarios run,idle,per-container,logs --runs 10 --containers 5
 
 | Scenario | Metric | docker |
 |---|---|---:|

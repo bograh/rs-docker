@@ -1,0 +1,17 @@
+[Unit]
+Description=tug container engine daemon
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tugd
+# Containers outlive the daemon: stopping tugd must kill only tugd, never the shims.
+KillMode=process
+Delegate=yes
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -18,9 +18,9 @@ const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker faster' 
     <thead>
       <tr>
         <th scope="col">Measurement</th>
-        <th scope="col">rsd</th>
+        <th scope="col">tug</th>
         <th scope="col">Docker</th>
-        <th scope="col">rsd advantage</th>
+        <th scope="col">tug advantage</th>
       </tr>
     </thead>
     <tbody>
@@ -28,7 +28,7 @@ const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker faster' 
         metrics.map((m) => (
           <tr>
             <th scope="row">{m.label}</th>
-            {[m.rsd, m.docker].map((s) => (
+            {[m.tug, m.docker].map((s) => (
               <td>
                 {formatValue(s.median, m.unit)}
                 <span class="range quiet">{range(s, m.unit)}</span>

@@ -2,7 +2,7 @@
   {
     "name": "pull",
     "about": "Pull an image from a registry",
-    "usage": "rsd pull <IMAGE>",
+    "usage": "tug pull <IMAGE>",
     "args": [
       {
         "name": "<IMAGE>",
@@ -14,7 +14,7 @@
   {
     "name": "images",
     "about": "List images",
-    "usage": "rsd images [OPTIONS]",
+    "usage": "tug images [OPTIONS]",
     "args": [],
     "options": [
       {
@@ -30,7 +30,7 @@
   {
     "name": "rmi",
     "about": "Remove images",
-    "usage": "rsd rmi [OPTIONS] <IMAGES>...",
+    "usage": "tug rmi [OPTIONS] <IMAGES>...",
     "args": [
       {
         "name": "<IMAGES>...",
@@ -47,7 +47,7 @@
   {
     "name": "create",
     "about": "Create a container without starting it",
-    "usage": "rsd create [OPTIONS] <IMAGE> [CMD]...",
+    "usage": "tug create [OPTIONS] <IMAGE> [CMD]...",
     "args": [
       {
         "name": "<IMAGE>",
@@ -124,7 +124,7 @@
   {
     "name": "run",
     "about": "Create and start a container, streaming its output",
-    "usage": "rsd run [OPTIONS] <IMAGE> [CMD]...",
+    "usage": "tug run [OPTIONS] <IMAGE> [CMD]...",
     "args": [
       {
         "name": "<IMAGE>",
@@ -205,7 +205,7 @@
   {
     "name": "exec",
     "about": "Run a command in a running container",
-    "usage": "rsd exec [OPTIONS] <CONTAINER> <CMD>...",
+    "usage": "tug exec [OPTIONS] <CONTAINER> <CMD>...",
     "args": [
       {
         "name": "<CONTAINER>",
@@ -246,7 +246,7 @@
   {
     "name": "start",
     "about": "Start containers",
-    "usage": "rsd start <CONTAINERS>...",
+    "usage": "tug start <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -258,7 +258,7 @@
   {
     "name": "stop",
     "about": "Stop containers (SIGTERM, then SIGKILL after the timeout)",
-    "usage": "rsd stop [OPTIONS] <CONTAINERS>...",
+    "usage": "tug stop [OPTIONS] <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -275,7 +275,7 @@
   {
     "name": "restart",
     "about": "Restart containers",
-    "usage": "rsd restart [OPTIONS] <CONTAINERS>...",
+    "usage": "tug restart [OPTIONS] <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -292,7 +292,7 @@
   {
     "name": "kill",
     "about": "Send a signal to containers",
-    "usage": "rsd kill [OPTIONS] <CONTAINERS>...",
+    "usage": "tug kill [OPTIONS] <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -309,7 +309,7 @@
   {
     "name": "rm",
     "about": "Remove containers",
-    "usage": "rsd rm [OPTIONS] <CONTAINERS>...",
+    "usage": "tug rm [OPTIONS] <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -326,7 +326,7 @@
   {
     "name": "ps",
     "about": "List containers",
-    "usage": "rsd ps [OPTIONS]",
+    "usage": "tug ps [OPTIONS]",
     "args": [],
     "options": [
       {
@@ -346,7 +346,7 @@
   {
     "name": "logs",
     "about": "Show a container's output",
-    "usage": "rsd logs [OPTIONS] <CONTAINER>",
+    "usage": "tug logs [OPTIONS] <CONTAINER>",
     "args": [
       {
         "name": "<CONTAINER>",
@@ -371,7 +371,7 @@
   {
     "name": "inspect",
     "about": "Show low-level information on containers or images, as a JSON array",
-    "usage": "rsd inspect <TARGETS>...",
+    "usage": "tug inspect <TARGETS>...",
     "args": [
       {
         "name": "<TARGETS>...",
@@ -383,7 +383,7 @@
   {
     "name": "stats",
     "about": "Show a container's resource usage",
-    "usage": "rsd stats [OPTIONS] <CONTAINER>",
+    "usage": "tug stats [OPTIONS] <CONTAINER>",
     "args": [
       {
         "name": "<CONTAINER>",
@@ -400,7 +400,7 @@
   {
     "name": "wait",
     "about": "Wait for containers to exit and print their exit codes",
-    "usage": "rsd wait <CONTAINERS>...",
+    "usage": "tug wait <CONTAINERS>...",
     "args": [
       {
         "name": "<CONTAINERS>...",
@@ -412,7 +412,7 @@
   {
     "name": "version",
     "about": "Show client and daemon versions",
-    "usage": "rsd version",
+    "usage": "tug version",
     "args": [],
     "options": []
   }

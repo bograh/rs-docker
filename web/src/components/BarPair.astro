@@ -7,8 +7,8 @@ interface Props {
 }
 
 const { metric } = Astro.props;
-const { rsd, docker, unit, ratio, group } = metric;
-const scale = Math.max(rsd.max, docker.max);
+const { tug, docker, unit, ratio, group } = metric;
+const scale = Math.max(tug.max, docker.max);
 const multiplier = formatRatio(metric);
 const verdict = !multiplier
   ? 'Varies between runs'
@@ -16,7 +16,7 @@ const verdict = !multiplier
     ? 'Docker is faster'
     : `${multiplier} ${group === 'memory' ? 'less' : 'faster'}`;
 const rows = [
-  { name: 'rsd', kind: 'rsd', series: rsd },
+  { name: 'tug', kind: 'tug', series: tug },
   { name: 'Docker', kind: 'docker', series: docker },
 ];
 ---
@@ -81,7 +81,7 @@ const rows = [
     border-radius: 0 var(--radius) var(--radius) 0;
   }
 
-  .bar.rsd {
+  .bar.tug {
     background: var(--color-accent);
   }
 

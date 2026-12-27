@@ -1,0 +1,33 @@
+[package]
+name = "tug-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Helpers for tests that drive the TUI: a fake daemon and a pseudo-terminal.
+test-support = ["dep:axum", "dep:tempfile", "dep:vt100", "dep:hyper-util"]
+
+[dependencies]
+tug-api.workspace = true
+tug-client.workspace = true
+ratatui = "0.30.2"
+crossterm = "0.29"
+unicode-width = "0.2"
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "signal", "io-util"] }
+futures.workspace = true
+hyper.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+libc.workspace = true
+axum = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+vt100 = { version = "0.16", optional = true }
+hyper-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+vt100 = "0.16"
+hyper-util.workspace = true

@@ -1,5 +1,5 @@
 /**
- * Turns raw rsd-bench rounds into the figures the site shows.
+ * Turns raw tug-bench rounds into the figures the site shows.
  *
  * @typedef {import('./types').Round} Round
  * @typedef {import('./types').Series} Series
@@ -53,7 +53,7 @@ export function aggregate(rounds, meta, conditions) {
   const metrics = METRICS.map(({ kind, scenario, metric, higherIsBetter = false, ...shown }) => {
     const ofKind = rounds.filter((r) => r.kind === kind).sort((a, b) => a.round - b.round);
     if (ofKind.length === 0) throw new Error(`no ${kind} rounds`);
-    /** @param {'rsd' | 'docker'} engine */
+    /** @param {'tug' | 'docker'} engine */
     const series = (engine) =>
       summarize(
         ofKind.map((r) => {
@@ -63,15 +63,15 @@ export function aggregate(rounds, meta, conditions) {
           return value;
         }),
       );
-    const rsd = series('rsd');
+    const tug = series('tug');
     const docker = series('docker');
     return {
       ...shown,
       lowerIsBetter: !higherIsBetter,
-      rsd,
+      tug,
       docker,
-      ratio: higherIsBetter ? rsd.median / docker.median : docker.median / rsd.median,
-      stable: isStable(rsd) && isStable(docker),
+      ratio: higherIsBetter ? tug.median / docker.median : docker.median / tug.median,
+      stable: isStable(tug) && isStable(docker),
     };
   });
   return { meta, conditions, metrics };

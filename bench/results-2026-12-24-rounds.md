@@ -1,12 +1,12 @@
-# rsd vs Docker in alternating rounds, 2026-12-24
+# tug vs Docker in alternating rounds, 2026-12-24
 
-These results replace [the first single run](results-2026-12-24.md), which was taken on a busy machine and overstated rsd's advantage.
+These results replace [the first single run](results-2026-12-24.md), which was taken on a busy machine and overstated tug's advantage.
 
-**Machine:** Intel Core i7-10510U (8 threads), 15.5 GiB, Ubuntu 24.04.3 on WSL2 (kernel 6.18.58.1). Docker 29.1.3 (containerd 2.2.1, runc 1.3.4). rsd 0.1.0.
+**Machine:** Intel Core i7-10510U (8 threads), 15.5 GiB, Ubuntu 24.04.3 on WSL2 (kernel 6.18.58.1). Docker 29.1.3 (containerd 2.2.1, runc 1.3.4). tug 0.1.0.
 
 Each cell is the median across rounds, with the lowest and highest round in brackets. Startup rows time `run --rm alpine true` through each engine's CLI.
 
-| Measurement | rsd | Docker | rsd advantage |
+| Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
 | Bridge network, median | 112 ms (103 ms to 129 ms) | 366 ms (350 ms to 404 ms) | 3.2× |
 | Bridge network, 95th percentile | 140 ms (133 ms to 206 ms) | 529 ms (404 ms to 546 ms) | varies between runs |
@@ -23,9 +23,9 @@ Each cell is the median across rounds, with the lowest and highest round in brac
 ## Method
 
 - **Rounds:** 5 for startup and logs (30 timed runs per engine and network mode in each), 3 for memory (50 containers) and 3 for pulls. Raw data is in [runs/2026-12-24](runs/2026-12-24).
-- **Order:** odd rounds measured rsd first, even rounds Docker first.
+- **Order:** odd rounds measured tug first, even rounds Docker first.
 - **Quiet machine:** a round starts only if the CPU was at least 85% idle over the previous 10 seconds. Three attempts were turned away by this check and retried. No completed round was dropped or repeated.
-- **Fresh daemons:** Docker, containerd and rsdd were restarted before the first memory round, with no other containers running. The later memory rounds show the daemons after they had run containers.
+- **Fresh daemons:** Docker, containerd and tugd were restarted before the first memory round, with no other containers running. The later memory rounds show the daemons after they had run containers.
 - **Advantage:** the ratio of the medians, rounded down. It is left out when either engine's highest round is more than 1.5 times its lowest.
 
 Run a round with [run-rounds.sh](run-rounds.sh).
@@ -41,4 +41,4 @@ Run a round with [run-rounds.sh](run-rounds.sh).
 
 - This is one WSL2 laptop. Bare metal will give different numbers.
 - Client startup is part of every timing.
-- Image sizes are left out, because rsd reports unpacked size and Docker reports compressed size.
+- Image sizes are left out, because tug reports unpacked size and Docker reports compressed size.

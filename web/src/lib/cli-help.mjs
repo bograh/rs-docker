@@ -16,14 +16,14 @@ function columns(line) {
   return { name, text };
 }
 
-/** @param {string} help output of `rsd --help` */
+/** @param {string} help output of `tug --help` */
 export function parseCommandList(help) {
   return section(help, 'Commands')
     .map((line) => columns(line).name)
     .filter((name) => name !== 'help');
 }
 
-/** @param {string} name @param {string} help output of `rsd <name> --help` @returns {import('./types').CliCommand} */
+/** @param {string} name @param {string} help output of `tug <name> --help` @returns {import('./types').CliCommand} */
 export function parseCommand(name, help) {
   const usage = /^Usage: (.*)$/m.exec(help)?.[1];
   if (!usage) throw new Error(`no usage line in the help of ${name}`);

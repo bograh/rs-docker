@@ -1,0 +1,21 @@
+[package]
+name = "tug-shim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Enables tests that must run as root (they start real containers).
+root-tests = []
+
+[dependencies]
+tug-runtime.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tug-runtime = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tug-image.workspace = true
+tokio.workspace = true

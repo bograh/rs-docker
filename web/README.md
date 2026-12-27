@@ -1,6 +1,6 @@
-# rsd website
+# tug website
 
-The landing page, docs and benchmarks for rsd. It's a static [Astro](https://astro.build) site.
+The landing page, docs and benchmarks for tug. It's a static [Astro](https://astro.build) site.
 
 ## Work on it
 
@@ -17,11 +17,11 @@ npm run check    # type check, build, and test the built site
 `src/data/` is generated from the rest of the repo and committed, so that the site builds from this folder alone. Don't edit it by hand.
 
 ```sh
-npm run data     # latest run in ../bench/runs, and the help text of ../target/release/rsd
+npm run data     # latest run in ../bench/runs, and the help text of ../target/release/tug
 npm run check
 ```
 
-- **After changing a command or flag:** rebuild `rsd` in release mode, then refresh.
+- **After changing a command or flag:** rebuild `tug` in release mode, then refresh.
 - **After a new benchmark run:** refresh. If a sentence on the benchmarks page is no longer true, a test fails and names it.
 
 ## Deploy to Vercel

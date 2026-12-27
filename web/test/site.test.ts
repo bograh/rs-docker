@@ -51,8 +51,8 @@ describe('benchmark claims', () => {
   it('keeps figures out of the headline and shows the measured times on the chart', () => {
     expect(text(/<h1[\s\S]*?<\/h1>/.exec(html['/'])?.[0] ?? '')).toMatch(/^\D+$/);
     const race = text(/<figure class="race"[\s\S]*?<\/figure>/.exec(html['/'])?.[0] ?? '');
-    const { rsd, docker, unit } = metric('start-bridge-p50');
-    for (const { median } of [rsd, docker]) expect(race).toContain(formatValue(median, unit));
+    const { tug, docker, unit } = metric('start-bridge-p50');
+    for (const { median } of [tug, docker]) expect(race).toContain(formatValue(median, unit));
   });
 
   it('gives a multiplier only for stable metrics', () => {
@@ -73,12 +73,12 @@ describe('benchmark claims', () => {
   it('still supports the hand-written conclusions', () => {
     const page = text(html['/docs/benchmarks']);
     const claims: [string, boolean][] = [
-      ['rsd was ahead in every round', metric('logs-read').rsd.rounds.every((r, i) => r > metric('logs-read').docker.rounds[i]!)],
+      ['tug was ahead in every round', metric('logs-read').tug.rounds.every((r, i) => r > metric('logs-read').docker.rounds[i]!)],
       ['Docker was faster at pulling nginx', metric('pull-nginx').stable && metric('pull-nginx').ratio < 1],
       ['python varied too much to call', !metric('pull-python').stable],
       ['Missed with bridge networking', metric('start-bridge-p50').ratio < 5],
       ['Met without a network', metric('start-none-p50').ratio >= 5],
-      ['Narrowly missed', metric('idle-rss').rsd.median * 1.048576 > 10 && metric('idle-rss').rsd.median * 1.048576 < 11],
+      ['Narrowly missed', metric('idle-rss').tug.median * 1.048576 > 10 && metric('idle-rss').tug.median * 1.048576 < 11],
     ];
     for (const [sentence, holds] of claims) {
       expect(page, sentence).toContain(sentence);

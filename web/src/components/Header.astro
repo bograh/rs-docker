@@ -9,7 +9,7 @@ const here = Astro.url.pathname.replace(/\/$/, '');
 ---
 
 <header class="wrap">
-  <a class="mark" href="/" aria-label="rsd home">rsd</a>
+  <a class="mark" href="/" aria-label="tug home">tug</a>
   <nav aria-label="Main">
     {links.map(({ href, label }) => <a href={href} aria-current={here === href ? 'page' : undefined}>{label}</a>)}
     <a href={REPO}>GitHub</a>

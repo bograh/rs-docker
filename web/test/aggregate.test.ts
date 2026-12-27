@@ -5,7 +5,7 @@ import type { Meta, Round } from '../src/lib/types';
 const meta = {} as Meta;
 
 /** One round of every kind, where each metric has the given values. */
-function rounds(rsd: number | null, docker: number | null, round = 1): Round[] {
+function rounds(tug: number | null, docker: number | null, round = 1): Round[] {
   return ['latency', 'memory', 'pull'].map((kind) => ({
     kind,
     round,
@@ -13,7 +13,7 @@ function rounds(rsd: number | null, docker: number | null, round = 1): Round[] {
       scenario: m.scenario,
       metric: m.metric,
       unit: m.unit,
-      values: { rsd, docker },
+      values: { tug, docker },
     })),
   }));
 }
@@ -34,7 +34,7 @@ describe('summarize', () => {
 describe('aggregate', () => {
   const byId = (r: Round[]) => new Map(aggregate(r, meta, []).metrics.map((m) => [m.id, m]));
 
-  it('gives how many times better rsd is, whichever direction is better', () => {
+  it('gives how many times better tug is, whichever direction is better', () => {
     const metrics = byId(rounds(10, 40));
     expect(metrics.get('start-bridge-p50')?.ratio).toBe(4);
     expect(metrics.get('logs-read')?.ratio).toBe(0.25);

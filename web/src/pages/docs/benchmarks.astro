@@ -17,8 +17,8 @@ const perContainer = metric('container-rss');
 const shim = metric('shim-rss');
 const logs = metric('logs-read');
 const nginx = metric('pull-nginx');
-const show = (m: typeof start, engine: 'rsd' | 'docker') => formatValue(m[engine].median, m.unit);
-const range = (m: typeof start, engine: 'rsd' | 'docker') =>
+const show = (m: typeof start, engine: 'tug' | 'docker') => formatValue(m[engine].median, m.unit);
+const range = (m: typeof start, engine: 'tug' | 'docker') =>
   `${formatValue(m[engine].min, m.unit)} to ${formatValue(m[engine].max, m.unit)}`;
 
 const raw = `${REPO}/tree/main/bench/runs/${meta.runId}`;
@@ -38,18 +38,18 @@ const sections = [
 ---
 
 <Docs
-  title="Benchmarks: rsd vs Docker | rsd"
-  heading="rsd and Docker, measured"
-  description={`Startup, memory, log and pull benchmarks of rsd ${meta.versions.rsd} against Docker ${meta.versions.docker}, with method and raw data.`}
+  title="Benchmarks: tug vs Docker | tug"
+  heading="tug and Docker, measured"
+  description={`Startup, memory, log and pull benchmarks of tug ${meta.versions.tug} against Docker ${meta.versions.docker}, with method and raw data.`}
   sections={sections}
 >
   <p>
-    On one laptop, rsd ran a container {formatRatio(start)} faster than Docker with normal networking. Its daemon used
+    On one laptop, tug ran a container {formatRatio(start)} faster than Docker with normal networking. Its daemon used
     {formatRatio(idle)} less memory when idle, and the engine used {formatRatio(perContainer)} less for each running
     container. Docker was faster at pulling <code>nginx</code>.
   </p>
   <p class="quiet">
-    Measured on {date} with rsd {meta.versions.rsd} and Docker {meta.versions.docker}. Every figure is the median across
+    Measured on {date} with tug {meta.versions.tug} and Docker {meta.versions.docker}. Every figure is the median across
     rounds. On the charts, the thin line runs from the lowest to the highest round.
   </p>
 
@@ -62,7 +62,7 @@ const sections = [
     <BarPair metric={start} />
     <BarPair metric={bare} />
     <p>
-      Without a network, rsd takes {show(bare, 'rsd')}. Setting up the bridge, address and firewall rules accounts for the
+      Without a network, tug takes {show(bare, 'tug')}. Setting up the bridge, address and firewall rules accounts for the
       rest.
     </p>
     <ResultTable
@@ -75,14 +75,14 @@ const sections = [
     <h2>Memory</h2>
     <p>
       Resident memory of the engine’s own processes. For Docker that is <code>dockerd</code>, <code>containerd</code> and
-      one shim per container. For rsd it is <code>rsdd</code> and one shim per container.
+      one shim per container. For tug it is <code>tugd</code> and one shim per container.
     </p>
     <BarPair metric={idle} />
     <BarPair metric={perContainer} />
     <p>
       Only the first round measured daemons that had never run a container. The later rounds show what they hold on to
-      afterwards: rsd went from {formatValue(idle.rsd.rounds[0]!, idle.unit)} to {
-        formatValue(idle.rsd.rounds.at(-1)!, idle.unit)
+      afterwards: tug went from {formatValue(idle.tug.rounds[0]!, idle.unit)} to {
+        formatValue(idle.tug.rounds.at(-1)!, idle.unit)
       }, and Docker from {formatValue(idle.docker.rounds[0]!, idle.unit)} to {
         formatValue(idle.docker.rounds.at(-1)!, idle.unit)
       }.
@@ -98,7 +98,7 @@ const sections = [
     <p>How fast <code>logs</code> prints the output of a finished container that wrote 64 MiB. Higher is better.</p>
     <BarPair metric={logs} />
     <p>
-      rsd was ahead in every round, but its own speed ranged from {range(logs, 'rsd')}. That is too wide a spread to give
+      tug was ahead in every round, but its own speed ranged from {range(logs, 'tug')}. That is too wide a spread to give
       one multiplier.
     </p>
     <ResultTable caption="Log reading: median, with the lowest and highest round" metrics={pick('logs-read')} />
@@ -108,7 +108,7 @@ const sections = [
     <h2>Pulling images</h2>
     <p>
       A cold pull from Docker Hub, with the image removed first. The network and the registry decide most of this, so treat
-      it as a check that rsd isn’t far off rather than as a contest.
+      it as a check that tug isn’t far off rather than as a contest.
     </p>
     <BarPair metric={nginx} />
     <BarPair metric={metric('pull-python')} />
@@ -133,11 +133,11 @@ const sections = [
           </tr>
           <tr>
             <th scope="row">Idle daemon under 10 MB</th>
-            <td>Narrowly missed: {show(idle, 'rsd')}, which is {(idle.rsd.median * 1.048576).toFixed(1)} MB.</td>
+            <td>Narrowly missed: {show(idle, 'tug')}, which is {(idle.tug.median * 1.048576).toFixed(1)} MB.</td>
           </tr>
           <tr>
             <th scope="row">Shim under 1 MB per container</th>
-            <td>Missed: {show(shim, 'rsd')}.</td>
+            <td>Missed: {show(shim, 'tug')}.</td>
           </tr>
           <tr>
             <th scope="row">Pulls no slower than Docker</th>
@@ -160,7 +160,7 @@ const sections = [
         mode in each. {count('memory')} rounds for memory, with 50 containers. {count('pull')} rounds for pulls.
       </li>
       <li>
-        <strong>Alternating order.</strong> rsd goes first in odd rounds and Docker in even ones, so a slow spell doesn’t
+        <strong>Alternating order.</strong> tug goes first in odd rounds and Docker in even ones, so a slow spell doesn’t
         always hit the same engine.
       </li>
       <li>
@@ -208,7 +208,7 @@ const sections = [
                 <th scope="row">
                   {{ latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls' }[c.kind]} {c.round}
                 </th>
-                <td>{c.order.startsWith('rsd') ? 'rsd' : 'Docker'}</td>
+                <td>{c.order.startsWith('tug') ? 'tug' : 'Docker'}</td>
                 <td>{c.cpuIdlePct}%</td>
                 <td>{c.startedAt.slice(11, 16)}</td>
               </tr>
@@ -228,12 +228,12 @@ const sections = [
         processor, disk or network performance of running workloads.
       </li>
       <li>
-        <strong>Image sizes.</strong> rsd reports unpacked size and Docker 29 reports compressed size, so the numbers can’t
+        <strong>Image sizes.</strong> tug reports unpacked size and Docker 29 reports compressed size, so the numbers can’t
         be compared.
       </li>
       <li>
         <strong>Equal features.</strong> Docker does more. For example, it applies a seccomp filter to every container and
-        rsd doesn’t yet, which saves rsd a little work.
+        tug doesn’t yet, which saves tug a little work.
       </li>
     </ul>
   </section>
@@ -246,11 +246,11 @@ const sections = [
     </p>
     <Command
       label="benchmark commands"
-      code={`cargo build --release -p rsd-bench\nsudo ./target/release/rsd-bench \\\n  --rsd-cli "$PWD/target/release/rsd" \\\n  --json results.json`}
+      code={`cargo build --release -p tug-bench\nsudo ./target/release/tug-bench \\\n  --tug-cli "$PWD/target/release/tug" \\\n  --json results.json`}
     />
     <p>
       The published rounds came from <a href={`${REPO}/blob/main/bench/run-rounds.sh`}><code>bench/run-rounds.sh</code></a>.
-      The <a href={`${REPO}/blob/main/crates/rsd-bench/README.md`}>harness README</a> covers every option.
+      The <a href={`${REPO}/blob/main/crates/tug-bench/README.md`}>harness README</a> covers every option.
     </p>
   </section>
 </Docs>

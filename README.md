@@ -1,6 +1,6 @@
-# rsd
+# tug
 
-rsd is a container engine and command-line tool for Linux, written in Rust, for developers who want to run Docker images with faster startup and less memory use than Docker.
+tug is a container engine and command-line tool for Linux, written in Rust, for developers who want to run Docker images with faster startup and less memory use than Docker.
 
 ## What it can do
 
@@ -12,21 +12,21 @@ rsd is a container engine and command-line tool for Linux, written in Rust, for 
 - Limit a container's memory, CPU and number of processes.
 - Mount host folders into a container.
 - Give containers internet access and publish their ports on the host.
-- Keep containers running while the rsd daemon restarts.
+- Keep containers running while the tug daemon restarts.
 - Run on the same machine as Docker.
 
-In [tests on a WSL2 laptop](bench/results-2026-12-24-rounds.md), `run --rm alpine true` took a median of 112 ms with rsd and 366 ms with Docker 29. The idle daemon used 10 MiB of memory, against 175 MiB for Docker.
+In [tests on a WSL2 laptop](bench/results-2026-12-24-rounds.md), `run --rm alpine true` took a median of 112 ms with tug and 366 ms with Docker 29. The idle daemon used 10 MiB of memory, against 175 MiB for Docker.
 
-rsd can't build images from a Dockerfile yet.
+tug can't build images from a Dockerfile yet.
 
 ## Requirements
 
 | Requirement | Needed for |
 |---|---|
 | Linux with cgroup v2 and overlayfs | Running containers |
-| Root access through `sudo` | Installing rsd and running its daemon, `rsdd` |
-| Rust 1.88 or newer | Building rsd |
-| A C compiler, such as `gcc` | Building rsd |
+| Root access through `sudo` | Installing tug and running its daemon, `tugd` |
+| Rust 1.88 or newer | Building tug |
+| A C compiler, such as `gcc` | Building tug |
 | `nft`, from the nftables package | Container networking and published ports. Without it, containers have no network by default. |
 | systemd (optional) | Starting the daemon automatically |
 
@@ -35,8 +35,8 @@ rsd can't build images from a Dockerfile yet.
 1. Get the code:
 
    ```sh
-   git clone https://github.com/bograh/rs-docker.git
-   cd rs-docker
+   git clone https://github.com/bograh/tug.git
+   cd tug
    ```
 
 2. Run the installer as your normal user. It asks for your `sudo` password when it needs root.
@@ -45,37 +45,37 @@ rsd can't build images from a Dockerfile yet.
    contrib/install.sh --add-user "$USER"
    ```
 
-   It builds rsd, installs it to `/usr/local/bin` and starts the daemon as a systemd service. It also creates an `rsd` group and adds you to it, so you can use rsd without `sudo`. Members of that group effectively have root access to the machine, so add only people you trust.
+   It builds tug, installs it to `/usr/local/bin` and starts the daemon as a systemd service. It also creates an `tug` group and adds you to it, so you can use tug without `sudo`. Members of that group effectively have root access to the machine, so add only people you trust.
 
-3. Log out and back in, or run `newgrp rsd`, so the group change takes effect.
+3. Log out and back in, or run `newgrp tug`, so the group change takes effect.
 
 4. If you don't use systemd, start the daemon yourself and leave it running:
 
    ```sh
-   sudo /usr/local/bin/rsdd
+   sudo /usr/local/bin/tugd
    ```
 
 5. Start a web server in a container, then open <http://localhost:8080>:
 
    ```sh
-   rsd run -d --name web -p 8080:80 nginx
+   tug run -d --name web -p 8080:80 nginx
    ```
 
-   Remove it with `rsd rm -f web`. Run `rsd --help` to see every command.
+   Remove it with `tug rm -f web`. Run `tug --help` to see every command.
 
 ### Run without installing
 
-1. From the `rs-docker` folder, build rsd and start the daemon:
+1. From the `tug` folder, build tug and start the daemon:
 
    ```sh
-   cargo build --release -p rsd -p rsdd && cargo build --profile shim -p rsd-shim
-   sudo target/release/rsdd --shim "$PWD/target/shim/rsd-shim"
+   cargo build --release -p tug -p tugd && cargo build --profile shim -p tug-shim
+   sudo target/release/tugd --shim "$PWD/target/shim/tug-shim"
    ```
 
 2. In a second terminal, run commands with `sudo`:
 
    ```sh
-   sudo target/release/rsd run --rm -it alpine sh
+   sudo target/release/tug run --rm -it alpine sh
    ```
 
 ## Website

@@ -3,7 +3,7 @@ import { parseCommand, parseCommandList } from '../src/lib/cli-help.mjs';
 
 const TOP = `A small Docker-like container engine client
 
-Usage: rsd <COMMAND>
+Usage: tug <COMMAND>
 
 Commands:
   pull     Pull an image from a registry
@@ -15,7 +15,7 @@ Options:
 
 const RUN = `Create and start a container, streaming its output
 
-Usage: rsd run [OPTIONS] <IMAGE> [CMD]...
+Usage: tug run [OPTIONS] <IMAGE> [CMD]...
 
 Arguments:
   <IMAGE>   
@@ -39,7 +39,7 @@ describe('parseCommand', () => {
 
   it('reads the summary and usage', () => {
     expect(run.about).toBe('Create and start a container, streaming its output');
-    expect(run.usage).toBe('rsd run [OPTIONS] <IMAGE> [CMD]...');
+    expect(run.usage).toBe('tug run [OPTIONS] <IMAGE> [CMD]...');
   });
 
   it('keeps arguments that have no description', () => {

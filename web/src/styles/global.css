@@ -12,7 +12,7 @@
   --color-ink: oklch(23% 0.018 180);
   --color-ink-2: oklch(43% 0.018 190);
   --color-rule: oklch(82% 0.01 180);
-  /* Vermilion marks rsd's data and the primary action, nothing else. */
+  /* Vermilion marks tug's data and the primary action, nothing else. */
   --color-accent: oklch(56% 0.195 34);
   --color-accent-hover: oklch(50% 0.18 34);
   --color-accent-ink: oklch(98.5% 0.006 60);

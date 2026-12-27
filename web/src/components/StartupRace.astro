@@ -1,12 +1,12 @@
 ---
 import { formatValue, metric } from '../lib/format';
 
-const { rsd, docker, unit } = metric('start-bridge-p50');
+const { tug, docker, unit } = metric('start-bridge-p50');
 const step = 100;
 const end = Math.ceil(docker.median / step) * step;
 const ticks = Array.from({ length: end / step + 1 }, (_, i) => i * step);
 const lanes = [
-  { name: 'rsd', kind: 'rsd', ms: rsd.median },
+  { name: 'tug', kind: 'tug', ms: tug.median },
   { name: 'Docker', kind: 'docker', ms: docker.median },
 ];
 ---
@@ -84,7 +84,7 @@ const lanes = [
     transform-origin: left;
   }
 
-  .bar.rsd {
+  .bar.tug {
     background: var(--color-accent);
   }
 

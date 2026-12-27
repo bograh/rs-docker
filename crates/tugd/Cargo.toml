@@ -1,0 +1,37 @@
+[package]
+name = "tugd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Enables tests that must run as root (they start a real daemon and containers).
+root-tests = ["tug-runtime/test-support", "tug-net/root-tests"]
+
+[dependencies]
+tug-api.workspace = true
+tug-image.workspace = true
+tug-runtime.workspace = true
+tug-net.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "signal", "fs"] }
+futures.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tug-client.workspace = true
+tug-image.workspace = true
+tug-runtime = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tower.workspace = true
+http-body-util.workspace = true

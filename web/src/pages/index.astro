@@ -10,17 +10,17 @@ const { meta } = benchmarks;
 const nginx = metric('pull-nginx');
 
 const steps = [
-  { say: 'Start nginx in the background and publish a port.', ...sessionStep('rsd run -d') },
+  { say: 'Start nginx in the background and publish a port.', ...sessionStep('tug run -d') },
   { say: 'It answers on the host straight away.', ...sessionStep('curl') },
-  { say: 'See what is running.', ...sessionStep('rsd ps') },
-  { say: 'Run a command inside it.', ...sessionStep('rsd exec') },
-  { say: 'Stop and remove it.', ...sessionStep('rsd rm') },
+  { say: 'See what is running.', ...sessionStep('tug ps') },
+  { say: 'Run a command inside it.', ...sessionStep('tug exec') },
+  { say: 'Stop and remove it.', ...sessionStep('tug rm') },
 ];
 
 const parts = [
-  { name: 'rsd', text: 'The command you type. It talks to the daemon over a Unix socket.' },
-  { name: 'rsdd', text: 'The daemon. It pulls images, mounts filesystems and sets up networking.' },
-  { name: 'rsd-shim', text: 'One small process per container. It launches the container, keeps its logs and records how it exited.' },
+  { name: 'tug', text: 'The command you type. It talks to the daemon over a Unix socket.' },
+  { name: 'tugd', text: 'The daemon. It pulls images, mounts filesystems and sets up networking.' },
+  { name: 'tug-shim', text: 'One small process per container. It launches the container, keeps its logs and records how it exited.' },
   { name: 'Your process', text: 'Runs with its own processes, filesystem, hostname and network, under the limits you set.' },
 ];
 
@@ -33,17 +33,17 @@ const missing = [
 ---
 
 <Base
-  title="rsd: a small, fast container engine for Linux"
-  description="rsd is a container engine for Linux, written in Rust. It runs Docker images, starts them sooner than Docker and uses far less memory."
+  title="tug: a small, fast container engine for Linux"
+  description="tug is a container engine for Linux, written in Rust. It runs Docker images, starts them sooner than Docker and uses far less memory."
 >
   <section class="wrap hero">
     <h1>Containers without the wait</h1>
     <p class="lede">
-      rsd is a container engine for Linux, written in Rust. It runs the images you already use from Docker Hub, starts
+      tug is a container engine for Linux, written in Rust. It runs the images you already use from Docker Hub, starts
       them sooner than Docker and keeps far less in memory.
     </p>
     <p class="actions">
-      <a class="button" href="#install">Install rsd</a>
+      <a class="button" href="#install">Install tug</a>
       <a href="/docs">Read the docs</a>
     </p>
     <StartupRace />
@@ -53,7 +53,7 @@ const missing = [
     <div class="intro">
       <h2>A daemon you can forget about</h2>
       <p>
-        Docker’s engine runs two daemons and a Go process beside every container. rsd has one daemon and a much smaller
+        Docker’s engine runs two daemons and a Go process beside every container. tug has one daemon and a much smaller
         helper, so the engine leaves more memory for what you’re actually running.
       </p>
       <p class="small quiet">
@@ -65,7 +65,7 @@ const missing = [
       <BarPair metric={metric('idle-rss')} />
       <BarPair metric={metric('container-rss')} />
       <p>
-        rsd doesn’t win everything. Pulling <code>nginx</code> took {formatValue(nginx.rsd.median, nginx.unit)} with rsd
+        tug doesn’t win everything. Pulling <code>nginx</code> took {formatValue(nginx.tug.median, nginx.unit)} with tug
         and {formatValue(nginx.docker.median, nginx.unit)} with Docker. <a href="/docs/benchmarks">See every result</a>
       </p>
     </div>
@@ -89,7 +89,7 @@ const missing = [
   <section class="wrap how">
     <h2>Containers outlive the daemon</h2>
     <p>
-      Each container belongs to its own shim rather than to the daemon. You can restart <code>rsdd</code> while
+      Each container belongs to its own shim rather than to the daemon. You can restart <code>tugd</code> while
       your containers keep running, and it picks them up again when it comes back.
     </p>
     <ol>
@@ -108,7 +108,7 @@ const missing = [
     <div>
       <h2>What it can’t do yet</h2>
       <p>
-        rsd is young. It’s good for trying things out on your own machine, and not ready to replace Docker in production.
+        tug is young. It’s good for trying things out on your own machine, and not ready to replace Docker in production.
       </p>
       <p>
         Next up are a terminal interface, building images from a Dockerfile, and a desktop app, in that order.
@@ -129,12 +129,12 @@ const missing = [
   <section class="wrap install" id="install">
     <h2>Install it from source</h2>
     <p>
-      You need Rust 1.88 or newer, a C compiler and <code>sudo</code>. The script builds rsd, installs it to
+      You need Rust 1.88 or newer, a C compiler and <code>sudo</code>. The script builds tug, installs it to
       <code>/usr/local/bin</code>, and starts the daemon as a systemd service.
     </p>
     <Command code={INSTALL} label="install commands" />
     <p>Log out and back in, then try your first container:</p>
-    <Command code="rsd run --rm -it alpine sh" />
+    <Command code="tug run --rm -it alpine sh" />
     <p><a href="/docs#install">Install options, and how to uninstall</a></p>
   </section>
 </Base>

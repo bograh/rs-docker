@@ -20,26 +20,26 @@ const sections = [
 ];
 
 const settings = [
-  { flag: '--root', env: 'RSDD_ROOT', value: '/var/lib/rsd', text: 'Where images and containers are stored' },
-  { flag: '--socket', env: 'RSDD_SOCKET', value: '/run/rsd/rsd.sock', text: 'The socket the rsd command connects to' },
-  { flag: '--shim', env: 'RSDD_SHIM', value: 'rsd-shim, next to rsdd', text: 'The per-container helper program' },
-  { flag: '--auth-file', env: 'RSDD_AUTH_FILE', value: '/etc/rsd/auth.json', text: 'Registry credentials' },
-  { flag: '--bridge-name', env: 'RSDD_BRIDGE', value: 'rsd0', text: 'Name of the network bridge' },
-  { flag: '--bridge-subnet', env: 'RSDD_BRIDGE_SUBNET', value: '172.29.0.0/16', text: 'Addresses given to containers' },
-  { flag: '--nft-table', env: 'RSDD_NFT_TABLE', value: 'rsd', text: 'Firewall table that holds rsd’s rules' },
-  { flag: '--cgroup-parent', env: 'RSDD_CGROUP_PARENT', value: '/sys/fs/cgroup/rsd', text: 'Parent cgroup for containers' },
-  { flag: '--shim-cgroup', env: 'RSDD_SHIM_CGROUP', value: '/sys/fs/cgroup/rsd-shims', text: 'Cgroup for the helpers' },
+  { flag: '--root', env: 'TUGD_ROOT', value: '/var/lib/tug', text: 'Where images and containers are stored' },
+  { flag: '--socket', env: 'TUGD_SOCKET', value: '/run/tug/tug.sock', text: 'The socket the tug command connects to' },
+  { flag: '--shim', env: 'TUGD_SHIM', value: 'tug-shim, next to tugd', text: 'The per-container helper program' },
+  { flag: '--auth-file', env: 'TUGD_AUTH_FILE', value: '/etc/tug/auth.json', text: 'Registry credentials' },
+  { flag: '--bridge-name', env: 'TUGD_BRIDGE', value: 'tug0', text: 'Name of the network bridge' },
+  { flag: '--bridge-subnet', env: 'TUGD_BRIDGE_SUBNET', value: '172.29.0.0/16', text: 'Addresses given to containers' },
+  { flag: '--nft-table', env: 'TUGD_NFT_TABLE', value: 'tug', text: 'Firewall table that holds tug’s rules' },
+  { flag: '--cgroup-parent', env: 'TUGD_CGROUP_PARENT', value: '/sys/fs/cgroup/tug', text: 'Parent cgroup for containers' },
+  { flag: '--shim-cgroup', env: 'TUGD_SHIM_CGROUP', value: '/sys/fs/cgroup/tug-shims', text: 'Cgroup for the helpers' },
 ];
 ---
 
 <Docs
-  title="Docs | rsd"
-  heading="Using rsd"
-  description="Install rsd, run your first container, and look up networking, configuration, commands and current limitations."
+  title="Docs | tug"
+  heading="Using tug"
+  description="Install tug, run your first container, and look up networking, configuration, commands and current limitations."
   sections={sections}
 >
   <p>
-    rsd runs Docker images on Linux. If you know <code>docker run</code>, you know most of it already. Start with the
+    tug runs Docker images on Linux. If you know <code>docker run</code>, you know most of it already. Start with the
     install steps, or jump to the <a href="#commands">command reference</a>.
   </p>
 
@@ -59,17 +59,17 @@ const settings = [
 
   <section id="install">
     <h2>Install</h2>
-    <p>There are no prebuilt packages yet, so you build rsd from source. Run this as your normal user:</p>
+    <p>There are no prebuilt packages yet, so you build tug from source. Run this as your normal user:</p>
     <Command code={INSTALL} label="install commands" />
     <p>The script asks for your <code>sudo</code> password when it needs it. It:</p>
     <ul>
-      <li>builds rsd and installs <code>rsd</code>, <code>rsdd</code> and <code>rsd-shim</code> to <code>/usr/local/bin</code></li>
-      <li>creates an <code>rsd</code> group and adds you to it, so you can use rsd without <code>sudo</code></li>
-      <li>installs the <code>rsdd</code> systemd service and starts it, now and at every boot</li>
+      <li>builds tug and installs <code>tug</code>, <code>tugd</code> and <code>tug-shim</code> to <code>/usr/local/bin</code></li>
+      <li>creates an <code>tug</code> group and adds you to it, so you can use tug without <code>sudo</code></li>
+      <li>installs the <code>tugd</code> systemd service and starts it, now and at every boot</li>
     </ul>
-    <p>Log out and back in for the group change to apply, or run <code>newgrp rsd</code> in your current terminal.</p>
+    <p>Log out and back in for the group change to apply, or run <code>newgrp tug</code> in your current terminal.</p>
     <p>
-      <strong>Only add people you trust.</strong> Anyone in the <code>rsd</code> group can start a container that mounts the
+      <strong>Only add people you trust.</strong> Anyone in the <code>tug</code> group can start a container that mounts the
       whole host, which gives them root access to the machine.
     </p>
 
@@ -77,22 +77,22 @@ const settings = [
     <p>Build it, then leave the daemon running in one terminal:</p>
     <Command
       label="build and start commands"
-      code={`cargo build --release -p rsd -p rsdd && cargo build --profile shim -p rsd-shim\nsudo target/release/rsdd --shim "$PWD/target/shim/rsd-shim"`}
+      code={`cargo build --release -p tug -p tugd && cargo build --profile shim -p tug-shim\nsudo target/release/tugd --shim "$PWD/target/shim/tug-shim"`}
     />
-    <p>In another terminal, use <code>sudo</code>, since there’s no <code>rsd</code> group:</p>
-    <Command code="sudo target/release/rsd run --rm -it alpine sh" />
+    <p>In another terminal, use <code>sudo</code>, since there’s no <code>tug</code> group:</p>
+    <Command code="sudo target/release/tug run --rm -it alpine sh" />
   </section>
 
   <section id="first-container">
     <h2>Your first container</h2>
-    <p>Open a shell in Alpine Linux. rsd downloads the image if you don’t have it, and removes the container when you exit.</p>
-    <Command code="rsd run --rm -it alpine sh" />
+    <p>Open a shell in Alpine Linux. tug downloads the image if you don’t have it, and removes the container when you exit.</p>
+    <Command code="tug run --rm -it alpine sh" />
     <p>Run a web server in the background, then open <code>http://localhost:8080</code>:</p>
-    <Command code="rsd run -d --name web -p 8080:80 nginx" />
+    <Command code="tug run -d --name web -p 8080:80 nginx" />
     <p>Look after it while it runs, and remove it when you’re done:</p>
     <Command
       label="container commands"
-      code={`rsd ps                 # what is running\nrsd logs -f web        # follow its output\nrsd stats web          # processor and memory use\nrsd exec -it web sh    # open a shell inside it\nrsd rm -f web          # stop and remove it`}
+      code={`tug ps                 # what is running\ntug logs -f web        # follow its output\ntug stats web          # processor and memory use\ntug exec -it web sh    # open a shell inside it\ntug rm -f web          # stop and remove it`}
     />
     <p>You can refer to a container by its name, its ID, or the first few characters of its ID.</p>
   </section>
@@ -115,27 +115,27 @@ const settings = [
       A published port is open on every address the host has, including your local network. To keep it to this machine, put
       an address in front:
     </p>
-    <Command code="rsd run -d --name web -p 127.0.0.1:8080:80 nginx" />
+    <Command code="tug run -d --name web -p 127.0.0.1:8080:80 nginx" />
 
     <h3>Names and DNS</h3>
     <p>
       Containers use the host’s DNS servers. They can’t look each other up by name yet, so connect to a container by its
-      address, which <code>rsd inspect</code> shows.
+      address, which <code>tug inspect</code> shows.
     </p>
 
     <h3>Alongside Docker</h3>
     <p>
-      rsd and Docker can run on the same machine, with separate images and containers. Docker’s firewall would block rsd’s
-      traffic, so rsd adds two rules for its own bridge to Docker’s <code>DOCKER-USER</code> chain and changes nothing else.
+      tug and Docker can run on the same machine, with separate images and containers. Docker’s firewall would block tug’s
+      traffic, so tug adds two rules for its own bridge to Docker’s <code>DOCKER-USER</code> chain and changes nothing else.
     </p>
   </section>
 
   <section id="files-and-limits">
     <h2>Files and limits</h2>
     <p>Mount a host folder with <code>-v</code>. Add <code>:ro</code> to make it read-only:</p>
-    <Command code={`rsd run --rm -v "$PWD:/src:ro" -w /src alpine ls`} />
+    <Command code={`tug run --rm -v "$PWD:/src:ro" -w /src alpine ls`} />
     <p>Limit memory, processors and the number of processes:</p>
-    <Command code="rsd run -d --name web -m 512m --cpus 1.5 --pids-limit 200 nginx" />
+    <Command code="tug run -d --name web -m 512m --cpus 1.5 --pids-limit 200 nginx" />
     <p>There are no named volumes yet. Anything a container writes outside a mount is deleted with the container.</p>
   </section>
 
@@ -143,7 +143,7 @@ const settings = [
     <h2>Configuration</h2>
     <p>
       The daemon takes its settings as flags or environment variables. With systemd, run
-      <code>sudo systemctl edit rsdd</code>, add an <code>Environment=</code> line under <code>[Service]</code>, and restart
+      <code>sudo systemctl edit tugd</code>, add an <code>Environment=</code> line under <code>[Service]</code>, and restart
       the service.
     </p>
     <div class="scroll" tabindex="0" role="region" aria-label="Daemon settings">
@@ -164,12 +164,12 @@ const settings = [
         </tbody>
       </table>
     </div>
-    <p>If you move the socket, tell the <code>rsd</code> command where it is:</p>
-    <Command code="export RSD_HOST=unix:///path/to/rsd.sock" />
+    <p>If you move the socket, tell the <code>tug</code> command where it is:</p>
+    <Command code="export TUG_HOST=unix:///path/to/tug.sock" />
 
     <h3>Private registries</h3>
     <p>
-      There’s no <code>rsd login</code> yet. Put credentials in <code>/etc/rsd/auth.json</code>, in the same format as
+      There’s no <code>tug login</code> yet. Put credentials in <code>/etc/tug/auth.json</code>, in the same format as
       Docker’s <code>config.json</code>, make it readable by root only, and restart the daemon:
     </p>
     <Command
@@ -180,13 +180,13 @@ const settings = [
 
   <section id="commands">
     <h2>Commands</h2>
-    <p>This comes straight from <code>rsd --help</code>. Select a command to see its options.</p>
+    <p>This comes straight from <code>tug --help</code>. Select a command to see its options.</p>
     <div class="reference">
       <CliReference />
     </div>
     <h3>Exit codes</h3>
     <p>
-      <code>rsd run</code> exits with the container’s own exit code. As with Docker, 125 means rsd itself failed, 126 that
+      <code>tug run</code> exits with the container’s own exit code. As with Docker, 125 means tug itself failed, 126 that
       the command couldn’t be executed, and 127 that it wasn’t found.
     </p>
   </section>
@@ -194,25 +194,25 @@ const settings = [
   <section id="architecture">
     <h2>How it fits together</h2>
     <ol>
-      <li><strong><code>rsd</code></strong> turns your command into a request and sends it over a Unix socket.</li>
+      <li><strong><code>tug</code></strong> turns your command into a request and sends it over a Unix socket.</li>
       <li>
-        <strong><code>rsdd</code></strong>, the daemon, pulls images and prepares each container’s filesystem, cgroup and
+        <strong><code>tugd</code></strong>, the daemon, pulls images and prepares each container’s filesystem, cgroup and
         network.
       </li>
       <li>
-        <strong><code>rsd-shim</code></strong> starts the container and stays with it. It writes the logs and records the
+        <strong><code>tug-shim</code></strong> starts the container and stays with it. It writes the logs and records the
         exit code.
       </li>
       <li><strong>Your process</strong> runs as process 1 in its own namespaces.</li>
     </ol>
     <p>
-      The container is a child of its shim, not of the daemon. That’s why it keeps running when <code>rsdd</code> restarts.
+      The container is a child of its shim, not of the daemon. That’s why it keeps running when <code>tugd</code> restarts.
       On startup the daemon finds the shims again and reconnects.
     </p>
     <p>
       Images are stored as unpacked layers and shared between containers through overlayfs. State is kept in plain files
-      under <code>/var/lib/rsd</code>, with no database. The
-      <a href={`${REPO}/blob/main/docs/superpowers/specs/2026-11-27-rsd-engine-v1-design.md`}>design document</a> has the
+      under <code>/var/lib/tug</code>, with no database. The
+      <a href={`${REPO}/blob/main/docs/superpowers/specs/2026-11-27-tug-engine-v1-design.md`}>design document</a> has the
       details, though it also lists some commands that aren’t built yet.
     </p>
   </section>
@@ -234,20 +234,20 @@ const settings = [
         <code>-u</code> to run as another user where you can.
       </li>
     </ul>
-    <p>Until those exist, only run images you trust, and don’t use rsd to isolate hostile code.</p>
+    <p>Until those exist, only run images you trust, and don’t use tug to isolate hostile code.</p>
   </section>
 
   <section id="troubleshooting">
     <h2>Troubleshooting</h2>
-    <h3>“cannot connect to the rsd daemon”</h3>
+    <h3>“cannot connect to the tug daemon”</h3>
     <p>
-      The end of the message says why. If it’s “permission denied”, you aren’t in the <code>rsd</code> group yet: log out
-      and back in, or run <code>newgrp rsd</code>. Otherwise, check that the daemon is running:
+      The end of the message says why. If it’s “permission denied”, you aren’t in the <code>tug</code> group yet: log out
+      and back in, or run <code>newgrp tug</code>. Otherwise, check that the daemon is running:
     </p>
-    <Command code="systemctl status rsdd" />
+    <Command code="systemctl status tugd" />
 
     <h3>“bridge networking is unavailable”</h3>
-    <p>Install the nftables package, then run <code>sudo systemctl restart rsdd</code>.</p>
+    <p>Install the nftables package, then run <code>sudo systemctl restart tugd</code>.</p>
 
     <h3>A container has no internet access</h3>
     <p>
@@ -259,8 +259,8 @@ const settings = [
     <p>Another program or container has that host port. Pick a different one, for example <code>-p 8081:80</code>.</p>
 
     <h3>See what the daemon is doing</h3>
-    <Command code="journalctl -u rsdd -f" />
-    <p>For more detail, set <code>RSDD_LOG=debug</code> in the daemon’s environment.</p>
+    <Command code="journalctl -u tugd -f" />
+    <p>For more detail, set <code>TUGD_LOG=debug</code> in the daemon’s environment.</p>
   </section>
 
   <section id="limitations">
@@ -272,7 +272,7 @@ const settings = [
       <li>restart policies and health checks</li>
       <li>log rotation, so a chatty container’s log grows until you remove the container</li>
       <li>running the daemon without root</li>
-      <li>tools that expect Docker’s API, because rsd has its own</li>
+      <li>tools that expect Docker’s API, because tug has its own</li>
     </ul>
     <p>A terminal interface, image building and a desktop app are planned next, in that order.</p>
   </section>
@@ -280,23 +280,23 @@ const settings = [
   <section id="uninstall">
     <h2>Uninstall</h2>
     <p>Remove your containers first, so nothing is left running:</p>
-    <Command code="rsd ps -aq | xargs -r rsd rm -f" />
+    <Command code="tug ps -aq | xargs -r tug rm -f" />
     <p>Then remove the service, the programs and the group:</p>
     <Command
       label="uninstall commands"
-      code={`sudo systemctl disable --now rsdd\nsudo rm /etc/systemd/system/rsdd.service\nsudo systemctl daemon-reload\nsudo rm /usr/local/bin/rsd /usr/local/bin/rsdd /usr/local/bin/rsd-shim\nsudo groupdel rsd`}
+      code={`sudo systemctl disable --now tugd\nsudo rm /etc/systemd/system/tugd.service\nsudo systemctl daemon-reload\nsudo rm /usr/local/bin/tug /usr/local/bin/tugd /usr/local/bin/tug-shim\nsudo groupdel tug`}
     />
-    <p>Remove the network bridge and rsd’s firewall table. They also disappear at the next reboot.</p>
-    <Command label="network cleanup commands" code={`sudo ip link delete rsd0\nsudo nft delete table ip rsd`} />
+    <p>Remove the network bridge and tug’s firewall table. They also disappear at the next reboot.</p>
+    <Command label="network cleanup commands" code={`sudo ip link delete tug0\nsudo nft delete table ip tug`} />
     <p>
-      If you use Docker, rsd’s two rules in the <code>DOCKER-USER</code> chain stay until you reboot. They only name the
-      <code>rsd0</code> bridge, so they do nothing once it’s gone.
+      If you use Docker, tug’s two rules in the <code>DOCKER-USER</code> chain stay until you reboot. They only name the
+      <code>tug0</code> bridge, so they do nothing once it’s gone.
     </p>
     <p>
-      Finally, delete the stored data. <strong>This permanently deletes every image and container rsd has.</strong> Folders
+      Finally, delete the stored data. <strong>This permanently deletes every image and container tug has.</strong> Folders
       you mounted with <code>-v</code> live elsewhere and aren’t touched.
     </p>
-    <Command code="sudo rm -r /var/lib/rsd" />
+    <Command code="sudo rm -r /var/lib/tug" />
   </section>
 </Docs>
 
