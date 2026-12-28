@@ -1,5 +1,5 @@
 ---
-import { formatRatio, formatValue } from '../lib/format';
+import { formatRatio, formatValue, noRatio } from '../lib/format';
 import type { Metric, Series } from '../lib/types';
 
 interface Props {
@@ -9,7 +9,7 @@ interface Props {
 
 const { metrics, caption } = Astro.props;
 const range = (s: Series, unit: string) => `${formatValue(s.min, unit)} to ${formatValue(s.max, unit)}`;
-const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker faster' : formatRatio(m));
+const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker ahead' : formatRatio(m));
 ---
 
 <div class="scroll" tabindex="0" role="region" aria-label={caption}>
@@ -31,10 +31,10 @@ const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker faster' 
             {[m.tug, m.docker].map((s) => (
               <td>
                 {formatValue(s.median, m.unit)}
-                <span class="range quiet">{range(s, m.unit)}</span>
+                {s.rounds.length > 1 && <span class="range quiet">{range(s, m.unit)}</span>}
               </td>
             ))}
-            <td data-verdict={m.id}>{verdict(m) ?? 'Varies between runs'}</td>
+            <td data-verdict={m.id}>{verdict(m) ?? noRatio(m)}</td>
           </tr>
         ))
       }

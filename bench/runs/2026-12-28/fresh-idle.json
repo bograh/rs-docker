@@ -1,0 +1,20 @@
+[
+  {
+    "scenario": "idle",
+    "metric": "daemon RSS",
+    "unit": "MiB",
+    "values": {
+      "docker": 126.4140625,
+      "tug": 6.60546875
+    }
+  },
+  {
+    "scenario": "idle",
+    "metric": "daemon processes",
+    "unit": "",
+    "values": {
+      "docker": 2.0,
+      "tug": 1.0
+    }
+  }
+]

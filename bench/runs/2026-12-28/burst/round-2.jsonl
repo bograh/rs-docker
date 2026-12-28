@@ -1,0 +1,16 @@
+{"engine":"docker","n":10,"parallelStartS":0.345546,"running":10,"rmAllS":0.925295}
+{"engine":"docker","n":10,"sequentialStartS":1.073458}
+{"engine":"tug","n":10,"parallelStartS":0.130958,"running":10,"rmAllS":0.082188}
+{"engine":"tug","n":10,"sequentialStartS":0.202086}
+{"engine":"docker","n":25,"parallelStartS":0.822943,"running":25,"rmAllS":2.114107}
+{"engine":"docker","n":25,"sequentialStartS":2.595267}
+{"engine":"tug","n":25,"parallelStartS":0.289017,"running":25,"rmAllS":0.202652}
+{"engine":"tug","n":25,"sequentialStartS":0.482706}
+{"engine":"docker","n":50,"parallelStartS":1.633960,"running":50,"rmAllS":4.189096}
+{"engine":"docker","n":50,"sequentialStartS":5.352020}
+{"engine":"tug","n":50,"parallelStartS":0.601331,"running":50,"rmAllS":0.396644}
+{"engine":"tug","n":50,"sequentialStartS":0.798741}
+{"engine":"docker","n":100,"parallelStartS":3.218494,"running":100,"rmAllS":7.180717}
+{"engine":"docker","n":100,"sequentialStartS":10.761465}
+{"engine":"tug","n":100,"parallelStartS":1.264141,"running":100,"rmAllS":0.842407}
+{"engine":"tug","n":100,"sequentialStartS":2.138464}

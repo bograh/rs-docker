@@ -1,21 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { METRICS, median, summarize, aggregate } from '../src/lib/aggregate.mjs';
-import type { Meta, Round } from '../src/lib/types';
+import { NAMED, median, summarize, aggregate } from '../src/lib/aggregate.mjs';
+import type { Meta } from '../src/lib/types';
 
 const meta = {} as Meta;
+type Better = 'lower' | 'higher' | 'info';
+const series = (values: number[]) => ({ median: median(values), min: Math.min(...values), max: Math.max(...values), rounds: values.length, values });
 
-/** One round of every kind, where each metric has the given values. */
-function rounds(tug: number | null, docker: number | null, round = 1): Round[] {
-  return ['latency', 'memory', 'pull'].map((kind) => ({
-    kind,
-    round,
-    rows: METRICS.filter((m) => m.kind === kind).map((m) => ({
-      scenario: m.scenario,
-      metric: m.metric,
-      unit: m.unit,
-      values: { tug, docker },
-    })),
-  }));
+/** A summary with every named metric, each with these per-round values. */
+function summary(tug: number[], docker: number[], better: Better = 'lower') {
+  const sections = new Map<string, { metric: string; unit: string; better: Better; tug: ReturnType<typeof series>; docker: ReturnType<typeof series> }[]>();
+  for (const n of NAMED) {
+    const rows = sections.get(n.section) ?? [];
+    rows.push({ metric: n.metric, unit: 'ms', better, tug: series(tug), docker: series(docker) });
+    sections.set(n.section, rows);
+  }
+  return [...sections].map(([section, rows]) => ({ section, rows }));
 }
 
 describe('median', () => {
@@ -32,28 +31,33 @@ describe('summarize', () => {
 });
 
 describe('aggregate', () => {
-  const byId = (r: Round[]) => new Map(aggregate(r, meta, []).metrics.map((m) => [m.id, m]));
+  const byId = (s: ReturnType<typeof summary>) => new Map(aggregate(s, meta, []).metrics.map((m) => [m.id, m]));
 
   it('gives how many times better tug is, whichever direction is better', () => {
-    const metrics = byId(rounds(10, 40));
-    expect(metrics.get('start-bridge-p50')?.ratio).toBe(4);
-    expect(metrics.get('logs-read')?.ratio).toBe(0.25);
+    expect(byId(summary([10, 10], [40, 40])).get('start-bridge-p50')?.ratio).toBe(4);
+    expect(byId(summary([10, 10], [40, 40], 'higher')).get('logs-read')?.ratio).toBe(0.25);
   });
 
-  it('is stable up to a spread of exactly 1.5 on both engines', () => {
-    const stable = (docker: number) => byId([...rounds(10, 100), ...rounds(10, docker, 2)]).get('idle-rss')?.stable;
-    expect(stable(150)).toBe(true);
-    expect(stable(151)).toBe(false);
+  it('is stable up to a spread of exactly 1.5 on both engines, and never with one round', () => {
+    const stable = (docker: number[]) => byId(summary([10, 10], docker)).get('idle-rss')?.stable;
+    expect(stable([100, 150])).toBe(true);
+    expect(stable([100, 151])).toBe(false);
+    expect(byId(summary([10], [100])).get('idle-rss')?.stable).toBe(false);
   });
 
-  it('names the round and metric when a value is null or a row is missing', () => {
-    expect(() => aggregate([...rounds(1, 1), ...rounds(1, null, 2)], meta, [])).toThrow(/latency-2.*bridge net.*docker/);
-    const missing = rounds(1, 1);
-    missing[1]!.rows = [];
-    expect(() => aggregate(missing, meta, [])).toThrow(/memory-1.*daemon RSS/);
+  it('names a named metric that the summary lacks', () => {
+    const s = summary([1, 1], [2, 2]);
+    s[0]!.rows.shift();
+    expect(() => aggregate(s, meta, [])).toThrow(/the summary has no/);
   });
 
-  it('refuses a kind with no rounds', () => {
-    expect(() => aggregate(rounds(1, 1).slice(0, 2), meta, [])).toThrow(/no pull rounds/);
+  it('publishes other rows of known sections under made-up ids, and skips info rows and unknown sections', () => {
+    const s = summary([1, 1], [2, 2]);
+    s.push({ section: 'Disk use', rows: [{ metric: 'Storage, 6 images', unit: 'MiB', better: 'lower' as Better, tug: series([1, 1]), docker: series([2, 2]) }] });
+    s.push({ section: 'Something else', rows: [{ metric: 'x', unit: 'ms', better: 'lower' as Better, tug: series([1, 1]), docker: series([2, 2]) }] });
+    s[0]!.rows.push({ metric: 'bytes', unit: '', better: 'info' as Better, tug: series([1, 1]), docker: series([1, 1]) });
+    const metrics = byId(s);
+    expect(metrics.get('disk-storage-6-images')?.label).toBe('Storage, 6 images');
+    expect([...metrics.keys()].some((id) => id.endsWith('-x') || id.endsWith('-bytes'))).toBe(false);
   });
 });

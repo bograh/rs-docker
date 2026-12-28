@@ -15,7 +15,11 @@ function digits(value: number): string {
 }
 
 export function formatValue(value: number, unit: string): string {
-  if (unit === 'ms') return value < 1000 ? `${Math.round(value)} ms` : `${digits(value / 1000)} s`;
+  if (unit === 'ms') {
+    if (value >= 1000) return `${digits(value / 1000)} s`;
+    return value < 10 ? `${value.toFixed(value < 1 ? 2 : 1)} ms` : `${Math.round(value)} ms`;
+  }
+  if (unit === 'req/s') return `${Math.round(value).toLocaleString('en-GB')} req/s`;
   if (unit === 'KiB' && value >= 1024) return `${digits(value / 1024)} MiB`;
   return `${digits(value)} ${unit}`;
 }
@@ -26,4 +30,9 @@ export function formatRatio(m: Pick<Metric, 'ratio' | 'stable'>): string | null 
   // The epsilon keeps an exact 6.1, stored as 6.0999…, from becoming 6.0.
   const floor = (scale: number) => Math.floor(m.ratio * scale + 1e-9) / scale;
   return m.ratio < 10 ? `${floor(10).toFixed(1)}×` : `${floor(1)}×`;
+}
+
+/** What to show instead of a multiplier, when formatRatio gives none. */
+export function noRatio(m: Pick<Metric, 'tug' | 'docker'>): string {
+  return m.tug.rounds.length < 2 || m.docker.rounds.length < 2 ? 'One round only' : 'Varies between runs';
 }

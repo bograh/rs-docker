@@ -1,0 +1,42 @@
+[02:37:09] suite start: env harness pulls lifecycle burst run-images stream workload cpu network ready restart scale final
+[02:37:09] env
+[02:37:19] harness latency+logs round 1 (tug first)
+[02:37:46] harness latency+logs round 2 (docker first)
+[02:38:14] harness latency+logs round 3 (tug first)
+[02:38:40] harness latency+logs round 4 (docker first)
+[02:39:07] harness latency+logs round 5 (tug first)
+[02:39:33] harness latency+logs round 6 (docker first)
+[02:40:01] harness latency+logs round 7 (tug first)
+[02:40:28] harness latency+logs round 8 (docker first)
+[02:40:56] harness latency+logs round 9 (tug first)
+[02:41:24] harness latency+logs round 10 (docker first)
+[02:41:52] harness memory round 1 (tug first)
+[02:42:20] harness memory round 2 (docker first)
+[02:42:49] harness memory round 3 (tug first)
+[02:43:17] harness memory round 4 (docker first)
+[02:43:46] harness memory round 5 (tug first)
+[02:44:15] pull round 1
+[02:44:52] pull round 2
+[02:45:28] pull round 3
+[02:46:05] pull round 4
+[02:46:41] pull round 5
+[02:47:13] lifecycle round 1
+[02:51:33] lifecycle round 2
+[02:55:51] lifecycle round 3
+[03:00:15] burst round 1
+[03:02:03] burst round 2
+[03:03:48] burst round 3
+[03:05:36] run-images round 1
+[03:06:11] run-images round 2
+[03:06:40] run-images round 3
+[03:07:10] stream round 1
+[03:08:02] stream round 2
+[03:08:56] stream round 3
+[03:09:47] workload round 1
+[03:11:39] workload round 2
+[03:13:31] interrupted
+[03:13:48] suite start: ready restart final
+[03:13:58] ready round 1
+[03:14:31] restart round 1
+[03:15:11] idle memory after the suite
+[03:15:26] suite done

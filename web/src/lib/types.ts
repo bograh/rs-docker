@@ -2,7 +2,7 @@ export type Series = { median: number; min: number; max: number; rounds: number[
 
 export type Metric = {
   id: string;
-  group: 'startup' | 'memory' | 'logs' | 'pull';
+  group: string;
   label: string;
   unit: string;
   lowerIsBetter: boolean;
@@ -15,7 +15,8 @@ export type Metric = {
 };
 
 export type Condition = {
-  kind: 'latency' | 'memory' | 'pull';
+  /** The suite phase, such as latency, memory, pull or network. */
+  kind: string;
   round: number;
   order: string;
   cpuIdlePct: number;
@@ -31,6 +32,8 @@ export type Meta = {
   memoryGiB: number;
   kernel: string;
   os: string;
+  /** What kind of machine: a laptop, a virtual machine and so on. */
+  machine: string;
   versions: { tug: string; docker: string; containerd: string; runc: string };
   commit: string;
   dockerOtherContainers: number;

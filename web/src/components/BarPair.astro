@@ -1,5 +1,5 @@
 ---
-import { formatRatio, formatValue } from '../lib/format';
+import { formatRatio, formatValue, noRatio } from '../lib/format';
 import type { Metric } from '../lib/types';
 
 interface Props {
@@ -8,13 +8,15 @@ interface Props {
 
 const { metric } = Astro.props;
 const { tug, docker, unit, ratio, group } = metric;
+/** Groups where smaller means using less of something, not finishing sooner. */
+const LESS = new Set(['memory', 'scale', 'cpu', 'disk']);
 const scale = Math.max(tug.max, docker.max);
 const multiplier = formatRatio(metric);
 const verdict = !multiplier
-  ? 'Varies between runs'
+  ? noRatio(metric)
   : ratio < 1
-    ? 'Docker is faster'
-    : `${multiplier} ${group === 'memory' ? 'less' : 'faster'}`;
+    ? metric.lowerIsBetter && LESS.has(group) ? 'Docker uses less' : 'Docker is faster'
+    : `${multiplier} ${LESS.has(group) ? 'less' : metric.lowerIsBetter ? 'faster' : 'more'}`;
 const rows = [
   { name: 'tug', kind: 'tug', series: tug },
   { name: 'Docker', kind: 'docker', series: docker },

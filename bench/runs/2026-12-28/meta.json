@@ -1,0 +1,13 @@
+{
+  "runId": "2026-12-28",
+  "date": "2026-12-28",
+  "cpu": "AMD EPYC",
+  "threads": 4,
+  "memoryGiB": 7.8,
+  "kernel": "6.18.60",
+  "os": "Debian 13",
+  "machine": "a 4-vCPU KVM virtual machine",
+  "versions": { "tug": "0.1.0", "docker": "29.8.2", "containerd": "2.3.6", "runc": "1.5.1" },
+  "commit": "b9f676a",
+  "dockerOtherContainers": 0
+}

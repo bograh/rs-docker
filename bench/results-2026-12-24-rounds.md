@@ -1,5 +1,7 @@
 # tug vs Docker in alternating rounds, 2026-12-24
 
+> **Superseded** by [the 2026-12-28 results](results-2026-12-28.md), from a cloud VM with a fuller suite. These laptop figures stay as a record.
+
 These results replace [the first single run](results-2026-12-24.md), which was taken on a busy machine and overstated tug's advantage.
 
 **Machine:** Intel Core i7-10510U (8 threads), 15.5 GiB, Ubuntu 24.04.3 on WSL2 (kernel 6.18.58.1). Docker 29.1.3 (containerd 2.2.1, runc 1.3.4). tug 0.1.0.

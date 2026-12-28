@@ -1,0 +1,47 @@
+[
+  {
+    "scenario": "disk",
+    "metric": "image size nginx:latest",
+    "unit": "MiB",
+    "values": {
+      "docker": 229.85290145874023,
+      "tug": 156.402587890625
+    }
+  },
+  {
+    "scenario": "disk",
+    "metric": "image size python:3-slim",
+    "unit": "MiB",
+    "values": {
+      "docker": 174.7216558456421,
+      "tug": 117.30194091796875
+    }
+  },
+  {
+    "scenario": "disk",
+    "metric": "image size redis:latest",
+    "unit": "MiB",
+    "values": {
+      "docker": 212.52761363983154,
+      "tug": 147.81951904296875
+    }
+  },
+  {
+    "scenario": "disk",
+    "metric": "image size node:22-slim",
+    "unit": "MiB",
+    "values": {
+      "docker": 311.00756454467773,
+      "tug": 216.48406982421875
+    }
+  },
+  {
+    "scenario": "disk",
+    "metric": "storage root",
+    "unit": "MiB",
+    "values": {
+      "docker": 0.23828125,
+      "tug": 626.9453125
+    }
+  }
+]

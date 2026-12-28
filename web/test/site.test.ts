@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import cli from '../src/data/cli.json';
-import { benchmarks, formatRatio, formatValue, metric } from '../src/lib/format';
+import { benchmarks, formatRatio, formatValue, metric, noRatio } from '../src/lib/format';
 
 const PAGES = { '/': 'index.html', '/docs': 'docs/index.html', '/docs/benchmarks': 'docs/benchmarks/index.html', '/404': '404.html' };
 const dist = new URL('../dist/', import.meta.url);
@@ -63,22 +63,37 @@ describe('benchmark claims', () => {
     for (const [, id = '', shown = ''] of verdicts) {
       const m = metric(id);
       const ratio = formatRatio(m);
-      if (ratio === null) expect(shown, id).toBe('Varies between runs');
-      else if (m.ratio < 1) expect(shown, id).toMatch(/^Docker (is )?faster$/);
+      if (ratio === null) expect(shown, id).toBe(noRatio(m));
+      else if (m.ratio < 1) expect(shown, id).toMatch(/^Docker (is faster|uses less|ahead)$/);
       else expect(shown.split(' ')[0], id).toBe(ratio);
     }
   });
 
   // These sentences are written by hand. If new data breaks one, rewrite the sentence.
+  const group = (...groups: string[]) => benchmarks.metrics.filter((m) => groups.includes(m.group));
+  const spread = (values: number[]) => Math.max(...values) / Math.min(...values);
+
   it('still supports the hand-written conclusions', () => {
     const page = text(html['/docs/benchmarks']);
+    const beats = (id: string) => metric(id).tug.max < metric(id).docker.min;
+    const docker = (id: string) => metric(id).ratio < 1;
     const claims: [string, boolean][] = [
-      ['tug was ahead in every round', metric('logs-read').tug.rounds.every((r, i) => r > metric('logs-read').docker.rounds[i]!)],
-      ['Docker was faster at pulling nginx', metric('pull-nginx').stable && metric('pull-nginx').ratio < 1],
-      ['python varied too much to call', !metric('pull-python').stable],
-      ['Missed with bridge networking', metric('start-bridge-p50').ratio < 5],
-      ['Met without a network', metric('start-none-p50').ratio >= 5],
-      ['Narrowly missed', metric('idle-rss').tug.median * 1.048576 > 10 && metric('idle-rss').tug.median * 1.048576 < 11],
+      ['in about a millisecond', ['ops-ps-1-container', 'ops-exec', 'ops-logs-1-000-lines'].every((id) => metric(id).tug.median < 1.5)],
+      ['Docker came out ahead on some network measurements', group('network', 'http').some((m) => m.ratio < 1)],
+      ['such as data sent from a container to the host over the bridge', docker('network-container-to-host-to-the-container-s-ip')],
+      ['and in its slowest HTTP responses', docker('http-99th-percentile-latency-to-the-container-s-ip')],
+      ['The size of the image makes no real difference', spread(group('images').map((m) => m.tug.median)) < 1.2],
+      ['and kept it', metric('idle-rss-used').tug.max / metric('idle-rss-used').tug.min < 1.05],
+      ['The memory goes back when tugd restarts', metric('idle-rss').tug.median * 5 < metric('idle-rss-used').tug.median],
+      ['Hashing 1 GiB takes the same time on both engines', metric('workload-sha-256-of-1-gib').ratio < 1.05],
+      ['Narrowly missed with bridge networking', metric('start-bridge-p50').ratio < 5 && metric('start-bridge-p50').ratio >= 4.5],
+      ['too wide to give one multiplier', !metric('start-none-p50').stable],
+      ['Met when freshly started', metric('idle-rss').tug.median * 1.048576 < 10],
+      ['Missed after heavy log reads', metric('idle-rss-used').tug.median * 1.048576 >= 10],
+      ['Missed: 1', metric('shim-rss').tug.median >= 1000],
+      ['tug was faster in every round, for all four images', group('pull').length === 4 && group('pull').every((m) => beats(m.id))],
+      ['Every round started with it at least 99% idle', benchmarks.conditions.every((c) => c.cpuIdlePct >= 99)],
+      ['These ran for one round only', group('network', 'http').every((m) => m.tug.rounds.length === 1)],
     ];
     for (const [sentence, holds] of claims) {
       expect(page, sentence).toContain(sentence);

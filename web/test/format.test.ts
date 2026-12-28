@@ -29,6 +29,9 @@ describe('formatValue', () => {
     expect(formatValue(174.77, 'MiB')).toBe('175 MiB');
     expect(formatValue(10, 'MiB')).toBe('10.0 MiB');
     expect(formatValue(3.42, 's')).toBe('3.42 s');
+    expect(formatValue(8.37, 'ms')).toBe('8.4 ms');
+    expect(formatValue(0.552, 'ms')).toBe('0.55 ms');
+    expect(formatValue(132334, 'req/s')).toBe('132,334 req/s');
   });
 });
 

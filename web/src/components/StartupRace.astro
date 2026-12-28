@@ -1,8 +1,9 @@
 ---
-import { formatValue, metric } from '../lib/format';
+import { benchmarks, formatValue, metric } from '../lib/format';
 
 const { tug, docker, unit } = metric('start-bridge-p50');
 const step = 100;
+const rounds = benchmarks.conditions.filter((c) => c.kind === 'latency').length;
 const end = Math.ceil(docker.median / step) * step;
 const ticks = Array.from({ length: end / step + 1 }, (_, i) => i * step);
 const lanes = [
@@ -15,7 +16,7 @@ const lanes = [
   <figcaption>
     <strong>Time to run <code>true</code> in an Alpine container and clean up</strong>
     <span class="quiet small">
-      Median of 5 rounds, 30 runs each, with bridge networking. <a href="/docs/benchmarks">How it was measured</a>
+      Median of {rounds} rounds, 30 runs each, with bridge networking. <a href="/docs/benchmarks">How it was measured</a>
     </span>
   </figcaption>
 

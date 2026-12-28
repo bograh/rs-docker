@@ -6,29 +6,40 @@ import Docs from '../../layouts/Docs.astro';
 import { benchmarks, formatRatio, formatValue, metric } from '../../lib/format';
 import { REPO } from '../../lib/site';
 
-const { meta, conditions } = benchmarks;
-const pick = (...ids: string[]) => ids.map(metric);
+const { meta, conditions, metrics } = benchmarks;
+const group = (...groups: string[]) => metrics.filter((m) => groups.includes(m.group));
 const count = (kind: string) => conditions.filter((c) => c.kind === kind).length;
 
 const start = metric('start-bridge-p50');
 const bare = metric('start-none-p50');
 const idle = metric('idle-rss');
+const used = metric('idle-rss-used');
 const perContainer = metric('container-rss');
 const shim = metric('shim-rss');
-const logs = metric('logs-read');
-const nginx = metric('pull-nginx');
+const loopback = metric('http-loopback');
 const show = (m: typeof start, engine: 'tug' | 'docker') => formatValue(m[engine].median, m.unit);
 const range = (m: typeof start, engine: 'tug' | 'docker') =>
   `${formatValue(m[engine].min, m.unit)} to ${formatValue(m[engine].max, m.unit)}`;
 
 const raw = `${REPO}/tree/main/bench/runs/${meta.runId}`;
 const date = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(meta.date));
+const phaseNames: Record<string, string> = {
+  latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls', lifecycle: 'Commands', burst: 'Many containers',
+  'run-images': 'Startup by image', stream: 'Streaming', workload: 'Inside the container', cpu: 'CPU', network: 'Network',
+  ready: 'Ready time', restart: 'Daemon start',
+};
 
 const sections = [
   { id: 'startup', title: 'Startup' },
+  { id: 'commands', title: 'Everyday commands' },
+  { id: 'many', title: 'Many containers' },
   { id: 'memory', title: 'Memory' },
-  { id: 'logs', title: 'Reading logs' },
-  { id: 'pulls', title: 'Pulling images' },
+  { id: 'cpu', title: 'Processor time' },
+  { id: 'logs', title: 'Logs and output' },
+  { id: 'network', title: 'Networking' },
+  { id: 'inside', title: 'Inside the container' },
+  { id: 'pulls', title: 'Images' },
+  { id: 'daemon', title: 'Daemon start' },
   { id: 'targets', title: 'Against our targets' },
   { id: 'method', title: 'Method' },
   { id: 'conditions', title: 'Machine and conditions' },
@@ -40,17 +51,19 @@ const sections = [
 <Docs
   title="Benchmarks: tug vs Docker | tug"
   heading="tug and Docker, measured"
-  description={`Startup, memory, log and pull benchmarks of tug ${meta.versions.tug} against Docker ${meta.versions.docker}, with method and raw data.`}
+  description={`Startup, commands, memory, processor, network, log and image benchmarks of tug ${meta.versions.tug} against Docker ${meta.versions.docker}, with method and raw data.`}
   sections={sections}
 >
   <p>
-    On one laptop, tug ran a container {formatRatio(start)} faster than Docker with normal networking. Its daemon used
-    {formatRatio(idle)} less memory when idle, and the engine used {formatRatio(perContainer)} less for each running
-    container. Docker was faster at pulling <code>nginx</code>.
+    On {meta.machine}, tug ran a container {formatRatio(start)} faster than Docker with normal networking, and answered
+    everyday commands such as <code>ps</code>, <code>exec</code> and <code>logs</code> in about a millisecond. Each running
+    container cost the engine {formatRatio(perContainer)} less memory. Docker came out ahead on some network measurements,
+    and tug’s daemon kept memory it no longer needed after reading large logs.
   </p>
   <p class="quiet">
     Measured on {date} with tug {meta.versions.tug} and Docker {meta.versions.docker}. Every figure is the median across
-    rounds. On the charts, the thin line runs from the lowest to the highest round.
+    rounds. On the charts, the thin line runs from the lowest to the highest round. A figure marked “one round only” was
+    measured once, so it can’t show how much it varies.
   </p>
 
   <section id="startup">
@@ -63,12 +76,37 @@ const sections = [
     <BarPair metric={bare} />
     <p>
       Without a network, tug takes {show(bare, 'tug')}. Setting up the bridge, address and firewall rules accounts for the
-      rest.
+      rest. The size of the image makes no real difference: tug mounts the layers it already unpacked instead of copying
+      them.
     </p>
-    <ResultTable
-      caption={`Startup and removal: median, with the lowest and highest round`}
-      metrics={pick('start-bridge-p50', 'start-bridge-p95', 'start-none-p50', 'start-none-p95', 'remove-50')}
-    />
+    <ResultTable caption="Startup and removal: median, with the lowest and highest round" metrics={group('startup')} />
+    <ResultTable caption="run --rm by image, without a network" metrics={group('images')} />
+  </section>
+
+  <section id="commands">
+    <h2>Everyday commands</h2>
+    <p>
+      Each command timed on its own with <a href="https://github.com/sharkdp/hyperfine">hyperfine</a>, which runs it dozens
+      of times per round. Commands that only read state finish in about a millisecond with tug. Docker’s client and daemon
+      take ten milliseconds or more for the same work, and <code>ps</code> slows down as containers are added.
+    </p>
+    <BarPair metric={metric('ops-ps-100')} />
+    <BarPair metric={metric('ops-exec')} />
+    <p>
+      One row needs a caveat: <code>docker stats --no-stream</code> waits for two samples a second apart, so it measures a
+      design choice more than speed.
+    </p>
+    <ResultTable caption="Commands: median of each round’s median" metrics={group('ops')} />
+  </section>
+
+  <section id="many">
+    <h2>Many containers</h2>
+    <p>
+      Starting containers with <code>run -d</code>, either all at once or one after another, then removing them all with one
+      <code>rm -f</code>.
+    </p>
+    <BarPair metric={metric('burst-100')} />
+    <ResultTable caption="Many containers: median, with the lowest and highest round" metrics={group('burst')} />
   </section>
 
   <section id="memory">
@@ -78,49 +116,98 @@ const sections = [
       one shim per container. For tug it is <code>tugd</code> and one shim per container.
     </p>
     <BarPair metric={idle} />
+    <BarPair metric={used} />
     <BarPair metric={perContainer} />
     <p>
-      Only the first round measured daemons that had never run a container. The later rounds show what they hold on to
-      afterwards: tug went from {formatValue(idle.tug.rounds[0]!, idle.unit)} to {
-        formatValue(idle.tug.rounds.at(-1)!, idle.unit)
-      }, and Docker from {formatValue(idle.docker.rounds[0]!, idle.unit)} to {
-        formatValue(idle.docker.rounds.at(-1)!, idle.unit)
-      }.
+      Freshly started, tugd used {show(idle, 'tug')}. After the startup and log rounds it held {show(used, 'tug')} and
+      kept it, while Docker’s daemons held {show(used, 'docker')}. The memory goes back when tugd restarts. We think
+      it comes from reading large logs, and we’re looking into it.
     </p>
-    <ResultTable
-      caption="Memory: median, with the lowest and highest round"
-      metrics={pick('idle-rss', 'container-rss', 'shim-rss')}
-    />
+    <ResultTable caption="Memory: median, with the lowest and highest round" metrics={group('memory', 'scale')} />
+  </section>
+
+  <section id="cpu">
+    <h2>Processor time</h2>
+    <p>
+      Processor time used by the whole machine while running <code>run --rm alpine true</code> 100 times in a row. It
+      counts the client, the daemons, the shims and the kernel. The daemon rows count only <code>tugd</code>, or
+      <code>dockerd</code> and <code>containerd</code>.
+    </p>
+    <BarPair metric={metric('cpu-bridge')} />
+    <p>With 50 idle containers, tugd used no measurable processor time over a minute.</p>
+    <ResultTable caption="Processor time per container run" metrics={group('cpu')} />
   </section>
 
   <section id="logs">
-    <h2>Reading logs</h2>
-    <p>How fast <code>logs</code> prints the output of a finished container that wrote 64 MiB. Higher is better.</p>
-    <BarPair metric={logs} />
+    <h2>Logs and output</h2>
     <p>
-      tug was ahead in every round, but its own speed ranged from {range(logs, 'tug')}. That is too wide a spread to give
-      one multiplier.
+      Reading back the log of a finished container, and output streamed live through <code>run</code>. Higher is better
+      for the reading speed.
     </p>
-    <ResultTable caption="Log reading: median, with the lowest and highest round" metrics={pick('logs-read')} />
+    <BarPair metric={metric('logs-read')} />
+    <ResultTable caption="Logs: median, with the lowest and highest round" metrics={group('logs')} />
+    <ResultTable caption="Streaming through an attached run" metrics={group('stream')} />
+  </section>
+
+  <section id="network">
+    <h2>Networking</h2>
+    <p>
+      Throughput with <a href="https://iperf.fr/">iperf3</a> and HTTP load with <a href="https://github.com/wg/wrk">wrk</a>
+      against nginx, measured three ways: straight to the container’s address, and through a published port on
+      <code>127.0.0.1</code> and on the host’s own address. These ran for one round only.
+    </p>
+    <BarPair metric={loopback} />
+    <p>
+      The largest gap is on <code>127.0.0.1</code>. Docker passes those connections through <code>docker-proxy</code>, a
+      program that copies every byte. tug rewrites the address in the kernel with nftables. Docker was ahead in some rows,
+      such as data sent from a container to the host over the bridge, and in its slowest HTTP responses.
+    </p>
+    <ResultTable caption="Network throughput, one round" metrics={group('network')} />
+    <ResultTable caption="HTTP to nginx, one round" metrics={group('http')} />
+  </section>
+
+  <section id="inside">
+    <h2>Inside the container</h2>
+    <p>
+      Work done by the container itself, timed from the client, so each figure includes startup. Hashing 1 GiB takes the
+      same time on both engines: once a process is running, the kernel treats it the same way. The shorter tasks mostly
+      show the difference in startup.
+    </p>
+    <ResultTable caption="Work inside the container, including startup" metrics={group('workload')} />
   </section>
 
   <section id="pulls">
-    <h2>Pulling images</h2>
+    <h2>Images</h2>
     <p>
-      A cold pull from Docker Hub, with the image removed first. The network and the registry decide most of this, so treat
-      it as a check that tug isn’t far off rather than as a contest.
+      A cold pull from Docker Hub, with every test image removed first so that no shared layer was already present. The
+      bytes received matched each image’s size on both engines. This machine’s network is fast, so the times show each
+      engine’s own work of downloading, checking and unpacking.
     </p>
-    <BarPair metric={nginx} />
-    <BarPair metric={metric('pull-python')} />
-    <ResultTable
-      caption="Cold pulls: median, with the lowest and highest round"
-      metrics={pick('pull-nginx', 'pull-python')}
-    />
+    <BarPair metric={metric('pull-nginx')} />
+    <BarPair metric={metric('pull-node')} />
+    <p>
+      Docker Hub’s limit for anonymous pulls cut off part of the last round. The failed pulls are left out, so some images
+      have four rounds.
+    </p>
+    <ResultTable caption="Cold pulls: median, with the lowest and highest round" metrics={group('pull')} />
+    <ResultTable caption="Pulling an image that is already present" metrics={group('pull-warm')} />
+    <ResultTable caption="Disk space for the same six images" metrics={group('disk')} />
+  </section>
+
+  <section id="daemon">
+    <h2>Daemon start</h2>
+    <p>
+      From <code>systemctl start</code> to the first command that gets an answer, with no containers. Then the time from
+      <code>run -d -p</code> until nginx answers its first request, which is the usual wait for a service to come up.
+    </p>
+    <BarPair metric={metric('restart-daemon')} />
+    <ResultTable caption="Daemon start, one round of five starts" metrics={group('restart')} />
+    <ResultTable caption="Service ready time, one round of fifteen starts" metrics={group('ready')} />
   </section>
 
   <section id="targets">
     <h2>Against our targets</h2>
-    <p>The design for this version set four targets before any code was written. It misses most of them so far.</p>
+    <p>The design for this version set four targets before any code was written.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Targets and results">
       <table>
         <thead>
@@ -129,11 +216,17 @@ const sections = [
         <tbody>
           <tr>
             <th scope="row">Start at least 5× faster than Docker</th>
-            <td>Missed with bridge networking ({formatRatio(start)}). Met without a network ({formatRatio(bare)}).</td>
+            <td>
+              Narrowly missed with bridge networking ({formatRatio(start)}). Without a network, tug’s own times ranged from
+              {range(bare, 'tug')}, too wide to give one multiplier.
+            </td>
           </tr>
           <tr>
             <th scope="row">Idle daemon under 10 MB</th>
-            <td>Narrowly missed: {show(idle, 'tug')}, which is {(idle.tug.median * 1.048576).toFixed(1)} MB.</td>
+            <td>
+              Met when freshly started: {show(idle, 'tug')}, which is {(idle.tug.median * 1.048576).toFixed(1)} MB. Missed
+              after heavy log reads, at {show(used, 'tug')}.
+            </td>
           </tr>
           <tr>
             <th scope="row">Shim under 1 MB per container</th>
@@ -141,7 +234,7 @@ const sections = [
           </tr>
           <tr>
             <th scope="row">Pulls no slower than Docker</th>
-            <td>Mixed. Docker was faster for <code>nginx</code>, and <code>python</code> varied too much to call.</td>
+            <td>Met. tug was faster in every round, for all four images.</td>
           </tr>
         </tbody>
       </table>
@@ -152,12 +245,14 @@ const sections = [
     <h2>Method</h2>
     <ul>
       <li>
-        <strong>Same commands.</strong> The harness drives both engines through their command-line tools, so client startup
-        is part of every timing.
+        <strong>Same commands.</strong> Both engines are driven through their command-line tools, so client startup is part
+        of every timing. Both daemons ran as systemd services with their default settings.
       </li>
       <li>
         <strong>Rounds.</strong> {count('latency')} rounds for startup and logs, with 30 timed runs per engine and network
-        mode in each. {count('memory')} rounds for memory, with 50 containers. {count('pull')} rounds for pulls.
+        mode in each. {count('memory')} rounds for memory, with 50 containers. {count('pull')} rounds for pulls, and
+        {count('lifecycle')} each for commands, many containers, startup by image and streaming. {count('workload')} rounds
+        for work inside the container. One round each for processor time, networking, daemon start and ready time.
       </li>
       <li>
         <strong>Alternating order.</strong> tug goes first in odd rounds and Docker in even ones, so a slow spell doesn’t
@@ -165,16 +260,16 @@ const sections = [
       </li>
       <li>
         <strong>Quiet machine.</strong> A round only starts if the processor was at least 85% idle for the previous 10
-        seconds.
+        seconds. Every round started with it at least 99% idle.
       </li>
       <li>
-        <strong>Fresh daemons.</strong> Both engines were restarted before the first memory round
-        {meta.dockerOtherContainers === 0
-          ? ', with no other containers running.'
-          : `. Docker was also running ${meta.dockerOtherContainers} unrelated containers.`}
+        <strong>Where the single rounds came from.</strong> The processor and network rounds come from a check of the
+        suite on the same machine and build, run shortly before the main run. The time on the machine ran out before the
+        main run reached them. The disk figures come from that check too, because the rate limit stopped the main run from
+        downloading the images again.
       </li>
       <li>
-        <strong>Nothing dropped.</strong> Every completed round is in the results and in the <a href={raw}>raw data</a>.
+        <strong>Nothing hidden.</strong> Every completed round is in the results and in the <a href={raw}>raw data</a>.
       </li>
       <li>
         <strong>Rounded down.</strong> A multiplier compares the two medians and is always rounded down. If either engine’s
@@ -182,54 +277,63 @@ const sections = [
       </li>
     </ul>
     <p>
-      An <a href={`${REPO}/blob/main/bench/results-2026-12-24.md`}>earlier single run</a> showed a 6× startup advantage. It
-      was taken on a busy machine and didn’t hold up, so we replaced it.
+      The <a href={`${REPO}/blob/main/bench/results-2026-12-24-rounds.md`}>previous results</a> came from a WSL2 laptop.
+      Startup was slower there for both engines, and the memory rounds ran before any logs were read.
     </p>
   </section>
 
   <section id="conditions">
     <h2>Machine and conditions</h2>
     <p>
-      {meta.cpu} with {meta.threads} threads and {meta.memoryGiB} GiB of memory, running {meta.os} (kernel {meta.kernel}).
-      Docker {meta.versions.docker} with containerd {meta.versions.containerd} and runc {meta.versions.runc}.
+      {meta.cpu} with {meta.threads} virtual processors and {meta.memoryGiB} GiB of memory, running {meta.os} (kernel {
+        meta.kernel
+      }) in a KVM virtual machine. Docker {meta.versions.docker} with containerd {meta.versions.containerd} and runc {
+        meta.versions.runc
+      }, using its default overlayfs storage.
     </p>
-    <div class="scroll" tabindex="0" role="region" aria-label="Conditions before each round">
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">Round</th><th scope="col">Went first</th><th scope="col">Processor idle before</th>
-            <th scope="col">Started (UTC)</th>
-          </tr>
-        </thead>
-        <tbody>
-          {
-            conditions.map((c) => (
-              <tr>
-                <th scope="row">
-                  {{ latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls' }[c.kind]} {c.round}
-                </th>
-                <td>{c.order.startsWith('tug') ? 'tug' : 'Docker'}</td>
-                <td>{c.cpuIdlePct}%</td>
-                <td>{c.startedAt.slice(11, 16)}</td>
-              </tr>
-            ))
-          }
-        </tbody>
-      </table>
-    </div>
+    <details>
+      <summary>Processor idle before each round</summary>
+      <div class="scroll" tabindex="0" role="region" aria-label="Conditions before each round">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Round</th><th scope="col">Went first</th><th scope="col">Processor idle before</th>
+              <th scope="col">Started (UTC)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              conditions.map((c) => (
+                <tr>
+                  <th scope="row">
+                    {phaseNames[c.kind] ?? c.kind} {c.round}
+                  </th>
+                  <td>{c.order.startsWith('tug') ? 'tug' : 'Docker'}</td>
+                  <td>{c.cpuIdlePct}%</td>
+                  <td>{c.startedAt.slice(11, 16)}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </details>
   </section>
 
   <section id="limits">
     <h2>What this doesn’t show</h2>
     <ul>
-      <li><strong>Other machines.</strong> This is one laptop running WSL2. Expect different numbers on a server.</li>
       <li>
-        <strong>Speed inside the container.</strong> Both engines use the same kernel features, and we haven’t compared
-        processor, disk or network performance of running workloads.
+        <strong>Other machines.</strong> This is one virtual machine with four processors. Bare metal and larger machines
+        will give different numbers.
       </li>
       <li>
-        <strong>Image sizes.</strong> tug reports unpacked size and Docker 29 reports compressed size, so the numbers can’t
-        be compared.
+        <strong>Variation in the single rounds.</strong> Network throughput in particular changes from run to run, so treat
+        those rows as a rough comparison.
+      </li>
+      <li>
+        <strong>Memory at other container counts.</strong> The suite measures 10, 100 and 200 containers too, but the main
+        run didn’t get that far.
       </li>
       <li>
         <strong>Equal features.</strong> Docker does more. For example, it applies a seccomp filter to every container and
@@ -241,16 +345,17 @@ const sections = [
   <section id="reproduce">
     <h2>Run it yourself</h2>
     <p>
-      You need both daemons running. The harness removes the containers it creates, and skips pulling any image you already
-      have.
+      You need both daemons running as services, plus hyperfine, wrk, iperf3, jq and curl. The suite takes about two and a
+      half hours, removes the containers it creates, and can pick up where it left off.
     </p>
     <Command
       label="benchmark commands"
-      code={`cargo build --release -p tug-bench\nsudo ./target/release/tug-bench \\\n  --tug-cli "$PWD/target/release/tug" \\\n  --json results.json`}
+      code={`cargo build --release -p tug-bench\nsudo bench/suite/thorough.sh results\npython3 bench/suite/summarize.py results`}
     />
     <p>
-      The published rounds came from <a href={`${REPO}/blob/main/bench/run-rounds.sh`}><code>bench/run-rounds.sh</code></a>.
-      The <a href={`${REPO}/blob/main/crates/tug-bench/README.md`}>harness README</a> covers every option.
+      The suite is <a href={`${REPO}/blob/main/bench/suite/thorough.sh`}><code>bench/suite/thorough.sh</code></a>. The
+      <a href={`${REPO}/blob/main/crates/tug-bench/README.md`}>harness README</a> covers the startup, memory and log
+      measurements it runs.
     </p>
   </section>
 </Docs>

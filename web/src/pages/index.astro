@@ -7,7 +7,8 @@ import { benchmarks, formatValue, metric } from '../lib/format';
 import { INSTALL, sessionStep } from '../lib/site';
 
 const { meta } = benchmarks;
-const nginx = metric('pull-nginx');
+const used = metric('idle-rss-used');
+const upload = metric('network-container-to-host-to-the-container-s-ip');
 
 const steps = [
   { say: 'Start nginx in the background and publish a port.', ...sessionStep('tug run -d') },
@@ -57,7 +58,7 @@ const missing = [
         helper, so the engine leaves more memory for what you’re actually running.
       </p>
       <p class="small quiet">
-        Measured on one laptop ({meta.cpu}, WSL2) against Docker {meta.versions.docker}. The thin line on each bar runs
+        Measured on {meta.machine} ({meta.cpu}) against Docker {meta.versions.docker}. The thin line on each bar runs
         from the lowest to the highest round.
       </p>
     </div>
@@ -65,15 +66,17 @@ const missing = [
       <BarPair metric={metric('idle-rss')} />
       <BarPair metric={metric('container-rss')} />
       <p>
-        tug doesn’t win everything. Pulling <code>nginx</code> took {formatValue(nginx.tug.median, nginx.unit)} with tug
-        and {formatValue(nginx.docker.median, nginx.unit)} with Docker. <a href="/docs/benchmarks">See every result</a>
+        tug doesn’t win everything. After reading large logs, its daemon held on to {
+          formatValue(used.tug.median, used.unit)
+        }, and Docker sent data from a container to the host faster, at {formatValue(upload.docker.median, upload.unit)}
+        against {formatValue(upload.tug.median, upload.unit)}. <a href="/docs/benchmarks">See every result</a>
       </p>
     </div>
   </section>
 
   <section class="wrap session">
     <h2>The commands you already know</h2>
-    <p>The everyday commands and flags match Docker’s. This is a real session, recorded during the benchmark run.</p>
+    <p>The everyday commands and flags match Docker’s. This is a real session.</p>
     <ol>
       {
         steps.map(({ say, command, output }) => (

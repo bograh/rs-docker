@@ -1,0 +1,16 @@
+{"engine":"tug","image":"nginx:latest","seconds":0.600523,"rxBytes":64301035,"ok":true}
+{"engine":"tug","image":"nginx:latest","warmSeconds":0.156751}
+{"engine":"docker","image":"nginx:latest","seconds":1.425369,"rxBytes":67433864,"ok":true}
+{"engine":"docker","image":"nginx:latest","warmSeconds":0.216414}
+{"engine":"tug","image":"python:3-slim","seconds":0.462268,"rxBytes":44770608,"ok":true}
+{"engine":"tug","image":"python:3-slim","warmSeconds":0.150363}
+{"engine":"docker","image":"python:3-slim","seconds":1.232533,"rxBytes":47102841,"ok":true}
+{"engine":"docker","image":"python:3-slim","warmSeconds":0.225006}
+{"engine":"tug","image":"redis:latest","seconds":0.512254,"rxBytes":59354756,"ok":true}
+{"engine":"tug","image":"redis:latest","warmSeconds":0.152413}
+{"engine":"docker","image":"redis:latest","seconds":1.319156,"rxBytes":61471668,"ok":true}
+{"engine":"docker","image":"redis:latest","warmSeconds":0.230521}
+{"engine":"tug","image":"node:22-slim","seconds":0.606713,"rxBytes":80413659,"ok":true}
+{"engine":"tug","image":"node:22-slim","warmSeconds":0.149499}
+{"engine":"docker","image":"node:22-slim","seconds":1.698968,"rxBytes":83278806,"ok":true}
+{"engine":"docker","image":"node:22-slim","warmSeconds":0.231860}
