@@ -76,12 +76,13 @@ describe('benchmark claims', () => {
   it('still supports the hand-written conclusions', () => {
     const page = text(html['/docs/benchmarks']);
     const beats = (id: string) => metric(id).tug.max < metric(id).docker.min;
-    const docker = (id: string) => metric(id).ratio < 1;
     const claims: [string, boolean][] = [
       ['in about a millisecond', ['ops-ps-1-container', 'ops-exec', 'ops-logs-1-000-lines'].every((id) => metric(id).tug.median < 1.5)],
-      ['Docker came out ahead on some network measurements', group('network', 'http').some((m) => m.ratio < 1)],
-      ['such as data sent from a container to the host over the bridge', docker('network-container-to-host-to-the-container-s-ip')],
-      ['and in its slowest HTTP responses', docker('http-99th-percentile-latency-to-the-container-s-ip')],
+      // "Close": no stable multiplier of 1.2× or more either way on the container's own address.
+      ['Network throughput was close except through published ports on 127.0.0.1', group('network').filter((m) => m.label.endsWith('to the container\'s IP')).every((m) => !m.stable || Math.abs(Math.log(m.ratio)) < Math.log(1.2))],
+      ['so most rows give no multiplier', group('network').filter((m) => !m.stable).length > group('network').length / 2],
+      ['took over a second', metric('http-99th-percentile-latency-published-port-on-127-0-0-1').tug.max > 1000],
+      ['Memory per container stayed the same from 10 to 200 containers', spread(group('scale').filter((m) => m.label.startsWith('Engine RSS per container')).map((m) => m.tug.median)) < 1.1],
       ['The size of the image makes no real difference', spread(group('images').map((m) => m.tug.median)) < 1.2],
       ['and kept it', metric('idle-rss-used').tug.max / metric('idle-rss-used').tug.min < 1.05],
       ['The memory goes back when tugd restarts', metric('idle-rss').tug.median * 5 < metric('idle-rss-used').tug.median],
@@ -92,8 +93,7 @@ describe('benchmark claims', () => {
       ['Missed after heavy log reads', metric('idle-rss-used').tug.median * 1.048576 >= 10],
       ['Missed: 1', metric('shim-rss').tug.median >= 1000],
       ['tug was faster in every round, for all four images', group('pull').length === 4 && group('pull').every((m) => beats(m.id))],
-      ['Every round started with it at least 99% idle', benchmarks.conditions.every((c) => c.cpuIdlePct >= 99)],
-      ['These ran for one round only', group('network', 'http').every((m) => m.tug.rounds.length === 1)],
+      ['in five rounds', group('network', 'http').every((m) => m.tug.rounds.length === 5)],
     ];
     for (const [sentence, holds] of claims) {
       expect(page, sentence).toContain(sentence);

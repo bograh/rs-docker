@@ -26,7 +26,8 @@ const date = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UT
 const phaseNames: Record<string, string> = {
   latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls', lifecycle: 'Commands', burst: 'Many containers',
   'run-images': 'Startup by image', stream: 'Streaming', workload: 'Inside the container', cpu: 'CPU', network: 'Network',
-  ready: 'Ready time', restart: 'Daemon start',
+  ready: 'Ready time', restart: 'Daemon start', 'scale-10': 'Memory, 10 containers', 'scale-100': 'Memory, 100 containers',
+  'scale-200': 'Memory, 200 containers',
 };
 
 const sections = [
@@ -57,8 +58,8 @@ const sections = [
   <p>
     On {meta.machine}, tug ran a container {formatRatio(start)} faster than Docker with normal networking, and answered
     everyday commands such as <code>ps</code>, <code>exec</code> and <code>logs</code> in about a millisecond. Each running
-    container cost the engine {formatRatio(perContainer)} less memory. Docker came out ahead on some network measurements,
-    and tug’s daemon kept memory it no longer needed after reading large logs.
+    container cost the engine {formatRatio(perContainer)} less memory. Network throughput was close except through
+    published ports on <code>127.0.0.1</code>, and tug’s daemon kept memory it no longer needed after serving large logs.
   </p>
   <p class="quiet">
     Measured on {date} with tug {meta.versions.tug} and Docker {meta.versions.docker}. Every figure is the median across
@@ -120,8 +121,9 @@ const sections = [
     <BarPair metric={perContainer} />
     <p>
       Freshly started, tugd used {show(idle, 'tug')}. After the startup and log rounds it held {show(used, 'tug')} and
-      kept it, while Docker’s daemons held {show(used, 'docker')}. The memory goes back when tugd restarts. We think
-      it comes from reading large logs, and we’re looking into it.
+      kept it, while Docker’s daemons held {show(used, 'docker')}. The memory goes back when tugd restarts. It comes
+      from <code>logs</code>: tugd reads the whole log into memory to answer, and the C library keeps the freed memory for
+      reuse. Memory per container stayed the same from 10 to 200 containers.
     </p>
     <ResultTable caption="Memory: median, with the lowest and highest round" metrics={group('memory', 'scale')} />
   </section>
@@ -154,16 +156,18 @@ const sections = [
     <p>
       Throughput with <a href="https://iperf.fr/">iperf3</a> and HTTP load with <a href="https://github.com/wg/wrk">wrk</a>
       against nginx, measured three ways: straight to the container’s address, and through a published port on
-      <code>127.0.0.1</code> and on the host’s own address. These ran for one round only.
+      <code>127.0.0.1</code> and on the host’s own address, in five rounds.
     </p>
     <BarPair metric={loopback} />
     <p>
       The largest gap is on <code>127.0.0.1</code>. Docker passes those connections through <code>docker-proxy</code>, a
-      program that copies every byte. tug rewrites the address in the kernel with nftables. Docker was ahead in some rows,
-      such as data sent from a container to the host over the bridge, and in its slowest HTTP responses.
+      program that copies every byte. tug rewrites the address in the kernel with nftables. Elsewhere the two were close,
+      and throughput over the bridge changed by up to 70% between rounds, so most rows give no multiplier. In one
+      round, tug’s slowest HTTP responses on <code>127.0.0.1</code> took over a second. We couldn’t make that happen
+      again.
     </p>
-    <ResultTable caption="Network throughput, one round" metrics={group('network')} />
-    <ResultTable caption="HTTP to nginx, one round" metrics={group('http')} />
+    <ResultTable caption="Network throughput: median, with the lowest and highest round" metrics={group('network')} />
+    <ResultTable caption="HTTP to nginx: median, with the lowest and highest round" metrics={group('http')} />
   </section>
 
   <section id="inside">
@@ -201,8 +205,8 @@ const sections = [
       <code>run -d -p</code> until nginx answers its first request, which is the usual wait for a service to come up.
     </p>
     <BarPair metric={metric('restart-daemon')} />
-    <ResultTable caption="Daemon start, one round of five starts" metrics={group('restart')} />
-    <ResultTable caption="Service ready time, one round of fifteen starts" metrics={group('ready')} />
+    <ResultTable caption="Daemon start: median of five starts in each round" metrics={group('restart')} />
+    <ResultTable caption="Service ready time: median of fifteen starts in each round" metrics={group('ready')} />
   </section>
 
   <section id="targets">
@@ -251,8 +255,9 @@ const sections = [
       <li>
         <strong>Rounds.</strong> {count('latency')} rounds for startup and logs, with 30 timed runs per engine and network
         mode in each. {count('memory')} rounds for memory, with 50 containers. {count('pull')} rounds for pulls, and
-        {count('lifecycle')} each for commands, many containers, startup by image and streaming. {count('workload')} rounds
-        for work inside the container. One round each for processor time, networking, daemon start and ready time.
+        {count('lifecycle')} each for commands, many containers, startup by image, streaming, work inside the container,
+        processor time, daemon start, ready time and memory at other container counts. {count('network')} rounds for
+        networking.
       </li>
       <li>
         <strong>Alternating order.</strong> tug goes first in odd rounds and Docker in even ones, so a slow spell doesn’t
@@ -260,13 +265,12 @@ const sections = [
       </li>
       <li>
         <strong>Quiet machine.</strong> A round only starts if the processor was at least 85% idle for the previous 10
-        seconds. Every round started with it at least 99% idle.
+        seconds. Every round started with it at least {Math.min(...conditions.map((c) => c.cpuIdlePct))}% idle.
       </li>
       <li>
-        <strong>Where the single rounds came from.</strong> The processor and network rounds come from a check of the
-        suite on the same machine and build, run shortly before the main run. The time on the machine ran out before the
-        main run reached them. The disk figures come from that check too, because the rate limit stopped the main run from
-        downloading the images again.
+        <strong>Two exceptions.</strong> The disk figures come from a check of the suite on the same machine and build,
+        because Docker Hub’s rate limit stopped the main run from downloading the images again. The first round of daemon
+        start and ready time ran without the idle check, with the machine 99% idle.
       </li>
       <li>
         <strong>Nothing hidden.</strong> Every completed round is in the results and in the <a href={raw}>raw data</a>.
@@ -328,12 +332,8 @@ const sections = [
         will give different numbers.
       </li>
       <li>
-        <strong>Variation in the single rounds.</strong> Network throughput in particular changes from run to run, so treat
-        those rows as a rough comparison.
-      </li>
-      <li>
-        <strong>Memory at other container counts.</strong> The suite measures 10, 100 and 200 containers too, but the main
-        run didn’t get that far.
+        <strong>Network variation.</strong> Throughput over the bridge changes a lot from round to round on a virtual
+        machine, so treat those rows as a rough comparison.
       </li>
       <li>
         <strong>Equal features.</strong> Docker does more. For example, it applies a seccomp filter to every container and

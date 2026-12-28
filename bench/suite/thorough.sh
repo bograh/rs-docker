@@ -74,6 +74,9 @@ container_ip() {
     if [ "$1" = tug ]; then "$TUG" inspect "$2" | jq -r '.[0].state.ip_address'
     else "$DOCKER" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$2"; fi
 }
+# Marks a hyperfine round done, so a resumed run skips it, unless one of its runs failed.
+round_done() { [ -n "${HF_FAILED:-}" ] || touch "$1/.done"; HF_FAILED=; }
+
 # hyperfine for one engine: hf FILE NAME CMD [hyperfine options...]
 hf() {
     local file=$1 name=$2 cmd=$3; shift 3
@@ -91,7 +94,7 @@ hf() {
     [ -z "${SMOKE:-}" ] || keep+=(--runs 2 --warmup 0)
     set -- "${keep[@]}"
     hyperfine -N --style none --export-json "$file" -n "$name" "$@" "$cmd" > /dev/null 2>> "$out/hyperfine.err" \
-        || { log "hyperfine failed: $name ($file)"; rm -f "$file"; }
+        || { log "hyperfine failed: $name ($file)"; rm -f "$file"; HF_FAILED=1; }
 }
 
 phase_env() {
@@ -171,7 +174,7 @@ phase_pulls() {
 phase_lifecycle() {
     local r e c d
     for (( r = 1; r <= R_X; r++ )); do
-        d=$out/lifecycle/$r; mkdir -p "$d"
+        d=$out/lifecycle/$r; [ -e "$d/.done" ] && continue; mkdir -p "$d"
         wait_idle "lifecycle-$r"; log "lifecycle round $r"
         for e in $(order "$r"); do
             c=$(cli "$e"); cleanup
@@ -203,6 +206,7 @@ phase_lifecycle() {
             hf "$d/run-rm-at-100-$e.json" "$e" "$c run --rm $IMG true" --warmup 3 --runs 40
             cleanup
         done
+        round_done "$d"
     done
 }
 
@@ -240,7 +244,7 @@ phase_burst() {
 phase_run_images() {
     local r e c d img
     for (( r = 1; r <= R_X; r++ )); do
-        d=$out/run-images/$r; mkdir -p "$d"
+        d=$out/run-images/$r; [ -e "$d/.done" ] && continue; mkdir -p "$d"
         wait_idle "run-images-$r"; log "run-images round $r"
         for img in "${RUN_IMAGES[@]}"; do
             for e in $(order "$r"); do
@@ -248,6 +252,7 @@ phase_run_images() {
                 hf "$d/${img//[:\/]/_}-$e.json" "$e" "$c run --rm --network none --entrypoint true $img" --warmup 3 --runs 30
             done
         done
+        round_done "$d"
     done
 }
 
@@ -255,7 +260,7 @@ phase_run_images() {
 phase_stream() {
     local r e c d
     for (( r = 1; r <= R_X; r++ )); do
-        d=$out/stream/$r; mkdir -p "$d"
+        d=$out/stream/$r; [ -e "$d/.done" ] && continue; mkdir -p "$d"
         wait_idle "stream-$r"; log "stream round $r"
         for e in $(order "$r"); do
             c=$(cli "$e")
@@ -263,6 +268,7 @@ phase_stream() {
             hf "$d/stdout-lines-$e.json" "$e" "$c run --rm --network none $IMG sh -c 'seq 1 200000'" --warmup 1 --runs 10
             hf "$d/stdin-64m-$e.json" "$e" "bash -c 'head -c 67108864 /dev/zero | $c run --rm -i --network none $IMG wc -c'" --warmup 1 --runs 10
         done
+        round_done "$d"
     done
 }
 
@@ -271,7 +277,7 @@ phase_stream() {
 phase_workload() {
     local r e c d
     for (( r = 1; r <= R_X; r++ )); do
-        d=$out/workload/$r; mkdir -p "$d"
+        d=$out/workload/$r; [ -e "$d/.done" ] && continue; mkdir -p "$d"
         wait_idle "workload-$r"; log "workload round $r"
         for e in $(order "$r"); do
             c=$(cli "$e")
@@ -281,6 +287,7 @@ phase_workload() {
             hf "$d/rootfs-read-$e.json" "$e" "$c run --rm --network none node:22-slim sh -c 'tar -cf - /usr /opt 2>/dev/null | wc -c'" --warmup 1 --runs 10
             hf "$d/fork-1000-$e.json" "$e" "$c run --rm --network none $IMG sh -c 'i=0; while [ \$i -lt 1000 ]; do /bin/true; i=\$((i+1)); done'" --warmup 1 --runs 10
         done
+        round_done "$d"
     done
 }
 

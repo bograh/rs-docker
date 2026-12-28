@@ -8,7 +8,6 @@ import { INSTALL, sessionStep } from '../lib/site';
 
 const { meta } = benchmarks;
 const used = metric('idle-rss-used');
-const upload = metric('network-container-to-host-to-the-container-s-ip');
 
 const steps = [
   { say: 'Start nginx in the background and publish a port.', ...sessionStep('tug run -d') },
@@ -66,10 +65,9 @@ const missing = [
       <BarPair metric={metric('idle-rss')} />
       <BarPair metric={metric('container-rss')} />
       <p>
-        tug doesn’t win everything. After reading large logs, its daemon held on to {
+        One thing tug gets wrong for now: after serving large logs, its daemon held on to {
           formatValue(used.tug.median, used.unit)
-        }, and Docker sent data from a container to the host faster, at {formatValue(upload.docker.median, upload.unit)}
-        against {formatValue(upload.tug.median, upload.unit)}. <a href="/docs/benchmarks">See every result</a>
+        } until it restarted. <a href="/docs/benchmarks">See every result</a>
       </p>
     </div>
   </section>

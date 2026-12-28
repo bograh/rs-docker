@@ -15,7 +15,7 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Keep containers running while the tug daemon restarts.
 - Run on the same machine as Docker.
 
-In [tests on a 4-vCPU cloud VM](bench/results-2026-12-28.md), `run --rm alpine true` took a median of 39 ms with tug and 192 ms with Docker 29. `ps` and `exec` answered in about a millisecond, against 162 ms and 35 ms for Docker. Each running container cost the engine 1.3 MiB of memory, against 11.3 MiB for Docker. A freshly started daemon used 6.6 MiB, but it held on to 126 MiB after reading large logs, close to the 169 MiB Docker's daemons held under the same conditions.
+In [tests on a 4-vCPU cloud VM](bench/results-2026-12-28.md), `run --rm alpine true` took a median of 39 ms with tug and 192 ms with Docker 29. `ps` and `exec` answered in about a millisecond, against 162 ms and 35 ms for Docker. Each running container cost the engine 1.3 MiB of memory, against 11.3 MiB for Docker, and each container run cost the machine 44 ms of CPU time with bridge networking, against 186 ms. A freshly started daemon used 6.6 MiB, but it held on to 126 MiB after serving large logs, close to the 169 MiB Docker's daemons held under the same conditions.
 
 tug can't build images from a Dockerfile yet.
 

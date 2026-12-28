@@ -40,3 +40,29 @@
 [03:14:31] restart round 1
 [03:15:11] idle memory after the suite
 [03:15:26] suite done
+[03:32:13] suite start: cpu network scale workload ready restart
+[03:32:23] cpu round 1
+[03:35:54] cpu round 2
+[03:39:20] cpu round 3
+[03:42:53] network round 1
+[03:47:46] network round 2
+[03:52:38] network round 3
+[03:57:30] network round 4
+[04:02:24] network round 5
+[04:07:16] memory with 10 containers, round 1
+[04:07:37] memory with 10 containers, round 2
+[04:07:58] memory with 10 containers, round 3
+[04:08:19] memory with 100 containers, round 1
+[04:09:00] memory with 100 containers, round 2
+[04:09:41] memory with 100 containers, round 3
+[04:10:21] memory with 200 containers, round 1
+[04:11:21] memory with 200 containers, round 2
+[04:12:22] memory with 200 containers, round 3
+[04:13:24] workload round 1
+[04:13:34] workload round 2
+[04:13:44] workload round 3
+[04:15:45] ready round 2
+[04:16:19] ready round 3
+[04:16:53] restart round 2
+[04:17:40] restart round 3
+[04:18:17] suite done

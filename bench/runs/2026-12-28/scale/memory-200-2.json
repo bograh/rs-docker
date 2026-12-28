@@ -1,0 +1,29 @@
+[
+  {
+    "scenario": "per-container",
+    "metric": "engine RSS per container",
+    "unit": "KiB",
+    "values": {
+      "docker": 11672.86,
+      "tug": 1197.84
+    }
+  },
+  {
+    "scenario": "per-container",
+    "metric": "shim RSS (mean)",
+    "unit": "KiB",
+    "values": {
+      "docker": 11281.12,
+      "tug": 1197.8
+    }
+  },
+  {
+    "scenario": "per-container",
+    "metric": "rm -f 200 containers",
+    "unit": "s",
+    "values": {
+      "docker": 12.383569353,
+      "tug": 1.959076482
+    }
+  }
+]

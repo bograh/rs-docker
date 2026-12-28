@@ -1,6 +1,6 @@
-{"engine":"tug","net":"none","runs":100,"wallS":3.571271,"busyCpuS":3.54,"daemonCpuS":0.46}
-{"engine":"docker","net":"none","runs":100,"wallS":11.209291,"busyCpuS":10.7,"daemonCpuS":4.01}
-{"engine":"tug","net":"bridge","runs":100,"wallS":3.680294,"busyCpuS":3.53,"daemonCpuS":1.08}
-{"engine":"docker","net":"bridge","runs":100,"wallS":20.179930,"busyCpuS":21.77,"daemonCpuS":7.75}
+{"engine":"tug","net":"none","runs":100,"wallS":4.480631,"busyCpuS":1.36,"daemonCpuS":0.3}
+{"engine":"docker","net":"none","runs":100,"wallS":12.398932,"busyCpuS":12.59,"daemonCpuS":4.4}
+{"engine":"tug","net":"bridge","runs":100,"wallS":4.185328,"busyCpuS":4.37,"daemonCpuS":1.26}
+{"engine":"docker","net":"bridge","runs":100,"wallS":21.276281,"busyCpuS":18.64,"daemonCpuS":6.25}
 {"engine":"tug","idle50DaemonCpuS60":0}
 {"engine":"docker","idle50DaemonCpuS60":0.06}

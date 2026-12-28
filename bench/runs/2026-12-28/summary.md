@@ -27,6 +27,20 @@
 | shim RSS (mean) | 1336 KiB (1333–1361) | 11307 KiB (11277–11360) | 8.46× |
 | rm -f 50 containers | 0.392 s (0.382–0.417) | 4.04 s (3.89–4.18) | 10× |
 
+## Memory at other container counts
+
+| Measurement | tug | Docker | tug advantage |
+|---|---:|---:|---:|
+| engine RSS per container, 10 containers | 1331 KiB (1323–1341) | 11372 KiB (11272–11578) | 8.55× |
+| shim RSS (mean), 10 containers | 1331 KiB (1316–1341) | 11362 KiB (11222–11382) | 8.54× |
+| rm -f 10 containers | 0.107 s (0.098–0.126) | 0.865 s (0.745–0.916) | 8.05× |
+| engine RSS per container, 100 containers | 1308 KiB (1295–1309) | 11710 KiB (11695–11755) | 8.95× |
+| shim RSS (mean), 100 containers | 1303 KiB (1295–1306) | 11324 KiB (11320–11330) | 8.69× |
+| rm -f 100 containers | 0.957 s (0.911–1.03) | 6.81 s (6.67–7.01) | 7.11× |
+| engine RSS per container, 200 containers | 1316 KiB (1198–1321) | 11713 KiB (11673–11746) | 8.90× |
+| shim RSS (mean), 200 containers | 1315 KiB (1198–1316) | 11302 KiB (11281–11326) | 8.59× |
+| rm -f 200 containers | 1.93 s (1.71–1.96) | 12.2 s (12.0–12.4) | 6.32× |
+
 ## Idle daemon memory
 
 | Measurement | tug | Docker | tug advantage |
@@ -110,11 +124,11 @@
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| SHA-256 of 1 GiB | 3839 ms (3838–3840) | 3936 ms (3933–3940) | 1.03× |
-| 1,000 process spawns | 141 ms (139–144) | 234 ms (232–237) | 1.66× |
-| read node:22-slim's /usr and /opt | 128 ms (126–130) | 223 ms (206–240) | 1.74× |
-| copy /usr 3 times in the rootfs | 36.1 ms (32.3–39.9) | 140 ms (140–140) | 3.87× |
-| write 1 GiB to the rootfs (fsync) | 201 ms (199–204) | 294 ms (291–298) | 1.46× |
+| SHA-256 of 1 GiB | 3840 ms (3838–3968) | 3940 ms (3933–4071) | 1.03× (ranges overlap) |
+| 1,000 process spawns | 144 ms (139–163) | 237 ms (232–343) | 1.64× |
+| read node:22-slim's /usr and /opt | 130 ms (126–150) | 240 ms (206–260) | 1.84× |
+| copy /usr 3 times in the rootfs | 39.9 ms (32.3–45.8) | 140 ms (140–182) | 3.51× |
+| write 1 GiB to the rootfs (fsync) | 204 ms (199–281) | 298 ms (291–387) | 1.46× |
 
 ## Many containers at once
 
@@ -137,50 +151,50 @@
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| machine CPU per run --rm (no network) | 35.4 ms | 107 ms | 3.02× |
-| daemon CPU per run --rm (no network) | 4.60 ms | 40.1 ms | 8.72× |
-| wall time per run --rm, 100 in a row (no network) | 35.7 ms | 112 ms | 3.14× |
-| machine CPU per run --rm (bridge network) | 35.3 ms | 218 ms | 6.17× |
-| daemon CPU per run --rm (bridge network) | 10.8 ms | 77.5 ms | 7.18× |
-| wall time per run --rm, 100 in a row (bridge network) | 36.8 ms | 202 ms | 5.48× |
-| daemon CPU over 60 s with 50 idle containers | 0.000 ms | 60.0 ms |  |
+| machine CPU per run --rm (no network) | 13.6 ms (12.8–24.1) | 126 ms (123–163) | 9.26× |
+| daemon CPU per run --rm (no network) | 3.30 ms (3.00–4.80) | 44.0 ms (43.9–55.6) | 13× |
+| wall time per run --rm, 100 in a row (no network) | 31.7 ms (25.0–44.8) | 124 ms (120–145) | 3.91× |
+| machine CPU per run --rm (bridge network) | 43.9 ms (43.7–50.9) | 186 ms (155–213) | 4.25× |
+| daemon CPU per run --rm (bridge network) | 12.6 ms (12.6–14.0) | 62.5 ms (55.4–71.2) | 4.96× |
+| wall time per run --rm, 100 in a row (bridge network) | 41.9 ms (40.2–44.1) | 213 ms (198–231) | 5.08× |
+| daemon CPU over 60 s with 50 idle containers | 0.000 ms (0.000–0.000) | 70.0 ms (60.0–90.0) |  |
 
 ## Network throughput (iperf3, 10 s)
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| host to container, to the container's IP | 81.2 Gbit/s | 74.7 Gbit/s | 1.09× |
-| container to host, to the container's IP | 72.8 Gbit/s | 91.0 Gbit/s | Docker 1.25× |
-| host to container, published port on 127.0.0.1 | 67.7 Gbit/s | 57.1 Gbit/s | 1.19× |
-| container to host, published port on 127.0.0.1 | 71.4 Gbit/s | 65.4 Gbit/s | 1.09× |
-| host to container, published port on the host IP | 89.1 Gbit/s | 68.2 Gbit/s | 1.31× |
-| container to host, published port on the host IP | 90.8 Gbit/s | 68.3 Gbit/s | 1.33× |
+| host to container, to the container's IP | 85.1 Gbit/s (81.9–116) | 87.3 Gbit/s (70.6–121) | Docker 1.03× (ranges overlap) |
+| container to host, to the container's IP | 84.7 Gbit/s (67.1–97.0) | 77.0 Gbit/s (67.6–103) | 1.10× (ranges overlap) |
+| host to container, published port on 127.0.0.1 | 85.9 Gbit/s (85.8–108) | 69.7 Gbit/s (50.1–76.2) | 1.23× |
+| container to host, published port on 127.0.0.1 | 86.3 Gbit/s (55.6–100) | 59.8 Gbit/s (45.4–73.7) | 1.44× (ranges overlap) |
+| host to container, published port on the host IP | 105 Gbit/s (74.9–109) | 97.8 Gbit/s (64.3–113) | 1.07× (ranges overlap) |
+| container to host, published port on the host IP | 93.9 Gbit/s (83.1–106) | 82.5 Gbit/s (68.2–97.3) | 1.14× (ranges overlap) |
 
 ## HTTP to nginx (wrk, 2 threads, 50 connections, 15 s)
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| requests a second, to the container's IP | 143872 req/s | 126740 req/s | 1.14× |
-| median latency, to the container's IP | 0.246 ms | 0.330 ms | 1.34× |
-| 99th percentile latency, to the container's IP | 4.19 ms | 2.33 ms | Docker 1.80× |
-| requests a second, published port on 127.0.0.1 | 132334 req/s | 65137 req/s | 2.03× |
-| median latency, published port on 127.0.0.1 | 0.265 ms | 0.711 ms | 2.68× |
-| 99th percentile latency, published port on 127.0.0.1 | 4.05 ms | 3.32 ms | Docker 1.22× |
-| requests a second, published port on the host IP | 126078 req/s | 116556 req/s | 1.08× |
-| median latency, published port on the host IP | 0.261 ms | 0.350 ms | 1.34× |
-| 99th percentile latency, published port on the host IP | 4.09 ms | 4.04 ms | Docker 1.01× |
-| 500 sequential curl requests, new connection each | 1.92 s | 1.85 s | Docker 1.04× |
+| requests a second, to the container's IP | 135663 req/s (122395–148819) | 116601 req/s (115007–151205) | 1.16× (ranges overlap) |
+| median latency, to the container's IP | 0.227 ms (0.225–0.259) | 0.341 ms (0.259–0.358) | 1.50× (ranges overlap) |
+| 99th percentile latency, to the container's IP | 4.49 ms (4.21–5.16) | 4.31 ms (3.65–5.47) | Docker 1.04× (ranges overlap) |
+| requests a second, published port on 127.0.0.1 | 131267 req/s (83582–151131) | 65254 req/s (60975–74008) | 2.01× |
+| median latency, published port on 127.0.0.1 | 0.236 ms (0.200–0.246) | 0.695 ms (0.611–0.730) | 2.94× |
+| 99th percentile latency, published port on 127.0.0.1 | 4.70 ms (4.34–1090) | 4.61 ms (3.93–6.41) | Docker 1.02× (ranges overlap) |
+| requests a second, published port on the host IP | 131236 req/s (123903–143299) | 117614 req/s (104386–141019) | 1.12× (ranges overlap) |
+| median latency, published port on the host IP | 0.222 ms (0.188–0.241) | 0.328 ms (0.282–0.383) | 1.48× |
+| 99th percentile latency, published port on the host IP | 5.03 ms (4.20–5.13) | 4.69 ms (4.34–5.03) | Docker 1.07× (ranges overlap) |
+| 500 sequential curl requests, new connection each | 2.77 s (2.30–3.64) | 3.43 s (3.31–3.74) | 1.24× (ranges overlap) |
 
 ## Service ready time
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| run -d -p nginx until the first HTTP 200 | 42.0 ms | 127 ms | 3.02× |
+| run -d -p nginx until the first HTTP 200 | 59.9 ms (42.0–66.5) | 176 ms (127–177) | 2.93× |
 
 ## Daemon start
 
 | Measurement | tug | Docker | tug advantage |
 |---|---:|---:|---:|
-| daemon start until the CLI answers | 25.2 ms | 842 ms | 33× |
-| daemon start, Docker including containerd | 25.2 ms | 802 ms | 32× |
-| first run --rm after a start | 27.5 ms | 102 ms | 3.71× |
+| daemon start until the CLI answers | 36.6 ms (25.2–38.6) | 951 ms (842–967) | 26× |
+| daemon start, Docker including containerd | 36.6 ms (25.2–38.6) | 977 ms (802–1012) | 27× |
+| first run --rm after a start | 36.6 ms (27.5–43.2) | 189 ms (102–206) | 5.18× |

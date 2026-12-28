@@ -1157,3 +1157,534 @@ Server: Docker Engine - Community
 |---|---|---:|---:|
 | idle | daemon RSS (MiB) | 6.61 | 126.41 |
 | idle | daemon processes | 1 | 2 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1341.2 | 11578 |
+| per-container | shim RSS (mean) (KiB) | 1340.8 | 11382 |
+| per-container | rm -f 10 containers (s) | 0.13 | 0.74 |
+pulling alpine:latest on docker
+pulling alpine:latest on tug
+running per-container on docker
+running per-container on tug
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+| Scenario | Metric | docker | tug |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 11372 | 1330.8 |
+| per-container | shim RSS (mean) (KiB) | 11361.6 | 1330.8 |
+| per-container | rm -f 10 containers (s) | 0.92 | 0.1 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1323.2 | 11271.6 |
+| per-container | shim RSS (mean) (KiB) | 1316.4 | 11222.4 |
+| per-container | rm -f 10 containers (s) | 0.11 | 0.86 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1309.32 | 11754.56 |
+| per-container | shim RSS (mean) (KiB) | 1303.16 | 11323.68 |
+| per-container | rm -f 100 containers (s) | 1.03 | 7.01 |
+pulling alpine:latest on docker
+pulling alpine:latest on tug
+running per-container on docker
+running per-container on tug
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+| Scenario | Metric | docker | tug |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 11694.72 | 1308.44 |
+| per-container | shim RSS (mean) (KiB) | 11330.28 | 1306.2 |
+| per-container | rm -f 100 containers (s) | 6.81 | 0.91 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1295.16 | 11709.84 |
+| per-container | shim RSS (mean) (KiB) | 1294.52 | 11319.92 |
+| per-container | rm -f 100 containers (s) | 0.96 | 6.67 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1320.7 | 11746.5 |
+| per-container | shim RSS (mean) (KiB) | 1315.18 | 11301.7 |
+| per-container | rm -f 200 containers (s) | 1.71 | 12.01 |
+pulling alpine:latest on docker
+pulling alpine:latest on tug
+running per-container on docker
+running per-container on tug
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+| Scenario | Metric | docker | tug |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 11672.86 | 1197.84 |
+| per-container | shim RSS (mean) (KiB) | 11281.12 | 1197.8 |
+| per-container | rm -f 200 containers (s) | 12.38 | 1.96 |
+pulling alpine:latest on tug
+pulling alpine:latest on docker
+running per-container on tug
+running per-container on docker
+- Kernel: 6.18.60-instabox
+- CPU: AMD EPYC
+
+tug version:
+
+```
+Client:
+ Version:     0.1.0
+ API version: v1
+ OS/Arch:     linux/x86_64
+
+Server:
+ Version:     0.1.0
+ API version: v1
+ Kernel:      6.18.60-instabox
+ OS/Arch:     linux/x86_64
+```
+
+docker version:
+
+```
+Client: Docker Engine - Community
+ Version:           29.8.2
+ API version:       1.56
+ Go version:        go1.26.8
+ Git commit:        7fc2dff
+ Built:             Wed Sep 30 19:33:33 2026
+ OS/Arch:           linux/amd64
+ Context:           default
+
+Server: Docker Engine - Community
+ Engine:
+  Version:          29.8.2
+  API version:      1.56 (minimum version 1.40)
+  Go version:       go1.26.8
+  Git commit:       8af9fe3
+  Built:            Wed Sep 30 19:33:33 2026
+  OS/Arch:          linux/amd64
+  Experimental:     false
+ containerd:
+  Version:          v2.3.6
+  GitCommit:        ee2735368117d2eb259779949d5e75cdafec9761
+ runc:
+  Version:          1.5.1
+  GitCommit:        v1.5.1-0-g8f2685a4
+ docker-init:
+  Version:          0.19.0
+  GitCommit:        de40ad0
+```
+
+| Scenario | Metric | tug | docker |
+|---|---|---:|---:|
+| per-container | engine RSS per container (KiB) | 1315.98 | 11713.28 |
+| per-container | shim RSS (mean) (KiB) | 1315.58 | 11325.82 |
+| per-container | rm -f 200 containers (s) | 1.93 | 12.18 |

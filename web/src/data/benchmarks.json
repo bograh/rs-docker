@@ -279,16 +279,16 @@
       "round": 1,
       "order": "tug,docker",
       "cpuIdlePct": 99,
-      "load1": 2.89,
-      "startedAt": "2026-12-28T03:09:47Z"
+      "load1": 3.46,
+      "startedAt": "2026-12-28T04:13:24Z"
     },
     {
       "kind": "workload",
       "round": 2,
       "order": "docker,tug",
       "cpuIdlePct": 99,
-      "load1": 1.56,
-      "startedAt": "2026-12-28T03:11:39Z"
+      "load1": 2.92,
+      "startedAt": "2026-12-28T04:13:34Z"
     },
     {
       "kind": "ready",
@@ -311,16 +311,176 @@
       "round": 1,
       "order": "tug,docker",
       "cpuIdlePct": 99,
-      "load1": 0.81,
-      "startedAt": "2026-12-28T02:24:33Z"
+      "load1": 0.05,
+      "startedAt": "2026-12-28T03:32:23Z"
+    },
+    {
+      "kind": "cpu",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 0.27,
+      "startedAt": "2026-12-28T03:35:54Z"
+    },
+    {
+      "kind": "cpu",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 0.23,
+      "startedAt": "2026-12-28T03:39:20Z"
     },
     {
       "kind": "network",
       "round": 1,
       "order": "tug,docker",
       "cpuIdlePct": 99,
-      "load1": 0.32,
-      "startedAt": "2026-12-28T02:27:58Z"
+      "load1": 0.45,
+      "startedAt": "2026-12-28T03:42:53Z"
+    },
+    {
+      "kind": "network",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 5.39,
+      "startedAt": "2026-12-28T03:47:46Z"
+    },
+    {
+      "kind": "network",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 4.35,
+      "startedAt": "2026-12-28T03:52:38Z"
+    },
+    {
+      "kind": "network",
+      "round": 4,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 4.86,
+      "startedAt": "2026-12-28T03:57:30Z"
+    },
+    {
+      "kind": "network",
+      "round": 5,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 3.96,
+      "startedAt": "2026-12-28T04:02:24Z"
+    },
+    {
+      "kind": "scale-10",
+      "round": 1,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 5.38,
+      "startedAt": "2026-12-28T04:07:16Z"
+    },
+    {
+      "kind": "scale-10",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 4.06,
+      "startedAt": "2026-12-28T04:07:37Z"
+    },
+    {
+      "kind": "scale-10",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 97,
+      "load1": 2.9,
+      "startedAt": "2026-12-28T04:07:58Z"
+    },
+    {
+      "kind": "scale-100",
+      "round": 1,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 2.05,
+      "startedAt": "2026-12-28T04:08:19Z"
+    },
+    {
+      "kind": "scale-100",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 4.98,
+      "startedAt": "2026-12-28T04:09:00Z"
+    },
+    {
+      "kind": "scale-100",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 3.3,
+      "startedAt": "2026-12-28T04:09:41Z"
+    },
+    {
+      "kind": "scale-200",
+      "round": 1,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 4.44,
+      "startedAt": "2026-12-28T04:10:21Z"
+    },
+    {
+      "kind": "scale-200",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 6.34,
+      "startedAt": "2026-12-28T04:11:20Z"
+    },
+    {
+      "kind": "scale-200",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 6.38,
+      "startedAt": "2026-12-28T04:12:22Z"
+    },
+    {
+      "kind": "workload",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 2.47,
+      "startedAt": "2026-12-28T04:13:44Z"
+    },
+    {
+      "kind": "ready",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 1.69,
+      "startedAt": "2026-12-28T04:15:45Z"
+    },
+    {
+      "kind": "ready",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 1.13,
+      "startedAt": "2026-12-28T04:16:19Z"
+    },
+    {
+      "kind": "restart",
+      "round": 2,
+      "order": "docker,tug",
+      "cpuIdlePct": 99,
+      "load1": 1.12,
+      "startedAt": "2026-12-28T04:16:53Z"
+    },
+    {
+      "kind": "restart",
+      "round": 3,
+      "order": "tug,docker",
+      "cpuIdlePct": 99,
+      "load1": 0.67,
+      "startedAt": "2026-12-28T04:17:40Z"
     }
   ],
   "metrics": [
@@ -798,6 +958,267 @@
         ]
       },
       "ratio": 10.311087964614499,
+      "stable": true
+    },
+    {
+      "id": "scale-engine-rss-per-container-10-containers",
+      "group": "scale",
+      "label": "Engine RSS per container, 10 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1330.8,
+        "min": 1323.2,
+        "max": 1341.2,
+        "rounds": [
+          1341.2,
+          1330.8,
+          1323.2
+        ]
+      },
+      "docker": {
+        "median": 11372,
+        "min": 11271.6,
+        "max": 11578,
+        "rounds": [
+          11578,
+          11372,
+          11271.6
+        ]
+      },
+      "ratio": 8.545235948301773,
+      "stable": true
+    },
+    {
+      "id": "scale-shim-rss-mean-10-containers",
+      "group": "scale",
+      "label": "Shim RSS (mean), 10 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1330.8,
+        "min": 1316.4,
+        "max": 1340.8,
+        "rounds": [
+          1340.8,
+          1330.8,
+          1316.4
+        ]
+      },
+      "docker": {
+        "median": 11361.6,
+        "min": 11222.4,
+        "max": 11382,
+        "rounds": [
+          11382,
+          11361.6,
+          11222.4
+        ]
+      },
+      "ratio": 8.537421100090173,
+      "stable": true
+    },
+    {
+      "id": "scale-rm-f-10-containers",
+      "group": "scale",
+      "label": "rm -f 10 containers",
+      "unit": "s",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 0.107432037,
+        "min": 0.097572342,
+        "max": 0.125615722,
+        "rounds": [
+          0.125615722,
+          0.097572342,
+          0.107432037
+        ]
+      },
+      "docker": {
+        "median": 0.864909736,
+        "min": 0.744789019,
+        "max": 0.915635592,
+        "rounds": [
+          0.744789019,
+          0.915635592,
+          0.864909736
+        ]
+      },
+      "ratio": 8.050761766715826,
+      "stable": true
+    },
+    {
+      "id": "scale-engine-rss-per-container-100-containers",
+      "group": "scale",
+      "label": "Engine RSS per container, 100 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1308.44,
+        "min": 1295.16,
+        "max": 1309.32,
+        "rounds": [
+          1309.32,
+          1308.44,
+          1295.16
+        ]
+      },
+      "docker": {
+        "median": 11709.84,
+        "min": 11694.72,
+        "max": 11754.56,
+        "rounds": [
+          11754.56,
+          11694.72,
+          11709.84
+        ]
+      },
+      "ratio": 8.949466540307542,
+      "stable": true
+    },
+    {
+      "id": "scale-shim-rss-mean-100-containers",
+      "group": "scale",
+      "label": "Shim RSS (mean), 100 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1303.16,
+        "min": 1294.52,
+        "max": 1306.2,
+        "rounds": [
+          1303.16,
+          1306.2,
+          1294.52
+        ]
+      },
+      "docker": {
+        "median": 11323.68,
+        "min": 11319.92,
+        "max": 11330.28,
+        "rounds": [
+          11323.68,
+          11330.28,
+          11319.92
+        ]
+      },
+      "ratio": 8.689401147978758,
+      "stable": true
+    },
+    {
+      "id": "scale-rm-f-100-containers",
+      "group": "scale",
+      "label": "rm -f 100 containers",
+      "unit": "s",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 0.957099511,
+        "min": 0.910604743,
+        "max": 1.032813373,
+        "rounds": [
+          1.032813373,
+          0.910604743,
+          0.957099511
+        ]
+      },
+      "docker": {
+        "median": 6.808047131,
+        "min": 6.674148851,
+        "max": 7.006968902,
+        "rounds": [
+          7.006968902,
+          6.808047131,
+          6.674148851
+        ]
+      },
+      "ratio": 7.1132071981593565,
+      "stable": true
+    },
+    {
+      "id": "scale-engine-rss-per-container-200-containers",
+      "group": "scale",
+      "label": "Engine RSS per container, 200 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1315.98,
+        "min": 1197.84,
+        "max": 1320.7,
+        "rounds": [
+          1320.7,
+          1197.84,
+          1315.98
+        ]
+      },
+      "docker": {
+        "median": 11713.28,
+        "min": 11672.86,
+        "max": 11746.5,
+        "rounds": [
+          11746.5,
+          11672.86,
+          11713.28
+        ]
+      },
+      "ratio": 8.900803963586073,
+      "stable": true
+    },
+    {
+      "id": "scale-shim-rss-mean-200-containers",
+      "group": "scale",
+      "label": "Shim RSS (mean), 200 containers",
+      "unit": "KiB",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1315.18,
+        "min": 1197.8,
+        "max": 1315.58,
+        "rounds": [
+          1315.18,
+          1197.8,
+          1315.58
+        ]
+      },
+      "docker": {
+        "median": 11301.7,
+        "min": 11281.12,
+        "max": 11325.82,
+        "rounds": [
+          11301.7,
+          11281.12,
+          11325.82
+        ]
+      },
+      "ratio": 8.59327240377743,
+      "stable": true
+    },
+    {
+      "id": "scale-rm-f-200-containers",
+      "group": "scale",
+      "label": "rm -f 200 containers",
+      "unit": "s",
+      "lowerIsBetter": true,
+      "tug": {
+        "median": 1.928022264,
+        "min": 1.706161853,
+        "max": 1.959076482,
+        "rounds": [
+          1.706161853,
+          1.959076482,
+          1.928022264
+        ]
+      },
+      "docker": {
+        "median": 12.18122761,
+        "min": 12.010059043,
+        "max": 12.383569353,
+        "rounds": [
+          12.010059043,
+          12.383569353,
+          12.18122761
+        ]
+      },
+      "ratio": 6.317991154691355,
       "stable": true
     },
     {
@@ -1865,24 +2286,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 3838.5965967499997,
+        "median": 3839.5087055,
         "min": 3837.684488,
-        "max": 3839.5087055,
+        "max": 3968.4145595,
         "rounds": [
           3837.684488,
-          3839.5087055
+          3839.5087055,
+          3968.4145595
         ]
       },
       "docker": {
-        "median": 3936.3493445000004,
+        "median": 3939.887644,
         "min": 3932.8110450000004,
-        "max": 3939.887644,
+        "max": 4071.1026525000007,
         "rounds": [
           3932.8110450000004,
-          3939.887644
+          3939.887644,
+          4071.1026525000007
         ]
       },
-      "ratio": 1.0254657516845518,
+      "ratio": 1.0261436934252055,
       "stable": true
     },
     {
@@ -1892,24 +2315,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 141.35140174999998,
+        "median": 144.0346655,
         "min": 138.668138,
-        "max": 144.0346655,
+        "max": 163.3353525,
         "rounds": [
           138.668138,
-          144.0346655
+          144.0346655,
+          163.3353525
         ]
       },
       "docker": {
-        "median": 234.33368275000004,
+        "median": 236.89835100000002,
         "min": 231.76901450000003,
-        "max": 236.89835100000002,
+        "max": 342.60457850000006,
         "rounds": [
           231.76901450000003,
-          236.89835100000002
+          236.89835100000002,
+          342.60457850000006
         ]
       },
-      "ratio": 1.6578094015965432,
+      "ratio": 1.6447314969464766,
       "stable": true
     },
     {
@@ -1919,24 +2344,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 128.21662725000002,
+        "median": 130.13926,
         "min": 126.29399450000001,
-        "max": 130.13926,
+        "max": 149.84681650000002,
         "rounds": [
           130.13926,
-          126.29399450000001
+          126.29399450000001,
+          149.84681650000002
         ]
       },
       "docker": {
-        "median": 222.97054450000002,
+        "median": 239.73921400000003,
         "min": 206.201875,
-        "max": 239.73921400000003,
+        "max": 260.452536,
         "rounds": [
           239.73921400000003,
-          206.201875
+          206.201875,
+          260.452536
         ]
       },
-      "ratio": 1.7390142704755946,
+      "ratio": 1.842174406093903,
       "stable": true
     },
     {
@@ -1946,24 +2373,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 36.086339249999995,
+        "median": 39.920922999999995,
         "min": 32.2517555,
-        "max": 39.920922999999995,
+        "max": 45.845503,
         "rounds": [
           39.920922999999995,
-          32.2517555
+          32.2517555,
+          45.845503
         ]
       },
       "docker": {
-        "median": 139.78704150000002,
+        "median": 140.01136350000002,
         "min": 139.56271950000001,
-        "max": 140.01136350000002,
+        "max": 181.63823100000002,
         "rounds": [
           139.56271950000001,
-          140.01136350000002
+          140.01136350000002,
+          181.63823100000002
         ]
       },
-      "ratio": 3.8736830724662665,
+      "ratio": 3.50721759364131,
       "stable": true
     },
     {
@@ -1973,24 +2402,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 201.48370325000002,
+        "median": 203.71653150000003,
         "min": 199.250875,
-        "max": 203.71653150000003,
+        "max": 280.6616805,
         "rounds": [
           199.250875,
-          203.71653150000003
+          203.71653150000003,
+          280.6616805
         ]
       },
       "docker": {
-        "median": 294.11442425,
+        "median": 297.6305225,
         "min": 290.59832600000004,
-        "max": 297.6305225,
+        "max": 387.0647935,
         "rounds": [
           297.6305225,
-          290.59832600000004
+          290.59832600000004,
+          387.0647935
         ]
       },
-      "ratio": 1.4597429941272433,
+      "ratio": 1.4610032887782598,
       "stable": true
     },
     {
@@ -2348,22 +2779,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 35.4,
-        "min": 35.4,
-        "max": 35.4,
+        "median": 13.600000000000001,
+        "min": 12.8,
+        "max": 24.1,
         "rounds": [
-          35.4
+          13.600000000000001,
+          12.8,
+          24.1
         ]
       },
       "docker": {
-        "median": 107,
-        "min": 107,
-        "max": 107,
+        "median": 125.9,
+        "min": 122.69999999999999,
+        "max": 163.39999999999998,
         "rounds": [
-          107
+          125.9,
+          122.69999999999999,
+          163.39999999999998
         ]
       },
-      "ratio": 3.0225988700564974,
+      "ratio": 9.25735294117647,
       "stable": false
     },
     {
@@ -2373,22 +2808,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 4.6,
-        "min": 4.6,
-        "max": 4.6,
+        "median": 3.3,
+        "min": 3,
+        "max": 4.8,
         "rounds": [
-          4.6
+          3,
+          3.3,
+          4.8
         ]
       },
       "docker": {
-        "median": 40.099999999999994,
-        "min": 40.099999999999994,
-        "max": 40.099999999999994,
+        "median": 44.00000000000001,
+        "min": 43.89999999999999,
+        "max": 55.599999999999994,
         "rounds": [
-          40.099999999999994
+          44.00000000000001,
+          43.89999999999999,
+          55.599999999999994
         ]
       },
-      "ratio": 8.717391304347826,
+      "ratio": 13.333333333333336,
       "stable": false
     },
     {
@@ -2398,22 +2837,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 35.71271,
-        "min": 35.71271,
-        "max": 35.71271,
+        "median": 31.729180000000003,
+        "min": 25.04531,
+        "max": 44.806309999999996,
         "rounds": [
-          35.71271
+          44.806309999999996,
+          25.04531,
+          31.729180000000003
         ]
       },
       "docker": {
-        "median": 112.09291,
-        "min": 112.09291,
-        "max": 112.09291,
+        "median": 123.98932,
+        "min": 120.25841,
+        "max": 144.5121,
         "rounds": [
-          112.09291
+          123.98932,
+          120.25841,
+          144.5121
         ]
       },
-      "ratio": 3.1387399612070883,
+      "ratio": 3.907737924522474,
       "stable": false
     },
     {
@@ -2423,23 +2866,27 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 35.3,
-        "min": 35.3,
-        "max": 35.3,
+        "median": 43.89999999999999,
+        "min": 43.7,
+        "max": 50.9,
         "rounds": [
-          35.3
+          43.7,
+          43.89999999999999,
+          50.9
         ]
       },
       "docker": {
-        "median": 217.70000000000002,
-        "min": 217.70000000000002,
-        "max": 217.70000000000002,
+        "median": 186.4,
+        "min": 155.29999999999998,
+        "max": 212.89999999999998,
         "rounds": [
-          217.70000000000002
+          186.4,
+          155.29999999999998,
+          212.89999999999998
         ]
       },
-      "ratio": 6.167138810198301,
-      "stable": false
+      "ratio": 4.246013667425969,
+      "stable": true
     },
     {
       "id": "cpu-daemon-cpu-per-run-rm-bridge-network",
@@ -2448,23 +2895,27 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 10.8,
-        "min": 10.8,
-        "max": 10.8,
+        "median": 12.6,
+        "min": 12.6,
+        "max": 13.999999999999998,
         "rounds": [
-          10.8
+          12.6,
+          12.6,
+          13.999999999999998
         ]
       },
       "docker": {
-        "median": 77.5,
-        "min": 77.5,
-        "max": 77.5,
+        "median": 62.5,
+        "min": 55.4,
+        "max": 71.2,
         "rounds": [
-          77.5
+          62.5,
+          55.4,
+          71.2
         ]
       },
-      "ratio": 7.175925925925926,
-      "stable": false
+      "ratio": 4.9603174603174605,
+      "stable": true
     },
     {
       "id": "cpu-wall-time-per-run-rm-100-in-a-row-bridge-network",
@@ -2473,23 +2924,27 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 36.80294,
-        "min": 36.80294,
-        "max": 36.80294,
+        "median": 41.85328,
+        "min": 40.22145,
+        "max": 44.068709999999996,
         "rounds": [
-          36.80294
+          41.85328,
+          40.22145,
+          44.068709999999996
         ]
       },
       "docker": {
-        "median": 201.7993,
-        "min": 201.7993,
-        "max": 201.7993,
+        "median": 212.76281,
+        "min": 197.60313,
+        "max": 230.74237,
         "rounds": [
-          201.7993
+          212.76281,
+          197.60313,
+          230.74237
         ]
       },
-      "ratio": 5.483238567353586,
-      "stable": false
+      "ratio": 5.083539689123529,
+      "stable": true
     },
     {
       "id": "network-host-to-container-to-the-container-s-ip",
@@ -2498,22 +2953,30 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 81.179,
-        "min": 81.179,
-        "max": 81.179,
+        "median": 85.053,
+        "min": 81.903,
+        "max": 115.519,
         "rounds": [
-          81.179
+          84.619,
+          85.053,
+          81.903,
+          114.599,
+          115.519
         ]
       },
       "docker": {
-        "median": 74.669,
-        "min": 74.669,
-        "max": 74.669,
+        "median": 87.321,
+        "min": 70.586,
+        "max": 121.055,
         "rounds": [
-          74.669
+          86.946,
+          121.055,
+          87.321,
+          94.445,
+          70.586
         ]
       },
-      "ratio": 1.0871847754757664,
+      "ratio": 0.9740268663895283,
       "stable": false
     },
     {
@@ -2523,22 +2986,30 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 72.77,
-        "min": 72.77,
-        "max": 72.77,
+        "median": 84.66,
+        "min": 67.053,
+        "max": 96.951,
         "rounds": [
-          72.77
+          67.053,
+          96.951,
+          81.805,
+          84.66,
+          91.438
         ]
       },
       "docker": {
-        "median": 91.05,
-        "min": 91.05,
-        "max": 91.05,
+        "median": 76.96,
+        "min": 67.593,
+        "max": 102.724,
         "rounds": [
-          91.05
+          102.724,
+          76.96,
+          67.593,
+          81.338,
+          73.635
         ]
       },
-      "ratio": 0.7992311916529379,
+      "ratio": 1.100051975051975,
       "stable": false
     },
     {
@@ -2548,22 +3019,30 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 67.709,
-        "min": 67.709,
-        "max": 67.709,
+        "median": 85.948,
+        "min": 85.758,
+        "max": 108.39,
         "rounds": [
-          67.709
+          104.337,
+          85.889,
+          85.758,
+          85.948,
+          108.39
         ]
       },
       "docker": {
-        "median": 57.053,
-        "min": 57.053,
-        "max": 57.053,
+        "median": 69.737,
+        "min": 50.059,
+        "max": 76.235,
         "rounds": [
-          57.053
+          71.602,
+          76.235,
+          53.657,
+          69.737,
+          50.059
         ]
       },
-      "ratio": 1.1867737016458382,
+      "ratio": 1.2324590963190272,
       "stable": false
     },
     {
@@ -2573,22 +3052,30 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 71.38,
-        "min": 71.38,
-        "max": 71.38,
+        "median": 86.315,
+        "min": 55.596,
+        "max": 100.325,
         "rounds": [
-          71.38
+          100.325,
+          69.956,
+          55.596,
+          86.315,
+          87.745
         ]
       },
       "docker": {
-        "median": 65.405,
-        "min": 65.405,
-        "max": 65.405,
+        "median": 59.75,
+        "min": 45.448,
+        "max": 73.694,
         "rounds": [
-          65.405
+          59.75,
+          69.591,
+          73.694,
+          45.448,
+          51.8
         ]
       },
-      "ratio": 1.0913538720281324,
+      "ratio": 1.444602510460251,
       "stable": false
     },
     {
@@ -2598,22 +3085,30 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 89.131,
-        "min": 89.131,
-        "max": 89.131,
+        "median": 104.607,
+        "min": 74.908,
+        "max": 109.02,
         "rounds": [
-          89.131
+          109.02,
+          104.607,
+          74.908,
+          95.99,
+          107.975
         ]
       },
       "docker": {
-        "median": 68.18,
-        "min": 68.18,
-        "max": 68.18,
+        "median": 97.753,
+        "min": 64.269,
+        "max": 112.887,
         "rounds": [
-          68.18
+          94.639,
+          110.736,
+          112.887,
+          64.269,
+          97.753
         ]
       },
-      "ratio": 1.307289527720739,
+      "ratio": 1.0701154951766185,
       "stable": false
     },
     {
@@ -2623,23 +3118,31 @@
       "unit": "Gbit/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 90.802,
-        "min": 90.802,
-        "max": 90.802,
+        "median": 93.939,
+        "min": 83.107,
+        "max": 106.202,
         "rounds": [
-          90.802
+          96.749,
+          93.143,
+          83.107,
+          106.202,
+          93.939
         ]
       },
       "docker": {
-        "median": 68.299,
-        "min": 68.299,
-        "max": 68.299,
+        "median": 82.548,
+        "min": 68.225,
+        "max": 97.34,
         "rounds": [
-          68.299
+          97.34,
+          82.548,
+          94.212,
+          68.225,
+          74.134
         ]
       },
-      "ratio": 1.3294777375949867,
-      "stable": false
+      "ratio": 1.1379924407617386,
+      "stable": true
     },
     {
       "id": "http-requests-a-second-to-the-container-s-ip",
@@ -2648,23 +3151,31 @@
       "unit": "req/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 143871.91,
-        "min": 143871.91,
-        "max": 143871.91,
+        "median": 135663.32,
+        "min": 122394.9,
+        "max": 148819.14,
         "rounds": [
-          143871.91
+          148819.14,
+          122394.9,
+          144029,
+          130870.74,
+          135663.32
         ]
       },
       "docker": {
-        "median": 126740.39,
-        "min": 126740.39,
-        "max": 126740.39,
+        "median": 116600.91,
+        "min": 115006.56,
+        "max": 151204.73,
         "rounds": [
-          126740.39
+          116549.29,
+          116600.91,
+          151204.73,
+          115006.56,
+          149291.21
         ]
       },
-      "ratio": 1.135170169509499,
-      "stable": false
+      "ratio": 1.1634842300973467,
+      "stable": true
     },
     {
       "id": "http-median-latency-to-the-container-s-ip",
@@ -2673,23 +3184,31 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 0.246,
-        "min": 0.246,
-        "max": 0.246,
+        "median": 0.227,
+        "min": 0.225,
+        "max": 0.259,
         "rounds": [
-          0.246
+          0.23700000000000002,
+          0.227,
+          0.227,
+          0.225,
+          0.259
         ]
       },
       "docker": {
-        "median": 0.33,
-        "min": 0.33,
-        "max": 0.33,
+        "median": 0.341,
+        "min": 0.259,
+        "max": 0.358,
         "rounds": [
-          0.33
+          0.355,
+          0.341,
+          0.273,
+          0.358,
+          0.259
         ]
       },
-      "ratio": 1.3414634146341464,
-      "stable": false
+      "ratio": 1.5022026431718063,
+      "stable": true
     },
     {
       "id": "http-99th-percentile-latency-to-the-container-s-ip",
@@ -2698,23 +3217,31 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 4.19,
-        "min": 4.19,
-        "max": 4.19,
+        "median": 4.49,
+        "min": 4.21,
+        "max": 5.16,
         "rounds": [
-          4.19
+          4.49,
+          5.11,
+          4.21,
+          5.16,
+          4.27
         ]
       },
       "docker": {
-        "median": 2.33,
-        "min": 2.33,
-        "max": 2.33,
+        "median": 4.31,
+        "min": 3.65,
+        "max": 5.47,
         "rounds": [
-          2.33
+          4.31,
+          4.56,
+          3.65,
+          4.14,
+          5.47
         ]
       },
-      "ratio": 0.5560859188544153,
-      "stable": false
+      "ratio": 0.9599109131403116,
+      "stable": true
     },
     {
       "id": "http-loopback",
@@ -2723,22 +3250,30 @@
       "unit": "req/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 132334,
-        "min": 132334,
-        "max": 132334,
+        "median": 131267.35,
+        "min": 83582.27,
+        "max": 151130.9,
         "rounds": [
-          132334
+          83582.27,
+          124944.57,
+          135114.04,
+          151130.9,
+          131267.35
         ]
       },
       "docker": {
-        "median": 65137.36,
-        "min": 65137.36,
-        "max": 65137.36,
+        "median": 65254.25,
+        "min": 60975.49,
+        "max": 74008.29,
         "rounds": [
-          65137.36
+          63605.9,
+          65776.39,
+          65254.25,
+          60975.49,
+          74008.29
         ]
       },
-      "ratio": 2.031614422199487,
+      "ratio": 2.0116291276047154,
       "stable": false
     },
     {
@@ -2748,23 +3283,31 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 0.265,
-        "min": 0.265,
-        "max": 0.265,
+        "median": 0.23600000000000002,
+        "min": 0.2,
+        "max": 0.246,
         "rounds": [
-          0.265
+          0.246,
+          0.232,
+          0.23600000000000002,
+          0.2,
+          0.23700000000000002
         ]
       },
       "docker": {
-        "median": 0.711,
-        "min": 0.711,
-        "max": 0.711,
+        "median": 0.6950000000000001,
+        "min": 0.611,
+        "max": 0.73,
         "rounds": [
-          0.711
+          0.6950000000000001,
+          0.682,
+          0.6970000000000001,
+          0.73,
+          0.611
         ]
       },
-      "ratio": 2.683018867924528,
-      "stable": false
+      "ratio": 2.944915254237288,
+      "stable": true
     },
     {
       "id": "http-99th-percentile-latency-published-port-on-127-0-0-1",
@@ -2773,22 +3316,30 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 4.05,
-        "min": 4.05,
-        "max": 4.05,
+        "median": 4.7,
+        "min": 4.34,
+        "max": 1090,
         "rounds": [
-          4.05
+          1090,
+          4.59,
+          4.34,
+          4.84,
+          4.7
         ]
       },
       "docker": {
-        "median": 3.32,
-        "min": 3.32,
-        "max": 3.32,
+        "median": 4.61,
+        "min": 3.93,
+        "max": 6.41,
         "rounds": [
-          3.32
+          5.63,
+          4.61,
+          4.45,
+          6.41,
+          3.93
         ]
       },
-      "ratio": 0.8197530864197531,
+      "ratio": 0.9808510638297873,
       "stable": false
     },
     {
@@ -2798,23 +3349,31 @@
       "unit": "req/s",
       "lowerIsBetter": false,
       "tug": {
-        "median": 126078.34,
-        "min": 126078.34,
-        "max": 126078.34,
+        "median": 131235.87,
+        "min": 123903.08,
+        "max": 143298.86,
         "rounds": [
-          126078.34
+          124598.02,
+          131235.87,
+          143298.86,
+          123903.08,
+          133128.35
         ]
       },
       "docker": {
-        "median": 116555.64,
-        "min": 116555.64,
-        "max": 116555.64,
+        "median": 117613.78,
+        "min": 104386.13,
+        "max": 141018.59,
         "rounds": [
-          116555.64
+          104386.13,
+          110976.7,
+          122863.02,
+          117613.78,
+          141018.59
         ]
       },
-      "ratio": 1.0817008940965878,
-      "stable": false
+      "ratio": 1.1158205271525157,
+      "stable": true
     },
     {
       "id": "http-median-latency-published-port-on-the-host-ip",
@@ -2823,23 +3382,31 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 0.261,
-        "min": 0.261,
-        "max": 0.261,
+        "median": 0.222,
+        "min": 0.188,
+        "max": 0.241,
         "rounds": [
-          0.261
+          0.222,
+          0.227,
+          0.188,
+          0.241,
+          0.20700000000000002
         ]
       },
       "docker": {
-        "median": 0.35000000000000003,
-        "min": 0.35000000000000003,
-        "max": 0.35000000000000003,
+        "median": 0.328,
+        "min": 0.28200000000000003,
+        "max": 0.383,
         "rounds": [
-          0.35000000000000003
+          0.383,
+          0.358,
+          0.323,
+          0.328,
+          0.28200000000000003
         ]
       },
-      "ratio": 1.3409961685823755,
-      "stable": false
+      "ratio": 1.4774774774774775,
+      "stable": true
     },
     {
       "id": "http-99th-percentile-latency-published-port-on-the-host-ip",
@@ -2848,23 +3415,31 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 4.09,
-        "min": 4.09,
-        "max": 4.09,
+        "median": 5.03,
+        "min": 4.2,
+        "max": 5.13,
         "rounds": [
-          4.09
+          5.03,
+          4.2,
+          5.06,
+          4.76,
+          5.13
         ]
       },
       "docker": {
-        "median": 4.04,
-        "min": 4.04,
-        "max": 4.04,
+        "median": 4.69,
+        "min": 4.34,
+        "max": 5.03,
         "rounds": [
-          4.04
+          4.93,
+          4.34,
+          5.03,
+          4.69,
+          4.58
         ]
       },
-      "ratio": 0.9877750611246944,
-      "stable": false
+      "ratio": 0.9324055666003976,
+      "stable": true
     },
     {
       "id": "http-500-sequential-curl-requests-new-connection-each",
@@ -2873,22 +3448,30 @@
       "unit": "s",
       "lowerIsBetter": true,
       "tug": {
-        "median": 1.924034,
-        "min": 1.924034,
-        "max": 1.924034,
+        "median": 2.772124,
+        "min": 2.297846,
+        "max": 3.640253,
         "rounds": [
-          1.924034
+          3.10699,
+          2.297846,
+          2.772124,
+          3.640253,
+          2.609721
         ]
       },
       "docker": {
-        "median": 1.850791,
-        "min": 1.850791,
-        "max": 1.850791,
+        "median": 3.426924,
+        "min": 3.306954,
+        "max": 3.736101,
         "rounds": [
-          1.850791
+          3.399734,
+          3.306954,
+          3.428091,
+          3.736101,
+          3.426924
         ]
       },
-      "ratio": 0.9619325853909027,
+      "ratio": 1.236208769881867,
       "stable": false
     },
     {
@@ -2898,22 +3481,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 41.972,
+        "median": 59.896,
         "min": 41.972,
-        "max": 41.972,
+        "max": 66.451,
         "rounds": [
-          41.972
+          41.972,
+          66.451,
+          59.896
         ]
       },
       "docker": {
-        "median": 126.61900000000001,
+        "median": 175.614,
         "min": 126.61900000000001,
-        "max": 126.61900000000001,
+        "max": 177.451,
         "rounds": [
-          126.61900000000001
+          126.61900000000001,
+          175.614,
+          177.451
         ]
       },
-      "ratio": 3.0167492614123703,
+      "ratio": 2.931982102310672,
       "stable": false
     },
     {
@@ -2923,22 +3510,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 25.162,
+        "median": 36.65,
         "min": 25.162,
-        "max": 25.162,
+        "max": 38.628,
         "rounds": [
-          25.162
+          25.162,
+          38.628,
+          36.65
         ]
       },
       "docker": {
-        "median": 842.043,
+        "median": 950.881,
         "min": 842.043,
-        "max": 842.043,
+        "max": 966.876,
         "rounds": [
-          842.043
+          842.043,
+          950.881,
+          966.876
         ]
       },
-      "ratio": 33.46486765757889,
+      "ratio": 25.944911323328785,
       "stable": false
     },
     {
@@ -2948,22 +3539,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 25.162,
+        "median": 36.65,
         "min": 25.162,
-        "max": 25.162,
+        "max": 38.628,
         "rounds": [
-          25.162
+          25.162,
+          38.628,
+          36.65
         ]
       },
       "docker": {
-        "median": 802.1930000000001,
+        "median": 977.244,
         "min": 802.1930000000001,
-        "max": 802.1930000000001,
+        "max": 1011.7069999999999,
         "rounds": [
-          802.1930000000001
+          802.1930000000001,
+          1011.7069999999999,
+          977.244
         ]
       },
-      "ratio": 31.881130275812737,
+      "ratio": 26.66422919508868,
       "stable": false
     },
     {
@@ -2973,22 +3568,26 @@
       "unit": "ms",
       "lowerIsBetter": true,
       "tug": {
-        "median": 27.517,
+        "median": 36.559000000000005,
         "min": 27.517,
-        "max": 27.517,
+        "max": 43.191,
         "rounds": [
-          27.517
+          27.517,
+          36.559000000000005,
+          43.191
         ]
       },
       "docker": {
-        "median": 102.09400000000001,
+        "median": 189.265,
         "min": 102.09400000000001,
-        "max": 102.09400000000001,
+        "max": 206.35,
         "rounds": [
-          102.09400000000001
+          102.09400000000001,
+          189.265,
+          206.35
         ]
       },
-      "ratio": 3.7102155031435116,
+      "ratio": 5.176974206077846,
       "stable": false
     }
   ]
