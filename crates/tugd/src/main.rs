@@ -19,6 +19,7 @@ use tug_runtime::seccomp;
 use tugd::container::{ContainerStore, lifecycle};
 use tugd::daemon::{Config, Daemon};
 use tugd::network::BridgeNetwork;
+use tugd::volumes::VolumeStore;
 use tugd::{api, sys};
 
 /// How long open connections (event streams, follows) get to finish after SIGTERM.
@@ -176,6 +177,8 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
     let containers_dir = config.containers_dir();
     let containers = ContainerStore::load(&containers_dir)
         .map_err(|e| format!("loading containers from {}: {e}", containers_dir.display()))?;
+    let volumes =
+        VolumeStore::open(&config.root).map_err(|e| format!("opening volumes in {}: {e}", config.root.display()))?;
     // Probes nft and netlink, which block.
     let net_config = config.net.clone();
     let network = Arc::new(
@@ -183,7 +186,7 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
             .await
             .map_err(|e| format!("network setup: {e}"))?,
     );
-    let daemon = Daemon::new(config, store, client, containers, network);
+    let daemon = Daemon::new(config, store, client, containers, volumes, network);
     // Before serving: reattach to live shims, record exits that happened while we were down.
     lifecycle::recover(&daemon).await;
 

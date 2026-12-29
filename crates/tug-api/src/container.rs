@@ -386,6 +386,7 @@ pub struct StatsSample {
 pub enum EventType {
     Container,
     Image,
+    Volume,
 }
 
 /// One NDJSON line of `GET /v1/events`.

@@ -2,9 +2,10 @@
 pub mod containers;
 pub mod images;
 pub mod streams;
+pub mod volumes;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,6 +27,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/events", get(events::stream_events))
         .route("/v1/system/df", get(streams::disk_usage))
         .route("/v1/images", get(images::list))
+        .route("/v1/volumes", get(volumes::list).post(volumes::create))
+        // `prune` is also a valid volume name, hence the other methods.
+        .route(
+            "/v1/volumes/prune",
+            post(volumes::prune)
+                .get(|state| volumes::inspect(state, Path("prune".to_string())))
+                .delete(|state| volumes::remove(state, Path("prune".to_string()))),
+        )
+        .route("/v1/volumes/{name}", get(volumes::inspect).delete(volumes::remove))
         // Static routes win over the wildcard below in axum's matcher.
         .route("/v1/images/pull", post(images::pull))
         .route("/v1/images/prune", post(images::prune))

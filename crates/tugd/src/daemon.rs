@@ -13,6 +13,7 @@ use tug_runtime::SeccompMode;
 use crate::container::{ContainerStore, config};
 use crate::events::Events;
 use crate::network::Network;
+use crate::volumes::VolumeStore;
 
 /// Paths the daemon works with; set from flags in `main`.
 #[derive(Debug, Clone)]
@@ -60,6 +61,11 @@ pub struct Daemon {
     /// Pulls hold it shared; image removal and prune hold it exclusively, so `gc` never
     /// races a pull whose layers are committed but whose image is not recorded yet.
     pub image_gate: RwLock<()>,
+    pub volumes: VolumeStore,
+    /// Container creation holds it shared from resolving its volumes until the container
+    /// is recorded; volume removal and prune hold it exclusively. Take it (`read_owned`)
+    /// after `image_gate`, and move the guard into the blocking work.
+    pub volume_gate: Arc<RwLock<()>>,
     pub containers: ContainerStore,
     /// Container networking.
     pub network: Arc<dyn Network>,
@@ -83,6 +89,7 @@ impl Daemon {
         store: Arc<Store>,
         client: RegistryClient,
         containers: ContainerStore,
+        volumes: VolumeStore,
         network: Arc<dyn Network>,
     ) -> AppState {
         let puller = Puller::new(store.clone(), Arc::new(client), PullOptions::for_host());
@@ -92,6 +99,8 @@ impl Daemon {
             puller,
             events: Events::new(),
             image_gate: RwLock::new(()),
+            volumes,
+            volume_gate: Arc::new(RwLock::new(())),
             containers,
             network,
         })
@@ -108,6 +117,20 @@ impl Daemon {
             usage.running |= running;
         }
         usage
+    }
+
+    /// Full IDs of the containers, in any state, with a mount of volume `name`, sorted.
+    pub fn containers_using_volume(&self, name: &str) -> Vec<String> {
+        // A volume mount's source is its name; bind sources are absolute paths.
+        let mut ids: Vec<String> = self
+            .containers
+            .list()
+            .iter()
+            .filter(|c| c.config.mounts.iter().any(|m| m.source == name))
+            .map(|c| c.id().to_string())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Complete layer chains needed by existing containers, for `Store::gc`: the union of
@@ -139,7 +162,8 @@ impl Daemon {
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
         let containers = ContainerStore::load(&config.containers_dir()).unwrap();
-        Self::new(config, store, RegistryClient::new().unwrap(), containers, network)
+        let volumes = VolumeStore::open(root).unwrap();
+        Self::new(config, store, RegistryClient::new().unwrap(), containers, volumes, network)
     }
 }
 

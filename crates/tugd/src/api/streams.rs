@@ -752,7 +752,7 @@ where
 
 /// Total size of the regular files and symlinks under `path` (symlinks not followed).
 /// A missing path is 0.
-fn tree_size(path: &FsPath) -> io::Result<u64> {
+pub(crate) fn tree_size(path: &FsPath) -> io::Result<u64> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -791,6 +791,7 @@ fn count_entries(path: &FsPath) -> io::Result<usize> {
 pub async fn disk_usage(State(d): State<AppState>) -> Result<Json<DiskUsage>, ApiErr> {
     let store = d.store.clone();
     let uppers: Vec<PathBuf> = d.containers.list().iter().map(|c: &Arc<Container>| c.dir.join(UPPER_DIR)).collect();
+    let daemon = d.clone();
     let usage = blocking(move || -> Result<DiskUsage, ApiErr> {
         let images_size = store.list_images()?.iter().map(|i| i.size).sum();
         let layers = count_entries(&store.root().join("layers"))?;
@@ -798,7 +799,13 @@ pub async fn disk_usage(State(d): State<AppState>) -> Result<Json<DiskUsage>, Ap
         for upper in &uppers {
             containers_size += tree_size(upper)?;
         }
-        Ok(DiskUsage { images_size, containers_size, layers })
+        let all = daemon.volumes.list()?;
+        let volumes = all.len();
+        let mut volumes_size = 0;
+        for v in &all {
+            volumes_size += tree_size(&daemon.volumes.data_path(&v.name))?;
+        }
+        Ok(DiskUsage { images_size, containers_size, layers, volumes_size, volumes })
     })
     .await?;
     Ok(Json(usage))

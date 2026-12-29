@@ -7,3 +7,4 @@ pub mod events;
 pub mod logs;
 pub mod network;
 pub mod sys;
+pub mod volumes;

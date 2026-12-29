@@ -146,6 +146,8 @@ async fn session(client: &Client, tx: &Sender, attempt: &mut usize) -> String {
                     match event.r#type {
                         EventType::Container => containers = true,
                         EventType::Image => images = true,
+                        // No view lists volumes.
+                        EventType::Volume => continue,
                     }
                     due.get_or_insert_with(|| Instant::now() + EVENT_DELAY);
                 }

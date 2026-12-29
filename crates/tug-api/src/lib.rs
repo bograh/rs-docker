@@ -5,6 +5,7 @@ pub mod image;
 pub mod size;
 pub mod stream;
 pub mod system;
+pub mod volume;
 
 pub use error::{ApiError, ErrorCode};
 

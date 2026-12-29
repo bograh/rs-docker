@@ -27,4 +27,10 @@ pub struct DiskUsage {
     pub images_size: u64,
     pub containers_size: u64,
     pub layers: usize,
+    /// Bytes of all volumes' data.
+    #[serde(default)]
+    pub volumes_size: u64,
+    /// Number of volumes.
+    #[serde(default)]
+    pub volumes: usize,
 }
