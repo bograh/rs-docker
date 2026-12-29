@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # Helpers for tests that drive the TUI: a fake daemon and a pseudo-terminal.
-test-support = ["dep:axum", "dep:tempfile", "dep:vt100", "dep:hyper-util"]
+test-support = ["dep:serde", "dep:axum", "dep:tempfile", "dep:vt100", "dep:hyper-util", "hyper-util/service", "tokio/net"]
 
 [dependencies]
 tug-api.workspace = true
@@ -21,12 +21,16 @@ hyper.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 libc.workspace = true
+serde = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 vt100 = { version = "0.16", optional = true }
 hyper-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The integration tests use `testing`, which is behind a feature.
+tug-tui = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 tempfile.workspace = true
 vt100 = "0.16"
