@@ -25,43 +25,72 @@ tug can't build images from a Dockerfile yet.
 |---|---|
 | Linux with cgroup v2 and overlayfs | Running containers |
 | Root access through `sudo` | Installing tug and running its daemon, `tugd` |
-| Rust 1.88 or newer | Building tug |
-| A C compiler, such as `gcc` | Building tug |
+| Rust 1.88 or newer | Building tug from source |
+| A C compiler, such as `gcc` | Building tug from source |
+| WSL 2 | Running tug on Windows |
 | `nft`, from the nftables package | Container networking and published ports. Without it, containers have no network by default. |
 | systemd (optional) | Starting the daemon automatically |
 
 ## Install
 
-1. Get the code:
+### Linux
 
-   ```sh
-   git clone https://github.com/bograh/tug.git
-   cd tug
-   ```
+```sh
+curl -fsSL https://github.com/bograh/tug/releases/latest/download/install.sh | sh
+```
 
-2. Run the installer as your normal user. It asks for your `sudo` password when it needs root.
+The installer downloads the latest release for your machine (x86_64 or arm64) and checks its checksum. It installs `tug`, `tugd` and `tug-shim` to `/usr/local/bin` and starts the daemon as a systemd service. It asks for your `sudo` password when it needs root.
 
-   ```sh
-   contrib/install.sh --add-user "$USER"
-   ```
+It also creates a `tug` group and adds you to it, so you can use tug without `sudo`. Members of that group effectively have root access to the machine, so add only people you trust. Log out and back in, or run `newgrp tug`, for the change to take effect.
 
-   It builds tug, installs it to `/usr/local/bin` and starts the daemon as a systemd service. It also creates an `tug` group and adds you to it, so you can use tug without `sudo`. Members of that group effectively have root access to the machine, so add only people you trust.
+Pass options after `sh -s --`:
 
-3. Log out and back in, or run `newgrp tug`, so the group change takes effect.
+```sh
+curl -fsSL https://github.com/bograh/tug/releases/latest/download/install.sh | sh -s -- --version v0.1.0 --no-service
+```
 
-4. If you don't use systemd, start the daemon yourself and leave it running:
+| Option | Effect |
+|---|---|
+| `--version TAG` | Install that release instead of the latest |
+| `--prefix DIR` | Install the binaries to `DIR` instead of `/usr/local/bin` |
+| `--add-user USER` / `--no-add-user` | Add a different user to the `tug` group, or nobody |
+| `--no-service` | Don't install or start the systemd service |
 
-   ```sh
-   sudo /usr/local/bin/tugd
-   ```
+If you don't use systemd, start the daemon yourself and leave it running:
 
-5. Start a web server in a container, then open <http://localhost:8080>:
+```sh
+sudo /usr/local/bin/tugd
+```
 
-   ```sh
-   tug run -d --name web -p 8080:80 nginx
-   ```
+### Windows
 
-   Remove it with `tug rm -f web`. Run `tug --help` to see every command.
+tug runs inside WSL 2. In PowerShell:
+
+```powershell
+irm https://github.com/bograh/tug/releases/latest/download/install.ps1 | iex
+```
+
+This installs tug in your default WSL distribution and adds a `tug` command to Windows that runs it there. Set `$env:TUG_DISTRO` first to use another distribution. If your distribution doesn't run systemd, start the daemon with `wsl -u root -e /usr/local/bin/tugd`.
+
+### Try it
+
+Start a web server in a container, then open <http://localhost:8080>:
+
+```sh
+tug run -d --name web -p 8080:80 nginx
+```
+
+Remove it with `tug rm -f web`. Run `tug --help` to see every command.
+
+### Build from source
+
+```sh
+git clone https://github.com/bograh/tug.git
+cd tug
+contrib/install.sh --add-user "$USER"
+```
+
+This needs Rust 1.88 or newer and a C compiler. It builds tug and installs it the same way as the release installer.
 
 ### Run without installing
 
