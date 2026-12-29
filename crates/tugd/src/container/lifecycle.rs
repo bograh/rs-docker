@@ -6,13 +6,15 @@
 //! running → exited/dead transition.
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{MutexGuard, watch};
 use tug_api::ApiError;
 use tug_api::ErrorCode;
 use tug_api::container::{ContainerState, ContainerStatus, EventType, WaitResponse};
@@ -21,8 +23,6 @@ use tug_runtime::logfmt;
 use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimClient, StartReply};
 use tug_runtime::spec;
 use tug_runtime::{BindMount, Cleanup, ProcessSpec, RuntimeError, RuntimeSpec, SetupError, overlay};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{MutexGuard, watch};
 
 use super::config::now_ns;
 use super::{Container, event_attrs, remove_container};
@@ -162,7 +162,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
     if shim_alive(&sock).map_err(|e| internal("probing shim socket", e))? {
         return Err(ApiError::conflict(format!("a shim is still running for container {}", c.short_id())));
     }
-    let log_offset = log_resume_offset(&spec::log_path(&c.dir)).map_err(|e| internal("reading container log", e))?;
+    let log_offset = log_resume_offset(&spec::log_path(&c.dir), 0).map_err(|e| internal("reading container log", e))?;
 
     let mut undo = Undo::default();
     let (spec, ip) = match prepare(d, c, &mut undo) {
@@ -793,17 +793,19 @@ pub fn render_resolv_conf(host_resolv: &str) -> String {
     out
 }
 
-/// The end of the last complete record in `container.log` (0 if it does not exist), where
-/// the next run's output will start.
-pub fn log_resume_offset(path: &Path) -> io::Result<u64> {
+/// The end of the last complete record in `container.log` at or after byte `from`, a record
+/// boundary (0 if the file does not exist, `from` clamped to its length). Scanned from 0 it
+/// is where the next run's output will start.
+pub fn log_resume_offset(path: &Path, from: u64) -> io::Result<u64> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(from),
         Err(e) => return Err(e),
     };
     let len = file.metadata()?.len();
     let mut r = BufReader::with_capacity(64 * 1024, file);
-    let mut pos = 0u64;
+    let mut pos = from.min(len);
+    r.seek(SeekFrom::Start(pos))?;
     let mut header = [0u8; logfmt::HEADER_LEN];
     loop {
         if len - pos < logfmt::HEADER_LEN as u64 {
@@ -825,8 +827,8 @@ pub fn log_resume_offset(path: &Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tug_runtime::logfmt::Stream;
     use tokio::net::UnixListener;
+    use tug_runtime::logfmt::Stream;
 
     #[test]
     fn parse_signal_names_numbers_and_rejects_junk() {
@@ -902,7 +904,7 @@ mod tests {
     fn log_resume_offset_ignores_torn_tail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("container.log");
-        assert_eq!(log_resume_offset(&path).unwrap(), 0);
+        assert_eq!(log_resume_offset(&path, 0).unwrap(), 0);
 
         let mut buf = Vec::new();
         logfmt::encode(Stream::Stdout, 1, b"hello\n", &mut buf);
@@ -910,17 +912,17 @@ mod tests {
         let complete = buf.len() as u64;
         buf.extend_from_slice(&[1, 0, 0, 0, 0]);
         fs::write(&path, &buf).unwrap();
-        assert_eq!(log_resume_offset(&path).unwrap(), complete);
+        assert_eq!(log_resume_offset(&path, 0).unwrap(), complete);
 
         // A full header whose payload is cut short is a torn tail too.
         let mut torn = buf[..complete as usize].to_vec();
         logfmt::encode(Stream::Stdout, 3, b"0123456789", &mut torn);
         torn.truncate(torn.len() - 4);
         fs::write(&path, &torn).unwrap();
-        assert_eq!(log_resume_offset(&path).unwrap(), complete);
+        assert_eq!(log_resume_offset(&path, 0).unwrap(), complete);
 
         fs::write(&path, b"").unwrap();
-        assert_eq!(log_resume_offset(&path).unwrap(), 0);
+        assert_eq!(log_resume_offset(&path, 0).unwrap(), 0);
     }
 
     #[tokio::test]

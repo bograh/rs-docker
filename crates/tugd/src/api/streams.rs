@@ -15,6 +15,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 use tug_api::container::{ContainerStatus, ExecCreate, ExecStarted, NetworkSetting, StatsSample};
 use tug_api::stream::{CONTENT_TYPE, STDERR, STDOUT, UPGRADE_PROTO, encode_exit, encode_frame};
 use tug_api::system::DiskUsage;
@@ -24,15 +27,13 @@ use tug_runtime::logfmt::{self, Record, Stream};
 use tug_runtime::proto::{self, ShimClient};
 use tug_runtime::spec::{self, ExecSpec};
 use tug_runtime::{RuntimeError, SetupError};
-use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
 
 use crate::api::{JsonBody, blocking, ndjson_line, ndjson_response};
 use crate::container::Container;
+use crate::container::lifecycle::log_resume_offset;
 use crate::daemon::{AppState, Daemon};
 use crate::error::{ApiErr, runtime_error};
-use crate::logs::{self, LineStamper, LogFollower, LogOptions};
+use crate::logs::{self, LineStamper, LogFollower, LogOptions, SnapshotReader};
 
 /// The overlay upper dir inside a container dir (the container's writable layer).
 const UPPER_DIR: &str = "upper";
@@ -104,16 +105,59 @@ impl LogEncoder {
     }
 }
 
-/// The whole log from `offset`: (records, end offset of the last complete record).
-fn read_snapshot(path: &FsPath, offset: u64) -> io::Result<(Vec<Record>, u64)> {
-    let data = match fs::read(path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), offset)),
-        Err(e) => return Err(e),
-    };
-    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-    let (records, used) = logs::read_records(&data[start..]);
-    Ok((records, (start + used) as u64))
+/// The body of one logs response: the records already on disk, then (with `follow`) new ones.
+struct LogStream {
+    enc: LogEncoder,
+    /// Records read but not yet sent.
+    batch: Option<Vec<Record>>,
+    /// The rest of a whole-log snapshot; `None` for `tail`, whose records are all in `batch`.
+    snapshot: Option<SnapshotReader>,
+    follow: Option<(LogFollower, watch::Receiver<u64>, Arc<Container>)>,
+}
+
+impl LogStream {
+    /// The next non-empty body chunk. Reads only as far as this one needs, so a slow
+    /// client holds the reading back.
+    async fn next(mut self) -> Option<(io::Result<Bytes>, Option<Self>)> {
+        loop {
+            if let Some(records) = self.batch.take() {
+                let bytes = self.enc.encode(&records);
+                if !bytes.is_empty() {
+                    return Some((Ok(Bytes::from(bytes)), Some(self)));
+                }
+            } else if let Some(mut snapshot) = self.snapshot.take() {
+                let read = tokio::task::spawn_blocking(move || snapshot.next_batch().map(|b| (snapshot, b)))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+                let positioned = read.and_then(|(snapshot, batch)| {
+                    if batch.is_some() {
+                        self.batch = batch;
+                        self.snapshot = Some(snapshot);
+                    } else if let Some((follower, ..)) = self.follow.as_mut() {
+                        follower.seek_to(snapshot.end())?;
+                    }
+                    Ok(())
+                });
+                // Abort the body: a cleanly ended one would pass for the whole log.
+                if let Err(e) = positioned {
+                    tracing::warn!("reading log: {e}");
+                    return Some((Err(e), None));
+                }
+            } else {
+                let (follower, exited, c) = self.follow.as_mut()?;
+                let done = || !c.is_running();
+                match follower.next_chunk(exited, done).await {
+                    Ok(Some(records)) => self.batch = Some(records),
+                    Ok(None) => return None,
+                    Err(e) => {
+                        tracing::warn!("{}: following log: {e}", c.short_id());
+                        return None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn framed_response(body: Body) -> Response {
@@ -129,46 +173,39 @@ pub async fn logs(
     let opts = query(params)?.options()?;
     let c = d.containers.resolve(&id)?;
     let log = spec::log_path(&c.dir);
-    let (records, end) = {
+    let start = opts.from_offset.unwrap_or(0);
+    let (batch, snapshot, end) = {
         let (log, opts) = (log.clone(), opts.clone());
-        blocking(move || match opts.tail {
-            Some(n) => logs::read_tail(&log, n, |s| opts.wants(s)),
-            None => read_snapshot(&log, opts.from_offset.unwrap_or(0)),
+        blocking(move || -> io::Result<_> {
+            Ok(match opts.tail {
+                Some(n) => {
+                    let (records, end) = logs::read_tail(&log, n, |s| opts.wants(s))?;
+                    (Some(records), None, end)
+                }
+                // The first batch is read here so that a read error still gets a status.
+                None => {
+                    let mut snapshot = SnapshotReader::open(&log, start)?;
+                    let batch = snapshot.next_batch()?;
+                    (batch, Some(snapshot), start)
+                }
+            })
         })
         .await?
     };
-    let follow = opts.follow;
-    let mut enc = LogEncoder::new(opts);
-    let first = Bytes::from(enc.encode(&records));
-    let head = stream::once(async move { Ok::<_, Infallible>(first) });
-    if !follow {
-        return Ok(framed_response(Body::from_stream(head)));
-    }
-    let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
-    // Fail before any body is sent: ending with just the snapshot would look like a
-    // container that finished.
-    let follower = LogFollower::open(&dir, &log, end).map_err(|e| ApiError::internal(format!("following log: {e}")))?;
-    let exited = c.subscribe_exit();
-    let rest = stream::unfold(Some((follower, exited, enc, c)), |state| async move {
-        let (mut follower, mut exited, mut enc, c) = state?;
-        loop {
-            let done = || !c.is_running();
-            match follower.next_chunk(&mut exited, done).await {
-                Ok(Some(records)) => {
-                    let bytes = enc.encode(&records);
-                    if !bytes.is_empty() {
-                        return Some((Ok::<_, Infallible>(Bytes::from(bytes)), Some((follower, exited, enc, c))));
-                    }
-                }
-                Ok(None) => return None,
-                Err(e) => {
-                    tracing::warn!("{}: following log: {e}", c.short_id());
-                    return None;
-                }
-            }
-        }
-    });
-    Ok(framed_response(Body::from_stream(futures::StreamExt::chain(head, rest))))
+    let follow = if opts.follow {
+        let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
+        // Opened before any body is sent: ending with just the snapshot would look like a
+        // container that finished. A snapshot's end is not known yet, so `LogStream` moves
+        // the follower there once it has read it all.
+        let follower =
+            LogFollower::open(&dir, &log, end).map_err(|e| ApiError::internal(format!("following log: {e}")))?;
+        Some((follower, c.subscribe_exit(), c))
+    } else {
+        None
+    };
+    let body = LogStream { enc: LogEncoder::new(opts), batch, snapshot, follow };
+    let chunks = stream::unfold(Some(body), |state| async move { state?.next().await });
+    Ok(framed_response(Body::from_stream(chunks)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -403,7 +440,7 @@ pub async fn attach(
         st.log_offset
     } else {
         let (path, offset) = (log.clone(), st.log_offset);
-        blocking(move || read_snapshot(&path, offset)).await?.1
+        blocking(move || log_resume_offset(&path, offset)).await?
     };
     let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
     let follower =
@@ -771,6 +808,116 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// The whole-file read the chunked snapshot replaced, kept as the reference.
+    fn read_snapshot(path: &FsPath, offset: u64) -> io::Result<(Vec<Record>, u64)> {
+        let data = match fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), offset)),
+            Err(e) => return Err(e),
+        };
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+        let (records, used) = logs::read_records(&data[start..]);
+        Ok((records, (start + used) as u64))
+    }
+
+    /// Several hundred KiB of mixed streams, with lines split across records, one record
+    /// larger than a read chunk and a partial tail.
+    fn big_log() -> Vec<u8> {
+        let mut log = Vec::new();
+        for i in 0..6000u64 {
+            let stream = if i % 3 == 0 { Stream::Stderr } else { Stream::Stdout };
+            let end = if i % 5 == 0 { "" } else { "\n" };
+            logfmt::encode(stream, i, format!("line {i} {}{end}", "x".repeat(60)).as_bytes(), &mut log);
+        }
+        logfmt::encode(Stream::Stdout, 7, &vec![b'y'; 200 * 1024], &mut log);
+        logfmt::encode(Stream::Stderr, 8, b"last\n", &mut log);
+        log.extend_from_slice(&[1, 0, 0]);
+        log
+    }
+
+    async fn logs_body(state: &AppState, uri: &str) -> Body {
+        use tower::ServiceExt;
+        let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+        let resp = crate::api::router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body()
+    }
+
+    async fn chunks(body: Body) -> Vec<Bytes> {
+        use futures::StreamExt;
+        body.into_data_stream().map(|c| c.unwrap()).collect().await
+    }
+
+    #[tokio::test]
+    async fn snapshot_streams_in_chunks_and_matches_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = created(&state).await;
+        let path = spec::log_path(&state.config.containers_dir().join(&c.id));
+        fs::write(&path, big_log()).unwrap();
+        let (records, _) = read_snapshot(&path, 0).unwrap();
+
+        for query in ["", "?timestamps=true", "?stdout=false&timestamps=true", "?follow=true&stderr=false"] {
+            let params = LogsParams {
+                timestamps: query.contains("timestamps"),
+                stdout: Some(!query.contains("stdout=false")),
+                stderr: Some(!query.contains("stderr=false")),
+                ..LogsParams::default()
+            };
+            let want = LogEncoder::new(params.options().unwrap()).encode(&records);
+            let got = chunks(logs_body(&state, &format!("/v1/containers/web/logs{query}")).await).await;
+            assert!(got.len() > 1, "{query}: {} chunks", got.len());
+            assert!(got.concat() == want, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_stops_at_length_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = created(&state).await;
+        let path = spec::log_path(&state.config.containers_dir().join(&c.id));
+        let mut log = big_log();
+        log.truncate(log.len() - 3);
+        fs::write(&path, &log).unwrap();
+        let want = LogEncoder::new(LogOptions::default()).encode(&read_snapshot(&path, 0).unwrap().0);
+
+        let body = logs_body(&state, "/v1/containers/web/logs").await;
+        let mut late = Vec::new();
+        logfmt::encode(Stream::Stdout, 9, b"late\n", &mut late);
+        io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&path).unwrap(), &late).unwrap();
+        assert!(chunks(body).await.concat() == want);
+    }
+
+    #[tokio::test]
+    async fn end_offset_scan_matches_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("container.log");
+        let check = |what: &str, len: u64| {
+            for offset in [0, 1, 18, 36, len.saturating_sub(1), len, len + 100] {
+                let want = read_snapshot(&path, offset).unwrap().1;
+                assert_eq!(log_resume_offset(&path, offset).unwrap(), want, "{what} from {offset}");
+                let mut snapshot = SnapshotReader::open(&path, offset).unwrap();
+                while snapshot.next_batch().unwrap().is_some() {}
+                assert_eq!(snapshot.end(), want, "{what} from {offset}");
+            }
+        };
+        check("missing", 0);
+
+        let mut log = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"one!\n", &mut log);
+        logfmt::encode(Stream::Stderr, 2, b"two!\n", &mut log);
+        logfmt::encode(Stream::Stdout, 3, b"three\n", &mut log);
+        let mut corrupt = log.clone();
+        corrupt.extend_from_slice(&[9; 20]);
+        logfmt::encode(Stream::Stdout, 4, b"after\n", &mut corrupt);
+        let partial = log[..log.len() - 2].to_vec();
+        for (what, data) in [("complete", log), ("partial", partial), ("corrupt", corrupt), ("big", big_log())] {
+            fs::write(&path, &data).unwrap();
+            check(what, data.len() as u64);
+        }
+    }
+
     #[tokio::test]
     async fn logs_without_file_is_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -852,9 +999,9 @@ mod tests {
 
     use axum::http::{HeaderMap, Request as HttpRequest};
     use http_body_util::{BodyExt, Full};
+    use tower::ServiceExt;
     use tug_runtime::SetupError;
     use tug_runtime::proto;
-    use tower::ServiceExt;
 
     /// A shim stand-in: answers each framed request with `reply`'s response and descriptors.
     fn fake_shim(sock: &FsPath, reply: impl Fn(&proto::Request) -> (proto::Response, Vec<OwnedFd>) + Send + 'static) {

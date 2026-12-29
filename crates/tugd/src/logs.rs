@@ -5,8 +5,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tug_runtime::logfmt::{self, Record, Stream};
 use tokio::sync::watch;
+use tug_runtime::logfmt::{self, Record, Stream};
 
 use crate::sys::Inotify;
 
@@ -65,6 +65,62 @@ pub fn read_records(buf: &[u8]) -> (Vec<Record>, usize) {
         tracing::warn!("container log is corrupt after byte {used}: {e}");
     }
     (records, used)
+}
+
+/// Reads the log from an offset up to its length at open, one [`READ_CHUNK`] at a time, so
+/// memory use does not depend on the size of the log.
+#[derive(Debug)]
+pub struct SnapshotReader {
+    /// `None` once the snapshot is exhausted (or there is no log).
+    file: Option<io::Take<File>>,
+    /// Bytes read but not yet decoded (a partial record).
+    buf: Vec<u8>,
+    /// The offset just after the last complete record returned.
+    end: u64,
+}
+
+impl SnapshotReader {
+    /// A missing file is an empty log; an offset past the end is clamped to it.
+    pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { file: None, buf: Vec::new(), end: offset });
+            }
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        let start = offset.min(len);
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Self { file: Some(file.take(len - start)), buf: Vec::new(), end: start })
+    }
+
+    /// The next complete records; `None` at the end, at a partial record or after a
+    /// corrupt header.
+    pub fn next_batch(&mut self) -> io::Result<Option<Vec<Record>>> {
+        let Some(file) = self.file.as_mut() else { return Ok(None) };
+        loop {
+            let n = Read::by_ref(file).take(READ_CHUNK).read_to_end(&mut self.buf)?;
+            let (records, used, err) = parse_records(&self.buf);
+            self.buf.drain(..used);
+            self.end += used as u64;
+            if n == 0 || err.is_some() {
+                if let Some(e) = err {
+                    tracing::warn!("container log is corrupt after byte {}: {e}", self.end);
+                }
+                self.file = None;
+                return Ok((!records.is_empty()).then_some(records));
+            }
+            // A record larger than one chunk needs more reads.
+            if !records.is_empty() {
+                return Ok(Some(records));
+            }
+        }
+    }
+
+    pub fn end(&self) -> u64 {
+        self.end
+    }
 }
 
 /// A record held by [`TailWindow`].
@@ -274,6 +330,16 @@ impl LogFollower {
         let mut f = Self { path: log.to_path_buf(), file: None, offset, buf: Vec::new(), inotify, exit_closed: false };
         f.ensure_open()?;
         Ok(f)
+    }
+
+    /// Continue from byte `offset` instead.
+    pub fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        self.offset = offset;
+        self.buf.clear();
+        if let Some(file) = self.file.as_mut() {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(())
     }
 
     fn ensure_open(&mut self) -> io::Result<bool> {
