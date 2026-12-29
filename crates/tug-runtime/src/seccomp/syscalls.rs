@@ -363,7 +363,7 @@ pub fn syscall_number(name: &str) -> Option<u32> {
     u32::try_from(nr).ok()
 }
 
-#[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
+#[cfg(all(target_arch = "aarch64", target_pointer_width = "64", target_endian = "little"))]
 pub fn syscall_number(name: &str) -> Option<u32> {
     let nr: libc::c_long = match name {
         "accept" => libc::SYS_accept,
@@ -681,7 +681,7 @@ pub fn syscall_number(name: &str) -> Option<u32> {
 
 #[cfg(not(any(
     all(target_arch = "x86_64", target_pointer_width = "64"),
-    all(target_arch = "aarch64", target_pointer_width = "64")
+    all(target_arch = "aarch64", target_pointer_width = "64", target_endian = "little")
 )))]
 pub fn syscall_number(_name: &str) -> Option<u32> {
     None

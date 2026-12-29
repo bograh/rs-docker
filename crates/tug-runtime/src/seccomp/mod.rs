@@ -131,7 +131,7 @@ impl Arch {
     pub fn native() -> Option<Arch> {
         if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
             Some(Arch::X86_64)
-        } else if cfg!(all(target_arch = "aarch64", target_pointer_width = "64")) {
+        } else if cfg!(all(target_arch = "aarch64", target_pointer_width = "64", target_endian = "little")) {
             Some(Arch::Aarch64)
         } else {
             None
