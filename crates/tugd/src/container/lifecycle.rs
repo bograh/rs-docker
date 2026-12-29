@@ -327,6 +327,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
         mounts,
         network: net.mode,
         cleanup: Cleanup::default(),
+        log: Default::default(),
     };
     spec.validate().map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok((spec, net.ip))

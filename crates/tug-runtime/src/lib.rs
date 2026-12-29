@@ -6,6 +6,7 @@ pub mod cgroup;
 pub mod environ;
 pub mod error;
 pub mod logfmt;
+pub mod logseg;
 pub mod overlay;
 pub mod process;
 pub mod proto;
@@ -18,4 +19,4 @@ pub mod user;
 
 pub use error::{IoContext, Result, RuntimeError, SetupError, SetupErrorKind};
 pub use process::{ContainerIo, Process, WaitStatus, exec_in, spawn};
-pub use spec::{BindMount, Cleanup, ExecSpec, NetworkMode, ProcessSpec, RuntimeSpec};
+pub use spec::{BindMount, Cleanup, ExecSpec, LogLimits, NetworkMode, ProcessSpec, RuntimeSpec};

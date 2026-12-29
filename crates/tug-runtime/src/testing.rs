@@ -195,6 +195,7 @@ pub fn prepare_with_layers(
         mounts: Vec::new(),
         network: NetworkMode::None,
         cleanup: Cleanup::default(),
+        log: Default::default(),
     })
 }
 

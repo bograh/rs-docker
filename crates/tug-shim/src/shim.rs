@@ -1,6 +1,6 @@
 //! The shim's event loop: one `poll()` over SIGCHLD, the control socket and its clients,
 //! the container's output, attach clients and exec sessions.
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -15,7 +15,7 @@ use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimState, StartRe
 use tug_runtime::spec::{ExecSpec, RuntimeSpec};
 use tug_runtime::{IoContext, Result, RuntimeError, overlay, sys};
 
-use crate::log::LogFile;
+use crate::log::{LogFile, SegmentFile};
 use crate::os;
 
 /// After the container (or an exec process) exits, keep draining its output for at most
@@ -178,7 +178,7 @@ pub struct Shim {
     spec: RuntimeSpec,
     listener: UnixListener,
     sigfd: OwnedFd,
-    log: LogFile<File>,
+    log: LogFile<SegmentFile>,
     init: Process,
     pipes: Pipes,
     started_at: u64,
@@ -206,7 +206,7 @@ impl Shim {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).ctx("remove stale exit.json"),
             _ => {}
         }
-        let log = LogFile::open(&spec.log_path()).ctx("open container log")?;
+        let log = LogFile::open(&spec.log_path(), spec.log).ctx("open container log")?;
         let sock_path = spec.socket_path();
         let _ = fs::remove_file(&sock_path);
         let listener = os::bind_private(&sock_path).ctx(format!("bind {}", sock_path.display()))?;
@@ -238,7 +238,7 @@ impl Shim {
         spec: RuntimeSpec,
         listener: UnixListener,
         sigfd: OwnedFd,
-        log: LogFile<File>,
+        log: LogFile<SegmentFile>,
         init: Process,
         pipes: Pipes,
     ) -> Self {
@@ -819,9 +819,10 @@ mod tests {
             mounts: Vec::new(),
             network: NetworkMode::Host,
             cleanup: Cleanup { unmount_rootfs: false, remove_cgroup: false },
+            log: Default::default(),
         };
         let listener = os::bind_private(&spec.socket_path()).unwrap();
-        let log = LogFile::open(&spec.log_path()).unwrap();
+        let log = LogFile::open(&spec.log_path(), spec.log).unwrap();
         let (sigfd, _) = sys::pipe().unwrap();
         // SAFETY: getpid has no preconditions.
         let pidfd = sys::pidfd_open(unsafe { libc::getpid() }).unwrap();

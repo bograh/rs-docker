@@ -35,6 +35,20 @@ pub struct RuntimeSpec {
     pub network: NetworkMode,
     #[serde(default)]
     pub cleanup: Cleanup,
+    /// How large the container log may grow. Absent in older specs: no limit.
+    #[serde(default)]
+    pub log: LogLimits,
+}
+
+/// Rotation limits of the container log: at most `max_files` files (the current one included)
+/// of at most `max_size` bytes each. A record larger than `max_size` gets a file of its own.
+/// The default is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLimits {
+    /// 0 turns rotation off.
+    pub max_size: u64,
+    /// At least 2 when rotation is on (the shim treats smaller values as 2).
+    pub max_files: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +284,7 @@ mod tests {
             mounts: vec![BindMount { source: "/tmp".into(), destination: "/mnt".into(), readonly: true }],
             network: NetworkMode::None,
             cleanup: Cleanup::default(),
+            log: LogLimits { max_size: 1 << 20, max_files: 3 },
         }
     }
 
@@ -296,6 +311,7 @@ mod tests {
         let s: RuntimeSpec = serde_json::from_str(json).unwrap();
         assert_eq!(s.cleanup, Cleanup { unmount_rootfs: true, remove_cgroup: true });
         assert!(s.mounts.is_empty() && s.process.env.is_empty() && !s.process.tty && !s.process.stdin);
+        assert_eq!(s.log, LogLimits { max_size: 0, max_files: 0 }, "no limit");
         s.validate().unwrap();
     }
 
