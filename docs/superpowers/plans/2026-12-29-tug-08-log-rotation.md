@@ -71,7 +71,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Segment>>;
 - `max-size`, parsed with `format::parse_memory`. `0` turns rotation off.
 - `max-file`, a number.
 
-Any other key fails with `unknown log option "<key>" (want max-size or max-file)`, exit code 125, like other bad flags. If only one key is given, the client sends only that one, and the daemon fills the missing field from its defaults. That needs `LogConfig`'s fields to be optional on the wire, so make the request type `LogOptions { max_size: Option<u64>, max_files: Option<u32> }` (serde default). The stored config always has both filled.
+Any other key fails with `unknown log option "<key>" (want max-size or max-file)`, exit code 125. `--log-opt` errors exit 125, as Docker's do, while tug's other flag errors exit 1. If only one key is given, the client sends only that one, and the daemon fills the missing field from its defaults. That needs `LogConfig`'s fields to be optional on the wire, so make the request type `LogOptions { max_size: Option<u64>, max_files: Option<u32> }` (serde default). The stored config always has both filled.
 
 ## Global constraints
 

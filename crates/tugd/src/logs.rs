@@ -71,6 +71,28 @@ pub fn read_records(buf: &[u8]) -> (Vec<Record>, usize) {
     (records, used)
 }
 
+/// The next thing a [`LogFollower`] has for its reader.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chunk {
+    Records(Vec<Record>),
+    /// This many bytes of the log (record headers included) were rotated away before they
+    /// were read. It comes where they are missing.
+    Lost(u64),
+}
+
+/// The record telling a reader about a [`Chunk::Lost`], on stderr. `mid_line` starts it on a
+/// line of its own; a `tty` reader's terminal is raw, so its lines end in `\r\n`.
+pub fn lost_notice(bytes: u64, mid_line: bool, tty: bool) -> Record {
+    let eol = if tty { "\r\n" } else { "\n" };
+    let lead = if mid_line { eol } else { "" };
+    let text = format!("{lead}tug: {bytes} bytes of output were lost: the log rotated before they were read{eol}");
+    Record { stream: Stream::Stderr, ts_nanos: logfmt::now_nanos(), data: text.into_bytes() }
+}
+
+fn warn_lost(path: &Path, bytes: u64) {
+    tracing::warn!("{}: {bytes} bytes were rotated away before a reader got to them", path.display());
+}
+
 /// Reads the log from an offset up to its end at open, one [`READ_CHUNK`] at a time, so
 /// memory use does not depend on the size of the log.
 #[derive(Debug)]
@@ -83,6 +105,10 @@ pub struct SnapshotReader {
     buf: Vec<u8>,
     /// The offset just after the last complete record returned.
     end: u64,
+    /// Bytes rotated away under the reader and not yet taken.
+    lost: u64,
+    /// `container.log`.
+    path: PathBuf,
 }
 
 impl SnapshotReader {
@@ -91,8 +117,11 @@ impl SnapshotReader {
     pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
         let parts = segments::parts(log_dir(path))?;
         let end = parts.last().map_or(offset, |last| offset.min(last.end()));
-        let mut reader = Self { file: None, rest: parts.into_iter(), buf: Vec::new(), end };
+        let mut reader =
+            Self { file: None, rest: parts.into_iter(), buf: Vec::new(), end, lost: 0, path: path.to_path_buf() };
         reader.advance()?;
+        // What was rotated away before the log was opened is not this reader's loss.
+        reader.lost = 0;
         Ok(reader)
     }
 
@@ -108,6 +137,10 @@ impl SnapshotReader {
             let (start, len) = (part.start, part.len);
             let skip = self.end.saturating_sub(start);
             if let Some(file) = part.open(skip)? {
+                if start > self.end {
+                    warn_lost(&self.path, start - self.end);
+                    self.lost += start - self.end;
+                }
                 self.end = start + skip;
                 self.file = Some(file.take(len - skip));
                 break;
@@ -116,7 +149,13 @@ impl SnapshotReader {
         Ok(())
     }
 
-    /// The next complete records; `None` at the end. A partial record or a corrupt header
+    /// Bytes rotated away between the records returned so far and the next ones.
+    pub fn take_lost(&mut self) -> u64 {
+        std::mem::take(&mut self.lost)
+    }
+
+    /// The next complete records (none if [`Self::take_lost`] has something to report
+    /// first); `None` at the end. A partial record or a corrupt header
     /// ends its segment, so ends the log if that is the newest one.
     pub fn next_batch(&mut self) -> io::Result<Option<Vec<Record>>> {
         loop {
@@ -132,7 +171,7 @@ impl SnapshotReader {
                 self.advance()?;
             }
             // A record larger than one chunk needs more reads.
-            if !records.is_empty() {
+            if !records.is_empty() || self.lost > 0 {
                 return Ok(Some(records));
             }
         }
@@ -335,6 +374,8 @@ pub struct LogFollower {
     file: Option<File>,
     /// The logical offset just after the bytes read.
     offset: u64,
+    /// Bytes rotated away before they were read, not yet reported.
+    lost: u64,
     /// Bytes read but not yet decoded (a partial record).
     buf: Vec<u8>,
     /// `None` when inotify is unavailable (e.g. `max_user_instances` exhausted): the
@@ -354,7 +395,8 @@ impl LogFollower {
                 None
             }
         };
-        let mut f = Self { path: log.to_path_buf(), file: None, offset, buf: Vec::new(), inotify, exit_closed: false };
+        let mut f =
+            Self { path: log.to_path_buf(), file: None, offset, lost: 0, buf: Vec::new(), inotify, exit_closed: false };
         f.switch()?;
         Ok(f)
     }
@@ -362,6 +404,7 @@ impl LogFollower {
     /// Continue from logical `offset` instead.
     pub fn seek_to(&mut self, offset: u64) -> io::Result<()> {
         self.offset = offset;
+        self.lost = 0;
         self.buf.clear();
         self.file = None;
         self.switch()?;
@@ -384,17 +427,25 @@ impl LogFollower {
             {
                 return Ok(false);
             }
-            self.offset = self.offset.max(start);
+            if start > self.offset {
+                warn_lost(&self.path, start - self.offset);
+                self.lost += start - self.offset;
+                self.offset = start;
+            }
             self.buf.clear();
             self.file = Some(file);
             return Ok(true);
         }
     }
 
-    /// Read whatever was appended since the last call and decode the complete records.
+    /// Read whatever was appended since the last call and decode the complete records. Reads
+    /// nothing while a loss is unreported, which keeps it in its place.
     fn read_new(&mut self) -> io::Result<Vec<Record>> {
         loop {
             if self.file.is_none() && !self.switch()? {
+                return Ok(Vec::new());
+            }
+            if self.lost > 0 {
                 return Ok(Vec::new());
             }
             let Some(file) = self.file.as_mut() else { return Ok(Vec::new()) };
@@ -429,21 +480,28 @@ impl LogFollower {
         }
     }
 
-    /// The next batch of records, waiting for more when there is none. `None` once
+    /// What there is to report now, without waiting.
+    fn poll(&mut self) -> io::Result<Option<Chunk>> {
+        let records = self.read_new()?;
+        if self.lost > 0 {
+            return Ok(Some(Chunk::Lost(std::mem::take(&mut self.lost))));
+        }
+        Ok((!records.is_empty()).then_some(Chunk::Records(records)))
+    }
+
+    /// The next batch of records (or the report of a loss), waiting for more when there is none. `None` once
     /// `done()` (the container is not running) and the file has no new data.
     pub async fn next_chunk(
         &mut self,
         exited: &mut watch::Receiver<u64>,
         done: impl Fn() -> bool,
-    ) -> io::Result<Option<Vec<Record>>> {
+    ) -> io::Result<Option<Chunk>> {
         loop {
-            let records = self.read_new()?;
-            if !records.is_empty() {
-                return Ok(Some(records));
+            if let Some(chunk) = self.poll()? {
+                return Ok(Some(chunk));
             }
             if done() {
-                let records = self.read_new()?;
-                return Ok((!records.is_empty()).then_some(records));
+                return self.poll();
             }
             let exit_open = !self.exit_closed;
             tokio::select! {
@@ -475,6 +533,13 @@ mod tests {
 
     fn rec(stream: Stream, data: &str) -> Record {
         Record { stream, ts_nanos: 0, data: data.as_bytes().to_vec() }
+    }
+
+    fn records_of(chunk: Chunk) -> Vec<Record> {
+        match chunk {
+            Chunk::Records(records) => records,
+            Chunk::Lost(n) => panic!("lost {n} bytes"),
+        }
     }
 
     fn texts(records: &[Record]) -> Vec<(Stream, String)> {
@@ -621,7 +686,7 @@ mod tests {
         let mut got = Vec::new();
         let finished = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(chunk) = follower.next_chunk(&mut rx, || done.load(Ordering::SeqCst)).await.unwrap() {
-                got.extend(chunk);
+                got.extend(records_of(chunk));
             }
         })
         .await;
@@ -845,7 +910,7 @@ mod tests {
     }
 
     /// What a follower yields next, while `change` happens to the log a little later.
-    async fn follow(follower: &mut LogFollower, change: impl FnOnce()) -> Vec<Record> {
+    async fn follow_chunk(follower: &mut LogFollower, change: impl FnOnce()) -> Chunk {
         let (_tx, mut exited) = watch::channel(0u64);
         let (chunk, ()) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(10), follower.next_chunk(&mut exited, || false)),
@@ -855,6 +920,10 @@ mod tests {
             }
         );
         chunk.expect("follower stalled").unwrap().unwrap()
+    }
+
+    async fn follow(follower: &mut LogFollower, change: impl FnOnce()) -> Vec<Record> {
+        records_of(follow_chunk(follower, change).await)
     }
 
     fn append(path: &Path, data: &[u8]) {
@@ -914,9 +983,14 @@ mod tests {
             })
             .await;
             let want = if delete_middle { [records(6..7), records(9..12)].concat() } else { records(6..12) };
+            let mut lost = 0;
             while got.len() < want.len() {
-                got.extend(follow(&mut follower, || {}).await);
+                match follow_chunk(&mut follower, || {}).await {
+                    Chunk::Records(records) => got.extend(records),
+                    Chunk::Lost(n) => lost += n,
+                }
             }
+            assert_eq!(lost, if delete_middle { numbered(7..9).len() as u64 } else { 0 });
             assert_eq!(got, want, "polling {polling}, delete_middle {delete_middle}");
             assert_eq!(follower.offset, numbered(0..12).len() as u64);
             assert_eq!(follower.read_new().unwrap(), []);
@@ -933,7 +1007,7 @@ mod tests {
         let records = read_records(&log).0;
         // `open` needs a runtime for inotify.
         let mut follower =
-            LogFollower { path, file: None, offset: 0, buf: Vec::new(), inotify: None, exit_closed: false };
+            LogFollower { path, file: None, offset: 0, lost: 0, buf: Vec::new(), inotify: None, exit_closed: false };
         for first in [0, 2, 3, 5, 6, 8, 9] {
             follower.seek_to(at[first] as u64).unwrap();
             let mut got = Vec::new();
@@ -958,6 +1032,7 @@ mod tests {
             path: path.clone(),
             file: None,
             offset: 0,
+            lost: 0,
             buf: Vec::new(),
             inotify: None,
             exit_closed: false,
@@ -969,5 +1044,68 @@ mod tests {
         assert_eq!(follower.read_new().unwrap(), []);
         append(&renamed, &numbered(2..3));
         assert_eq!(follower.read_new().unwrap(), read_records(&numbered(2..3)).0);
+    }
+
+    #[test]
+    fn lagging_follower_reports_what_rotation_deleted_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("container.log");
+        append(&path, &numbered(0..3));
+        let mut follower = LogFollower {
+            path: path.clone(),
+            file: None,
+            offset: 0,
+            lost: 0,
+            buf: Vec::new(),
+            inotify: None,
+            exit_closed: false,
+        };
+        let records = |range| read_records(&numbered(range)).0;
+        assert_eq!(follower.poll().unwrap(), Some(Chunk::Records(records(0..3))));
+
+        // Three rotations while it does not look; the two oldest segments are pruned.
+        let mut base = 0;
+        rotate(dir, &mut base);
+        let second = base;
+        append(&path, &numbered(3..5));
+        rotate(dir, &mut base);
+        append(&path, &numbered(5..7));
+        rotate(dir, &mut base);
+        append(&path, &numbered(7..8));
+        fs::remove_file(dir.join(segment_name(0))).unwrap();
+        fs::remove_file(dir.join(segment_name(second))).unwrap();
+
+        assert_eq!(follower.poll().unwrap(), Some(Chunk::Lost(numbered(3..5).len() as u64)));
+        let mut got = Vec::new();
+        while let Some(chunk) = follower.poll().unwrap() {
+            got.extend(records_of(chunk));
+        }
+        assert_eq!(got, records(5..8));
+        assert_eq!(follower.offset, numbered(0..8).len() as u64);
+    }
+
+    #[test]
+    fn snapshot_reports_segments_deleted_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = numbered(0..9);
+        let at = boundaries(&log);
+        let starts = write_segments(tmp.path(), 0, &log, &[at[3], at[6]]);
+        let mut reader = SnapshotReader::open(&tmp.path().join("container.log"), 0).unwrap();
+        fs::remove_file(tmp.path().join(segment_name(starts[1]))).unwrap();
+        let records = read_records(&log).0;
+        assert_eq!((reader.next_batch().unwrap().unwrap(), reader.take_lost()), (records[..3].to_vec(), 0));
+        assert_eq!(reader.next_batch().unwrap(), Some(Vec::new()));
+        assert_eq!(reader.take_lost(), (at[6] - at[3]) as u64);
+        assert_eq!(reader.next_batch().unwrap(), Some(records[6..].to_vec()));
+    }
+
+    #[test]
+    fn lost_notice_text_and_line_endings() {
+        let text = |r: Record| String::from_utf8(r.data).unwrap();
+        let want = "tug: 7 bytes of output were lost: the log rotated before they were read";
+        assert_eq!(text(lost_notice(7, false, false)), format!("{want}\n"));
+        assert_eq!(text(lost_notice(7, true, true)), format!("\r\n{want}\r\n"));
+        assert_eq!(lost_notice(7, false, false).stream, Stream::Stderr);
     }
 }

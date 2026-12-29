@@ -12,7 +12,7 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tug_api::container::LogConfig;
-use tug_api::size::parse_memory;
+use tug_api::size::parse_log_size;
 use tug_image::{ImageError, RegistryClient, Store};
 use tug_net::{NetConfig, Subnet};
 use tugd::container::{ContainerStore, lifecycle};
@@ -54,7 +54,7 @@ struct Flags {
     #[arg(long, env = "TUGD_NFT_TABLE", default_value = "tug")]
     nft_table: String,
     /// Default size of a container log file before it is rotated (`0` turns rotation off).
-    #[arg(long, env = "TUGD_LOG_MAX_SIZE", default_value = "10m", value_parser = parse_memory)]
+    #[arg(long, env = "TUGD_LOG_MAX_SIZE", default_value = "10m", value_parser = parse_log_size)]
     log_max_size: u64,
     /// Default number of log files kept per container.
     #[arg(long, env = "TUGD_LOG_MAX_FILES", default_value_t = 5)]
@@ -258,7 +258,9 @@ mod tests {
         let c = config(&["--log-max-size", "1g", "--log-max-files", "3"]).unwrap();
         assert_eq!(c.log_defaults, LogConfig { max_size: 1 << 30, max_files: 3 });
         assert_eq!(config(&["--log-max-size", "0"]).unwrap().log_defaults.max_size, 0);
-        for bad in [["--log-max-size", "lots"], ["--log-max-size", "1k"], ["--log-max-files", "1"]] {
+        let rounds_to_zero = [["--log-max-size", "0.5"], ["--log-max-size", "0.00001k"]];
+        let others = [["--log-max-size", "lots"], ["--log-max-size", "1k"], ["--log-max-files", "1"]];
+        for bad in others.into_iter().chain(rounds_to_zero) {
             let e = config(&bad).unwrap_err();
             assert!(e.contains(bad[0]), "{e}");
         }

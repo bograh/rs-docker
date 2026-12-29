@@ -12,6 +12,7 @@ use tug_api::container::{
     LogOptions, MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
 };
 use tug_api::image::{ImageSummary, PullProgress, PullRequest};
+use tug_api::size::parse_log_size;
 use tug_api::stream::{Frame, FrameDecoder};
 use tug_api::system::VersionInfo;
 use tug_api::{ApiError, ErrorCode};
@@ -243,7 +244,7 @@ impl CreateFlags {
                 opt.split_once('=').ok_or_else(|| format!("invalid log option {opt:?} (use KEY=VALUE)"))?;
             match key {
                 "max-size" => {
-                    let size = format::parse_memory(value).map_err(|e| format!("invalid log option max-size: {e}"))?;
+                    let size = parse_log_size(value).map_err(|e| format!("invalid log option max-size: {e}"))?;
                     log.max_size = Some(size);
                 }
                 "max-file" => {
@@ -1112,6 +1113,8 @@ mod tests {
         let cases = [
             ("compress=true", r#"unknown log option "compress" (want max-size or max-file)"#),
             ("max-size=lots", "invalid log option max-size: invalid size"),
+            ("max-size=0.5", r#"invalid log option max-size: invalid size: "0.5" is less than one byte"#),
+            ("max-size=0.00001k", "invalid log option max-size: invalid size"),
             ("max-file=few", r#"invalid log option max-file: "few" is not a number"#),
             ("max-size", r#"invalid log option "max-size" (use KEY=VALUE)"#),
         ];

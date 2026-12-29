@@ -33,7 +33,7 @@ use crate::container::Container;
 use crate::container::lifecycle::log_resume_offset;
 use crate::daemon::{AppState, Daemon};
 use crate::error::{ApiErr, runtime_error};
-use crate::logs::{self, LineStamper, LogFollower, LogOptions, SnapshotReader};
+use crate::logs::{self, Chunk, LineStamper, LogFollower, LogOptions, SnapshotReader};
 
 /// The overlay upper dir inside a container dir (the container's writable layer).
 const UPPER_DIR: &str = "upper";
@@ -79,12 +79,33 @@ impl LogsParams {
 struct LogEncoder {
     opts: LogOptions,
     stamper: Option<LineStamper>,
+    /// The container has a terminal.
+    tty: bool,
+    /// The last record encoded did not end its line.
+    mid_line: bool,
 }
 
 impl LogEncoder {
     fn new(opts: LogOptions) -> Self {
         let stamper = opts.timestamps.then(LineStamper::new);
-        Self { opts, stamper }
+        Self { opts, stamper, tty: false, mid_line: false }
+    }
+
+    /// Say that output is missing here. Sent even with stderr filtered out: losing data
+    /// matters more than the filter.
+    fn encode_lost(&mut self, bytes: u64) -> Vec<u8> {
+        let notice = logs::lost_notice(bytes, self.mid_line, self.tty);
+        self.mid_line = false;
+        let mut data = notice.data.clone();
+        // What follows the gap starts afresh.
+        if let Some(stamper) = self.stamper.as_mut() {
+            data.clear();
+            LineStamper::new().stamp(&notice, &mut data);
+            *stamper = LineStamper::new();
+        }
+        let mut out = Vec::new();
+        encode_frame(STDERR, &data, &mut out);
+        out
     }
 
     fn encode(&mut self, records: &[Record]) -> Vec<u8> {
@@ -92,6 +113,9 @@ impl LogEncoder {
         let mut stamped = Vec::new();
         for rec in records.iter().filter(|r| self.opts.wants(r.stream)) {
             let id = if rec.stream == Stream::Stdout { STDOUT } else { STDERR };
+            if let Some(&last) = rec.data.last() {
+                self.mid_line = last != b'\n';
+            }
             match self.stamper.as_mut() {
                 Some(s) => {
                     stamped.clear();
@@ -126,6 +150,12 @@ impl LogStream {
                     return Some((Ok(Bytes::from(bytes)), Some(self)));
                 }
             } else if let Some(mut snapshot) = self.snapshot.take() {
+                let lost = snapshot.take_lost();
+                if lost > 0 {
+                    let bytes = self.enc.encode_lost(lost);
+                    self.snapshot = Some(snapshot);
+                    return Some((Ok(Bytes::from(bytes)), Some(self)));
+                }
                 let read = tokio::task::spawn_blocking(move || snapshot.next_batch().map(|b| (snapshot, b)))
                     .await
                     .map_err(io::Error::other)
@@ -148,11 +178,16 @@ impl LogStream {
                 let (follower, exited, c) = self.follow.as_mut()?;
                 let done = || !c.is_running();
                 match follower.next_chunk(exited, done).await {
-                    Ok(Some(records)) => self.batch = Some(records),
+                    Ok(Some(Chunk::Records(records))) => self.batch = Some(records),
+                    Ok(Some(Chunk::Lost(n))) => {
+                        let bytes = self.enc.encode_lost(n);
+                        return Some((Ok(Bytes::from(bytes)), Some(self)));
+                    }
                     Ok(None) => return None,
+                    // As for the snapshot: a cleanly ended body would pass for a finished container.
                     Err(e) => {
                         tracing::warn!("{}: following log: {e}", c.short_id());
-                        return None;
+                        return Some((Err(e), None));
                     }
                 }
             }
@@ -192,6 +227,7 @@ pub async fn logs(
         })
         .await?
     };
+    let tty = c.config.tty;
     let follow = if opts.follow {
         let dir = log.parent().map(FsPath::to_path_buf).unwrap_or_else(|| c.dir.clone());
         // Opened before any body is sent: ending with just the snapshot would look like a
@@ -203,7 +239,9 @@ pub async fn logs(
     } else {
         None
     };
-    let body = LogStream { enc: LogEncoder::new(opts), batch, snapshot, follow };
+    let mut enc = LogEncoder::new(opts);
+    enc.tty = tty;
+    let body = LogStream { enc, batch, snapshot, follow };
     let chunks = stream::unfold(Some(body), |state| async move { state?.next().await });
     Ok(framed_response(Body::from_stream(chunks)))
 }
@@ -496,21 +534,18 @@ async fn run_attach<I>(
         None => (None, None),
     };
     let output = async {
-        let mut out = Vec::new();
-        while let Some(records) = follower.next_chunk(&mut exited, || !c.is_running()).await? {
-            out.clear();
-            for rec in &records {
-                match rec.stream {
-                    Stream::Stdout => encode_frame(STDOUT, &rec.data, &mut out),
-                    Stream::Stderr => encode_frame(STDERR, &rec.data, &mut out),
-                    _ => {}
-                }
-            }
+        let mut enc = LogEncoder::new(LogOptions::default());
+        enc.tty = c.config.tty;
+        while let Some(chunk) = follower.next_chunk(&mut exited, || !c.is_running()).await? {
+            let out = match chunk {
+                Chunk::Records(records) => enc.encode(&records),
+                Chunk::Lost(n) => enc.encode_lost(n),
+            };
             if !out.is_empty() {
                 w.write_all(&out).await?;
             }
         }
-        out.clear();
+        let mut out = Vec::new();
         encode_exit(c.state().state.exit_code.unwrap_or(-1), &mut out);
         w.write_all(&out).await?;
         w.shutdown().await
@@ -926,6 +961,37 @@ mod tests {
         let (status, body) = call(state.clone(), Method::GET, "/v1/containers/web/logs?follow=true", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn follow_error_aborts_the_body() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = created(&state).await;
+        let mut log = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"one\n", &mut log);
+        log.extend_from_slice(&[9; 20]);
+        fs::write(spec::log_path(&state.config.containers_dir().join(&c.id)), &log).unwrap();
+
+        let body = logs_body(&state, "/v1/containers/web/logs?follow=true").await;
+        let chunks: Vec<_> = StreamExt::collect(body.into_data_stream()).await;
+        assert!(chunks.first().is_some_and(Result::is_ok), "{chunks:?}");
+        assert!(chunks.last().is_some_and(Result::is_err), "{chunks:?}");
+    }
+
+    #[test]
+    fn lost_notice_passes_filters_and_takes_its_own_line() {
+        let opts = LogOptions { stderr: false, timestamps: true, ..LogOptions::default() };
+        let mut enc = LogEncoder::new(opts);
+        enc.encode(&[Record { stream: Stream::Stdout, ts_nanos: 0, data: b"half".to_vec() }]);
+        let got = frames(&enc.encode_lost(5));
+        let [Frame::Stderr(data)] = &got[..] else { panic!("{got:?}") };
+        let text = String::from_utf8_lossy(data);
+        assert!(text.contains("Z \n") && text.contains("Z tug: 5 bytes of output were lost"), "{text:?}");
+        // The next record is stamped, though the one before the gap ended mid-line.
+        let next = frames(&enc.encode(&[Record { stream: Stream::Stdout, ts_nanos: 0, data: b"x\n".to_vec() }]));
+        assert_eq!(next, vec![Frame::Stdout(b"1970-01-01T00:00:00.000000000Z x\n".to_vec())]);
     }
 
     #[tokio::test]

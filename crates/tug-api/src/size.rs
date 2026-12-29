@@ -31,3 +31,32 @@ pub fn parse_memory(s: &str) -> Result<u64, String> {
         v.checked_mul(1u64 << shift).ok_or_else(err)
     }
 }
+
+/// [`parse_memory`] for a log size limit, where `0` means no limit: a size that is not
+/// written as zero but rounds down to it is an error.
+pub fn parse_log_size(s: &str) -> Result<u64, String> {
+    let bytes = parse_memory(s)?;
+    let number = s.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.');
+    if bytes == 0 && number.into_iter().any(|c| matches!(c, '1'..='9')) {
+        return Err(format!("invalid size: {s:?} is less than one byte (write 0 for no limit)"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_size_rejects_what_rounds_to_zero() {
+        for zero in ["0", "0b", "0k", "0MB", "0.0g", "000t", " 0 "] {
+            assert_eq!(parse_log_size(zero), Ok(0), "{zero:?}");
+        }
+        for tiny in ["0.5", "0.00001k", "0.9b", ".0000001m"] {
+            let e = parse_log_size(tiny).unwrap_err();
+            assert!(e.contains("less than one byte"), "{e}");
+        }
+        assert_eq!(parse_log_size("0.5k"), Ok(512));
+        assert!(parse_log_size("lots").is_err());
+    }
+}
