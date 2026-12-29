@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use support::{Daemon, is_mounted, req, run_capture};
 use tug_api::ErrorCode;
-use tug_api::container::{ContainerStatus, LogOptions, StatsSample};
+use tug_api::container::{ContainerCreate, ContainerStatus, LogOptions, StatsSample};
 use tug_api::stream::{Frame, FrameDecoder};
 use tug_client::client::{ClientError, image_path};
 
@@ -272,4 +272,20 @@ async fn pulls_busybox_from_docker_hub_and_runs() {
     let (out, _, code) = run_capture(&d, r).await;
     assert_eq!(out, b"ok\n");
     assert_eq!(code, 0);
+}
+
+/// The daemon passes `--security-opt` through to the shim: the default profile is on unless
+/// the container asks for `seccomp=unconfined`. Reads the mode the kernel reports.
+#[tokio::test(flavor = "current_thread")]
+async fn security_opt_selects_the_seccomp_mode() {
+    let d = Daemon::start();
+    // The fixture has no grep; `read` is a shell builtin, so this reads the shell's own status.
+    let script = r#"while IFS= read -r l; do case "$l" in Seccomp:*) echo "$l";; esac; done < /proc/self/status"#;
+    let status = ["sh", "-c", script];
+    let (out, _, code) = run_capture(&d, req(&status)).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), code), ("Seccomp:\t2\n", 0));
+
+    let unconfined = ContainerCreate { security_opt: vec!["seccomp=unconfined".to_string()], ..req(&status) };
+    let (out, _, code) = run_capture(&d, unconfined).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), code), ("Seccomp:\t0\n", 0));
 }
