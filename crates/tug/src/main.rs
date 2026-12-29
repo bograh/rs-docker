@@ -224,6 +224,9 @@ pub struct CreateFlags {
     /// Log limit: `max-size=SIZE` (`0` for none) or `max-file=N`, repeatable.
     #[arg(long = "log-opt", value_name = "KEY=VALUE")]
     pub log_opt: Vec<String>,
+    /// Security option: `seccomp=unconfined` turns the system call filter off. Repeatable.
+    #[arg(long = "security-opt", value_name = "OPT")]
+    pub security_opt: Vec<String>,
     /// Keep stdin open.
     #[arg(short = 'i', long)]
     pub interactive: bool,
@@ -306,6 +309,7 @@ impl CreateFlags {
             hostname: self.hostname.clone(),
             auto_remove: self.rm,
             log: self.log_options()?,
+            security_opt: self.security_opt.clone(),
         })
     }
 }
@@ -1106,6 +1110,20 @@ mod tests {
             log(&["tug", "create", "--log-opt=max-file=2", "alpine"]),
             Some(LogOptions { max_size: None, max_files: Some(2) })
         );
+    }
+
+    #[test]
+    fn security_opts_are_passed_through() {
+        let opts = |argv: &[&str]| request(argv).unwrap().security_opt;
+        assert!(opts(&["tug", "create", "alpine"]).is_empty());
+        assert_eq!(
+            opts(&["tug", "create", "--security-opt", "seccomp=unconfined", "--security-opt=anything", "alpine"]),
+            ["seccomp=unconfined", "anything"]
+        );
+        match Cli::try_parse_from(["tug", "run", "--security-opt", "seccomp=default", "alpine"]).unwrap().command {
+            Command::Run(a) => assert_eq!(a.create.flags.security_opt, ["seccomp=default"]),
+            other => panic!("expected run, got {other:?}"),
+        }
     }
 
     #[test]

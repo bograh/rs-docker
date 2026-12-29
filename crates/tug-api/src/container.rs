@@ -50,6 +50,9 @@ pub struct ContainerCreate {
     /// Log rotation (`--log-opt`). The daemon fills what is missing from its defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogOptions>,
+    /// Security options (`--security-opt`), as given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_opt: Vec<String>,
 }
 
 /// Log limits as requested; a missing field takes the daemon's default.
@@ -425,6 +428,18 @@ mod tests {
         let c = ContainerCreate { log: Some(LogOptions { max_size: Some(1 << 20), max_files: None }), ..old };
         let json = serde_json::to_string(&c).unwrap();
         assert!(json.contains(r#""log":{"max_size":1048576}"#), "{json}");
+        assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn security_opt_round_trips_and_old_json_parses() {
+        let old: ContainerCreate = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+        assert!(old.security_opt.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("security_opt"));
+
+        let c = ContainerCreate { security_opt: vec!["seccomp=unconfined".into()], ..old };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains(r#""security_opt":["seccomp=unconfined"]"#), "{json}");
         assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), c);
     }
 

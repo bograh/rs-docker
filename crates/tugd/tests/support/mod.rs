@@ -300,6 +300,7 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         hostname: None,
         auto_remove: false,
         log: None,
+        security_opt: Vec::new(),
     }
 }
 

@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
+use tug_api::ApiError;
 use tug_api::container::LogConfig;
 use tug_image::{Digest, PullOptions, Puller, RegistryClient, Store};
 use tug_net::NetConfig;
+use tug_runtime::SeccompMode;
 
-use crate::container::ContainerStore;
+use crate::container::{ContainerStore, config};
 use crate::events::Events;
 use crate::network::Network;
 
@@ -31,11 +33,20 @@ pub struct Config {
     pub net: NetConfig,
     /// Log limits of containers that don't set their own (`--log-max-*`).
     pub log_defaults: LogConfig,
+    /// Whether seccomp filters can be installed here (probed once, in `main`). When they
+    /// can't, every container runs unconfined, as with Docker.
+    pub seccomp_supported: bool,
 }
 
 impl Config {
     pub fn containers_dir(&self) -> PathBuf {
         self.root.join("containers")
+    }
+
+    /// The seccomp mode of a container created with `security_opt`.
+    pub fn seccomp_mode(&self, security_opt: &[String]) -> Result<SeccompMode, ApiError> {
+        let mode = config::parse_security_opts(security_opt)?;
+        Ok(if self.seccomp_supported { mode } else { SeccompMode::Unconfined })
     }
 }
 
@@ -123,10 +134,31 @@ impl Daemon {
             auth_file: root.join("auth.json"),
             net: NetConfig::new(root.join("network")),
             log_defaults: LogConfig { max_size: 10 << 20, max_files: 5 },
+            seccomp_supported: true,
         };
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
         let containers = ContainerStore::load(&config.containers_dir()).unwrap();
         Self::new(config, store, RegistryClient::new().unwrap(), containers, network)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seccomp_mode_is_unconfined_without_kernel_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Daemon::for_tests(dir.path()).config.clone();
+        let unconfined = vec!["seccomp=unconfined".to_string()];
+        assert_eq!(config.seccomp_mode(&[]).unwrap(), SeccompMode::Default);
+        assert_eq!(config.seccomp_mode(&unconfined).unwrap(), SeccompMode::Unconfined);
+
+        config.seccomp_supported = false;
+        assert_eq!(config.seccomp_mode(&[]).unwrap(), SeccompMode::Unconfined);
+        assert_eq!(config.seccomp_mode(&["seccomp=default".to_string()]).unwrap(), SeccompMode::Unconfined);
+        // Bad options are still refused.
+        assert!(config.seccomp_mode(&["bogus".to_string()]).is_err());
     }
 }

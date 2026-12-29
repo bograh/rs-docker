@@ -13,6 +13,7 @@ use tug_api::container::{
 use tug_image::oci::ImageConfigFile;
 use tug_image::{Digest, Image};
 use tug_runtime::LogLimits;
+use tug_runtime::SeccompMode;
 use tug_runtime::cgroup::{Limits, cpu_max};
 use tug_runtime::environ::merge_env;
 use tug_runtime::spec::DEFAULT_PATH;
@@ -166,6 +167,7 @@ pub fn merge(
 
     let log = log_defaults.with(req.log.unwrap_or_default());
     log.validate().map_err(ApiError::invalid)?;
+    parse_security_opts(&req.security_opt)?;
 
     Ok(StoredConfig {
         id: id.to_string(),
@@ -190,6 +192,25 @@ pub fn merge(
         log: Some(log),
         request: ContainerCreate { log: Some(log.into()), ..req.clone() },
     })
+}
+
+/// The seccomp mode `--security-opt` asks for; the last `seccomp=` wins. `no-new-privileges`
+/// is accepted and changes nothing, since every container has it.
+pub fn parse_security_opts(opts: &[String]) -> Result<SeccompMode, ApiError> {
+    let mut mode = SeccompMode::Default;
+    for opt in opts {
+        match opt.as_str() {
+            "seccomp=unconfined" => mode = SeccompMode::Unconfined,
+            "seccomp=default" => mode = SeccompMode::Default,
+            "no-new-privileges" | "no-new-privileges=true" => {}
+            _ => {
+                let hint =
+                    if opt.starts_with("seccomp=") { " (custom seccomp profiles are not supported)" } else { "" };
+                return Err(ApiError::invalid(format!("unsupported security option {opt:?}{hint}")));
+            }
+        }
+    }
+    Ok(mode)
 }
 
 fn short(id: &str) -> &str {
@@ -566,6 +587,41 @@ mod tests {
             let r = ContainerCreate { log: Some(LogOptions { max_size, max_files }), ..req() };
             let e = merged(&r, NetworkSetting::None).unwrap_err();
             assert_eq!((e.code, e.message.as_str()), (ErrorCode::Invalid, message));
+        }
+    }
+
+    #[test]
+    fn security_options_select_the_seccomp_mode() {
+        use SeccompMode::{Default, Unconfined};
+        for (opts, mode) in [
+            (&[][..], Default),
+            (&["seccomp=default"], Default),
+            (&["seccomp=unconfined"], Unconfined),
+            (&["no-new-privileges"], Default),
+            (&["no-new-privileges=true", "seccomp=unconfined"], Unconfined),
+            (&["seccomp=unconfined", "seccomp=default"], Default),
+        ] {
+            let r = ContainerCreate { security_opt: strs(opts), ..req() };
+            assert_eq!(parse_security_opts(&r.security_opt).unwrap(), mode, "{opts:?}");
+            assert_eq!(merged(&r, NetworkSetting::None).unwrap().request.security_opt, r.security_opt);
+        }
+    }
+
+    #[test]
+    fn unsupported_security_options_are_invalid() {
+        let custom = " (custom seccomp profiles are not supported)";
+        for (opt, hint) in [
+            ("apparmor=unconfined", ""),
+            ("no-new-privileges=false", ""),
+            ("seccomp", ""),
+            ("", ""),
+            ("seccomp=/etc/profile.json", custom),
+            ("seccomp=", custom),
+        ] {
+            let r = ContainerCreate { security_opt: strs(&["seccomp=unconfined", opt]), ..req() };
+            let e = merged(&r, NetworkSetting::None).unwrap_err();
+            let message = format!("unsupported security option \"{opt}\"{hint}");
+            assert_eq!((e.code, e.message), (ErrorCode::Invalid, message));
         }
     }
 

@@ -15,6 +15,7 @@ use tug_api::container::LogConfig;
 use tug_api::size::parse_log_size;
 use tug_image::{ImageError, RegistryClient, Store};
 use tug_net::{NetConfig, Subnet};
+use tug_runtime::seccomp;
 use tugd::container::{ContainerStore, lifecycle};
 use tugd::daemon::{Config, Daemon};
 use tugd::network::BridgeNetwork;
@@ -86,6 +87,8 @@ impl Flags {
             auth_file: self.auth_file,
             net,
             log_defaults,
+            // `run` probes the kernel; until then, ask for the filter rather than drop it.
+            seccomp_supported: true,
         })
     }
 }
@@ -117,6 +120,10 @@ fn run(flags: Flags) -> Result<(), String> {
     let mut config = flags.into_config()?;
     if !config.shim.is_file() {
         return Err(format!("shim binary {} not found (use --shim)", config.shim.display()));
+    }
+    config.seccomp_supported = seccomp::supported_arch() && seccomp::kernel_supports_filters();
+    if !config.seccomp_supported {
+        tracing::warn!("seccomp filters are not supported here; containers run unconfined");
     }
 
     sys::private_dir(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
