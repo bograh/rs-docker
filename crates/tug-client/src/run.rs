@@ -3,9 +3,9 @@ use std::io;
 
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use tug_api::stream::{Frame, FrameDecoder};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
+use tug_api::stream::{Frame, FrameDecoder};
 
 use crate::client::{Client, ClientError};
 use crate::tty;

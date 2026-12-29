@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tug_api::container::{PortMapping, Protocol};
 use serde_json::Value;
+use tug_api::container::{PortMapping, Protocol};
 
 use crate::{NetConfig, NetError, Subnet};
 

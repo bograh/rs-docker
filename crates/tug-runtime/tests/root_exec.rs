@@ -4,10 +4,10 @@ mod support;
 use std::fs;
 use std::os::fd::AsFd;
 
+use support::{Outcome, collect, in_child, outcome_of, read_pty};
 use tug_runtime::cgroup::Limits;
 use tug_runtime::spec::{ExecSpec, RuntimeSpec};
 use tug_runtime::{exec_in, spawn, testing};
-use support::{Outcome, collect, in_child, outcome_of, read_pty};
 
 struct Ctr {
     spec: RuntimeSpec,

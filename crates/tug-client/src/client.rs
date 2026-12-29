@@ -12,10 +12,10 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, HeaderMap, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tug_api::ApiError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
+use tug_api::ApiError;
 
 /// Socket used when `TUG_HOST` is not set.
 pub const DEFAULT_SOCKET: &str = "/run/tug/tug.sock";

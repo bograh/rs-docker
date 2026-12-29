@@ -7,9 +7,9 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::response::Response;
 use futures::stream;
-use tug_api::container::{Event, EventType};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tug_api::container::{Event, EventType};
 
 use crate::api::{ndjson_line, ndjson_response};
 use crate::daemon::AppState;

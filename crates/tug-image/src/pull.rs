@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures::{StreamExt, TryStreamExt, stream};
-use tug_api::image::PullProgress;
 use tempfile::TempDir;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
+use tug_api::image::PullProgress;
 
 use crate::chain::chain_ids;
 use crate::digest::{Digest, Hasher, HashingReader};

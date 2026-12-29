@@ -9,10 +9,10 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use tug_api::ApiError;
-use tug_api::system::{SystemInfo, VersionInfo};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tug_api::ApiError;
+use tug_api::system::{SystemInfo, VersionInfo};
 
 use crate::daemon::AppState;
 use crate::error::ApiErr;

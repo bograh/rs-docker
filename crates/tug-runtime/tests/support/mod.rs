@@ -9,9 +9,9 @@ use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use serde::{Deserialize, Serialize};
 use tug_runtime::process::{Process, WaitStatus};
 use tug_runtime::{RuntimeError, RuntimeSpec, SetupError, spawn};
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Outcome {

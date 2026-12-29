@@ -3,10 +3,10 @@ mod support;
 
 use std::fs;
 
+use support::{Outcome, in_child, run};
 use tug_runtime::cgroup::Limits;
 use tug_runtime::spec::{BindMount, NetworkMode, RuntimeSpec};
 use tug_runtime::{spawn, testing};
-use support::{Outcome, in_child, run};
 
 /// A prepared container that is torn down when dropped.
 struct Ctr {

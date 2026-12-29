@@ -9,11 +9,11 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use support::{Ctr, read_stream, shim_bin, start, status_kb};
 use tug_runtime::cgroup::Limits;
 use tug_runtime::logfmt::Stream;
 use tug_runtime::overlay;
 use tug_runtime::proto::{self, Request, Response, ShimClient, StartReply};
-use support::{Ctr, read_stream, shim_bin, start, status_kb};
 
 #[test]
 fn logs_output_writes_exit_json_and_cleans_up() {

@@ -3,10 +3,10 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tug_api::image::PullProgress;
-use tug_image::{ImageError, Platform, PullOptions, Puller, Reference, RegistryClient, Store, UnpackOptions};
 use support::Mode;
 use tokio::sync::mpsc;
+use tug_api::image::PullProgress;
+use tug_image::{ImageError, Platform, PullOptions, Puller, Reference, RegistryClient, Store, UnpackOptions};
 
 fn puller(store: Arc<Store>, platform: Platform) -> Puller {
     Puller::new(
