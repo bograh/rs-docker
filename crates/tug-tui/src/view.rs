@@ -267,20 +267,8 @@ fn container(state: &State, open: &Open, buf: &mut Buffer, body: Rect, now_ns: u
         Some(action) => format!("{}…", action.progressive()),
         None => state.container(&open.id).map_or_else(String::new, |c| status_text(&c.state, now_ns)),
     };
-    let tabs: String = [(Tab::Logs, "Logs"), (Tab::Stats, "Stats"), (Tab::Details, "Details")]
-        .map(|(tab, name)| if tab == open.tab { format!("[{name}]") } else { format!(" {name} ") })
-        .join(" ");
+    tab_line(open, &status, buf, usize::from(body.width));
     let width = usize::from(body.width);
-    let paused = match open.log.new_lines() {
-        Some(new) if open.tab == Tab::Logs => format!("paused, {new} new, G follows"),
-        _ => status,
-    };
-    let left = format!("{}  {tabs}", fit(&open.name, 20));
-    put(buf, 1, 1, width, &left, Style::new());
-    let right = width.saturating_sub(paused.width() + 1);
-    if right > left.width() + 2 {
-        put(buf, u16::try_from(right).unwrap_or(0), 1, paused.width(), &paused, Style::new());
-    }
     let top = body.y - buf.area.y;
     match open.tab {
         Tab::Logs => logs(state, open, buf, body),
@@ -291,6 +279,39 @@ fn container(state: &State, open: &Open, buf: &mut Buffer, body: Rect, now_ns: u
                 put(buf, 1, y, width.saturating_sub(1), line, Style::new());
             }
         }
+    }
+}
+
+/// The name, the tabs, and on the right the status or how far a paused log is behind. The latter
+/// must be seen, so the name and then the other tabs give way to it.
+fn tab_line(open: &Open, status: &str, buf: &mut Buffer, width: usize) {
+    let mut tabs = [(Tab::Logs, "Logs"), (Tab::Stats, "Stats"), (Tab::Details, "Details")]
+        .map(|(tab, name)| if tab == open.tab { format!("[{name}]") } else { format!(" {name} ") })
+        .join(" ");
+    let full = fit(&open.name, 20).width() + 2 + tabs.width();
+    let paused = open.log.new_lines().filter(|_| open.tab == Tab::Logs);
+    // One column before the left part, at least one between the parts, one after the right.
+    let fits = |right: &str| full + right.width() + 3 <= width;
+    let mut name_width = 20;
+    let right = match paused {
+        Some(new) => {
+            let long = format!("paused, {new} new, G follows");
+            let right = if fits(&long) { long } else { format!("paused +{new}") };
+            let room = width.saturating_sub(right.width() + 3);
+            let mut left_for_name = room.saturating_sub(tabs.width() + 2);
+            if left_for_name < open.name.width().min(8) {
+                tabs = "[Logs]".to_string();
+                left_for_name = room.saturating_sub(tabs.width() + 2);
+            }
+            name_width = name_width.min(left_for_name);
+            Some(right)
+        }
+        None => fits(status).then(|| status.to_string()),
+    };
+    put(buf, 1, 1, width, &format!("{}  {tabs}", fit(&open.name, name_width)), Style::new());
+    if let Some(right) = right {
+        let x = width.saturating_sub(right.width() + 1);
+        put(buf, u16::try_from(x).unwrap_or(0), 1, right.width(), &right, Style::new());
     }
 }
 

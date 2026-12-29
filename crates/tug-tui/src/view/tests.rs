@@ -167,6 +167,46 @@ fn logs_tab() {
 }
 
 #[test]
+fn the_paused_indicator_wins_over_a_long_name() {
+    let cases = [
+        (60, 20, "postgres-db", "postgres-db  [Logs]", "paused +3"),
+        (60, 20, "a-very-long-container-name", "a-very-long-contain…  [Logs]", "paused +3"),
+        (40, 10, "a-very-long-container-name", "a-very-long-contain…  [Logs]", "paused +3"),
+        (40, 10, "web", "web  [Logs]", "paused +3"),
+        (80, 24, "a-very-long-container-name", "[Logs]  Stats   Details", "paused, 3 new, G follows"),
+    ];
+    for (cols, rows, name, left, right) in cases {
+        let mut state = State::new(cols, rows, false);
+        send(&mut state, Message::Connected);
+        send(&mut state, Message::Containers(vec![container(name, "img", true)]));
+        key(&mut state, KeyCode::Enter);
+        lines(&mut state, 1, 0..50);
+        key(&mut state, KeyCode::Up);
+        lines(&mut state, 1, 50..53);
+        let shown = screen(&state);
+        assert_has(&shown, 1, left);
+        assert_has(&shown, 1, right);
+    }
+}
+
+#[test]
+fn the_last_stats_stay_dimmed_while_disconnected() {
+    let mut state = State::new(80, 24, false);
+    send(&mut state, Message::Connected);
+    send(&mut state, Message::Containers(containers()));
+    send(&mut state, Message::Stats { id: "id-web".into(), sample: sample(42.0, 100 << 20) });
+    send(&mut state, Message::Disconnected("gone".into()));
+    assert_has(&screen(&state), 2, "42.0%  100MiB");
+    let dimmed = |state: &State, y| render(state)[(2, y)].modifier.contains(Modifier::DIM);
+    assert!(dimmed(&state, 2));
+
+    key(&mut state, KeyCode::Enter);
+    key(&mut state, KeyCode::Tab);
+    assert_has(&screen(&state), 2, "CPU        42.0%");
+    assert!(dimmed(&state, 2));
+}
+
+#[test]
 fn stats_tab() {
     for (cols, rows) in [(80, 24), (120, 40), (60, 20)] {
         let mut state = loaded(cols, rows);

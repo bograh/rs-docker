@@ -573,8 +573,11 @@ impl State {
         } else {
             BTreeSet::new()
         };
-        self.samples.retain(|id, _| wanted.contains(id));
-        self.stats_failed.retain(|id, _| wanted.contains(id));
+        // While the connection is lost, the last data stays on screen.
+        if self.link != Link::Lost {
+            self.samples.retain(|id, _| wanted.contains(id));
+            self.stats_failed.retain(|id, _| wanted.contains(id));
+        }
         let rewatch = std::mem::take(&mut self.rewatch);
         if wanted != self.watched || (rewatch && !wanted.is_empty()) {
             self.watched.clone_from(&wanted);

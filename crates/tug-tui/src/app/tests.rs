@@ -463,6 +463,27 @@ fn stats_cover_the_running_containers_on_screen() {
 }
 
 #[test]
+fn samples_survive_a_lost_connection() {
+    let mut state = loaded(80, 24);
+    for name in ["web", "db"] {
+        send(&mut state, Message::Stats { id: format!("id-{name}"), sample: sample(1.0, 1) });
+    }
+    let effects = send(&mut state, Message::Disconnected("x".into()));
+    assert_eq!(effects, [Effect::WatchStats(BTreeSet::new())]);
+    // The streams closing and keys pressed meanwhile change nothing.
+    send(&mut state, Message::StatsEnded { id: "id-web".into(), error: Some("closed".into()) });
+    assert_eq!(typed(&mut state, "j21"), []);
+    assert_eq!(state.samples.keys().collect::<Vec<_>>(), ["id-db", "id-web"]);
+    assert!(state.stats_failed.is_empty());
+
+    let effects = send(&mut state, Message::Connected);
+    assert_eq!(effects, [Effect::WatchStats(ids(&["web", "db", "worker"]))]);
+    let effects = send(&mut state, Message::Containers(with_running("db", false)));
+    assert_eq!(effects, [Effect::WatchStats(ids(&["web", "worker"]))]);
+    assert_eq!(state.samples.keys().collect::<Vec<_>>(), ["id-web"]);
+}
+
+#[test]
 fn a_removed_container_closes_with_a_message() {
     let mut state = loaded(80, 24);
     open(&mut state);
