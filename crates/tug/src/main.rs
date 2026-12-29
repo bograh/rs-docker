@@ -45,6 +45,9 @@ macro_rules! outln {
     ($($arg:tt)*) => { emit(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+// After the macros, which it uses.
+mod volume;
+
 /// No request body, for `Client::post`.
 const NO_BODY: Option<&()> = None;
 
@@ -117,6 +120,9 @@ pub enum Command {
         /// Kill and remove running containers.
         #[arg(short, long)]
         force: bool,
+        /// Also remove the containers' anonymous volumes.
+        #[arg(short, long)]
+        volumes: bool,
         #[arg(required = true)]
         containers: Vec<String>,
     },
@@ -161,6 +167,11 @@ pub enum Command {
         #[arg(required = true)]
         containers: Vec<String>,
     },
+    /// Manage volumes.
+    Volume {
+        #[command(subcommand)]
+        command: volume::VolumeCommand,
+    },
     /// Show client and daemon versions.
     Version,
     /// Manage containers and images in a full-screen terminal interface
@@ -185,7 +196,7 @@ pub struct CreateFlags {
     /// Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell).
     #[arg(short = 'e', long = "env")]
     pub env: Vec<String>,
-    /// Bind mount a host path (`host:container[:ro|:rw]`).
+    /// Mount a volume or bind a host path (`[name|path:]container[:ro|:rw]`).
     #[arg(short = 'v', long = "volume")]
     pub volume: Vec<String>,
     /// Container name.
@@ -303,9 +314,10 @@ impl CreateFlags {
             }
         }
         let cwd = || std::env::current_dir().map_err(|e| format!("reading the current directory: {e}"));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut mounts = Vec::with_capacity(self.volume.len());
         for v in &self.volume {
-            mounts.push(parse_volume(v, cwd)?);
+            mounts.push(parse_volume(v, cwd, home.as_deref())?);
         }
         let memory = self.memory.as_deref().map(format::parse_memory).transpose()?;
         let entrypoint = self.entrypoint.as_ref().map(|e| if e.is_empty() { Vec::new() } else { vec![e.clone()] });
@@ -344,26 +356,51 @@ impl CreateFlags {
     }
 }
 
-/// `host:container[:ro|:rw]`, with a relative host path made absolute against `cwd`.
-fn parse_volume(spec: &str, cwd: impl Fn() -> Result<PathBuf, String>) -> Result<MountSpec, String> {
-    let bad = |why: &str| format!("invalid volume {spec:?}: {why} (use host:container[:ro|:rw])");
+/// `[source:]container[:ro|:rw]`, by Docker's rule: a source starting with `/`, `.` or `~`,
+/// or containing `/`, is a host path to bind (made absolute against `cwd`, `~` being `home`);
+/// anything else names a volume. Without a source the volume is anonymous (an empty `source`).
+fn parse_volume(
+    spec: &str,
+    cwd: impl Fn() -> Result<PathBuf, String>,
+    home: Option<&Path>,
+) -> Result<MountSpec, String> {
+    let bad = |why: &str| format!("invalid volume {spec:?}: {why} (use [name|path:]container[:ro|:rw])");
     let parts: Vec<&str> = spec.split(':').collect();
-    let (host, dest, readonly) = match parts.as_slice() {
-        [h, d] => (*h, *d, false),
-        [h, d, "ro"] => (*h, *d, true),
-        [h, d, "rw"] => (*h, *d, false),
+    let (source, dest, readonly) = match parts.as_slice() {
+        [d] => (None, *d, false),
+        [s, d] => (Some(*s), *d, false),
+        [s, d, "ro"] => (Some(*s), *d, true),
+        [s, d, "rw"] => (Some(*s), *d, false),
         [_, _, mode] => return Err(bad(&format!("unknown mode {mode:?}"))),
-        _ => return Err(bad("expected two or three ':'-separated fields")),
+        _ => return Err(bad("too many ':'-separated fields")),
     };
-    if host.is_empty() || dest.is_empty() {
+    if source == Some("") || dest.is_empty() {
         return Err(bad("empty path"));
     }
     if !dest.starts_with('/') {
         return Err(bad("the container path must be absolute"));
     }
-    let host_path = Path::new(host);
-    let source = if host_path.is_absolute() { host_path.to_path_buf() } else { cwd()?.join(host_path) };
-    Ok(MountSpec { source: source.to_string_lossy().into_owned(), destination: dest.to_string(), readonly })
+    let source = match source {
+        None => String::new(),
+        Some(s) if s.starts_with(['.', '~']) || s.contains('/') => {
+            let path = if let Some(rest) = s.strip_prefix('~') {
+                let rest = match rest.strip_prefix('/') {
+                    Some(rest) => rest.trim_start_matches('/'),
+                    None if rest.is_empty() => rest,
+                    None => return Err(bad("only '~' and '~/...' are expanded")),
+                };
+                let home = home.filter(|h| h.is_absolute()).ok_or_else(|| bad("HOME is not set"))?;
+                if rest.is_empty() { home.to_path_buf() } else { home.join(rest) }
+            } else if s.starts_with('/') {
+                PathBuf::from(s)
+            } else {
+                cwd()?.join(s)
+            };
+            path.to_string_lossy().into_owned()
+        }
+        Some(name) => name.to_string(),
+    };
+    Ok(MountSpec { source, destination: dest.to_string(), readonly })
 }
 
 #[derive(Debug, Clone, Args)]
@@ -527,8 +564,8 @@ async fn run_command(client: &Client, command: Command) -> i32 {
             })
             .await
         }
-        Command::Rm { force, containers } => {
-            let q = if force { "?force=true" } else { "" };
+        Command::Rm { force, volumes, containers } => {
+            let q = rm_query(force, volumes);
             for_each(&containers, |c| async move {
                 client.delete::<()>(&format!("/containers/{}{q}", encode_segment(&c))).await?;
                 Ok(c)
@@ -554,8 +591,19 @@ async fn run_command(client: &Client, command: Command) -> i32 {
             })
             .await
         }
+        Command::Volume { command } => volume::run(client, command).await,
         Command::Version => version(client).await,
         Command::Tui => tui(client).await,
+    }
+}
+
+/// The query of `DELETE /containers/{id}`.
+fn rm_query(force: bool, volumes: bool) -> &'static str {
+    match (force, volumes) {
+        (false, false) => "",
+        (true, false) => "?force=true",
+        (false, true) => "?volumes=true",
+        (true, true) => "?force=true&volumes=true",
     }
 }
 
@@ -677,9 +725,9 @@ async fn create(client: &Client, args: &CreateArgs) -> Result<CreateResponse, i3
     }
 }
 
-/// `DELETE ?force=true` a container, ignoring errors (cleanup after a failed `run --rm`).
+/// Remove a `run --rm` container and its anonymous volumes, ignoring errors.
 async fn force_remove(client: &Client, seg: &str) {
-    let _ = client.delete::<()>(&format!("/containers/{seg}?force=true")).await;
+    let _ = client.delete::<()>(&format!("/containers/{seg}{}", rm_query(true, true))).await;
 }
 
 async fn run(client: &Client, args: &RunArgs) -> i32 {
@@ -1244,9 +1292,54 @@ mod tests {
                 MountSpec { source: "/x".into(), destination: "/y".into(), readonly: false },
             ]
         );
-        for bad in ["/a", "/a:/b:rx", ":/b", "/a:", "/a:rel", "/a:/b:ro:x"] {
+        for bad in ["", "a", "/a:ro", "/a:/b:rx", ":/b", "/a:", "/a:rel", "/a:/b:ro:x"] {
             assert!(request(&["tug", "create", "-v", bad, "alpine"]).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn volume_spec_separates_binds_from_volumes() {
+        let cwd = || Ok(PathBuf::from("/work"));
+        let home = Some(Path::new("/home/u"));
+        for (spec, source, destination, readonly) in [
+            ("data:/d", "data", "/d", false),
+            ("data:/d:ro", "data", "/d", true),
+            ("my_db.v2-x:/d:rw", "my_db.v2-x", "/d", false),
+            ("./data:/d", "/work/./data", "/d", false),
+            (".:/d", "/work/.", "/d", false),
+            ("..:/d", "/work/..", "/d", false),
+            (".hidden:/d", "/work/.hidden", "/d", false),
+            ("a/b:/d", "/work/a/b", "/d", false),
+            ("data/:/d", "/work/data/", "/d", false),
+            ("/srv:/d", "/srv", "/d", false),
+            ("~:/d", "/home/u", "/d", false),
+            ("~/x:/d", "/home/u/x", "/d", false),
+            ("~//x:/d:ro", "/home/u/x", "/d", true),
+            ("/d", "", "/d", false),
+        ] {
+            let want = MountSpec { source: source.into(), destination: destination.into(), readonly };
+            assert_eq!(parse_volume(spec, cwd, home), Ok(want), "{spec}");
+        }
+        assert!(parse_volume("~bob/x:/d", cwd, home).is_err());
+        assert!(parse_volume("~/x:/d", cwd, None).is_err());
+        assert!(parse_volume("~/x:/d", cwd, Some(Path::new(""))).is_err());
+        // Only a relative path needs the current directory.
+        let no_cwd = || Err("gone".to_string());
+        assert!(parse_volume("data:/d", no_cwd, home).is_ok());
+        assert_eq!(parse_volume("./x:/d", no_cwd, home), Err("gone".to_string()));
+    }
+
+    #[test]
+    fn rm_volumes_flag() {
+        let parse = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Rm { force, volumes, .. } => rm_query(force, volumes),
+            other => panic!("expected rm, got {other:?}"),
+        };
+        assert_eq!(parse(&["tug", "rm", "a"]), "");
+        assert_eq!(parse(&["tug", "rm", "-f", "a"]), "?force=true");
+        assert_eq!(parse(&["tug", "rm", "-v", "a"]), "?volumes=true");
+        assert_eq!(parse(&["tug", "rm", "--volumes", "a"]), "?volumes=true");
+        assert_eq!(parse(&["tug", "rm", "-fv", "a"]), "?force=true&volumes=true");
     }
 
     #[test]
