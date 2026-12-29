@@ -10,6 +10,7 @@ pub mod logseg;
 pub mod overlay;
 pub mod process;
 pub mod proto;
+pub mod seccomp;
 mod setup;
 pub mod spec;
 pub mod sys;
