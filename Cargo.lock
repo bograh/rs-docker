@@ -2636,11 +2636,13 @@ dependencies = [
  "clap",
  "futures",
  "hyper",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
  "tug-api",
  "tug-client",
+ "tug-tui",
 ]
 
 [[package]]

@@ -162,6 +162,8 @@ pub enum Command {
     },
     /// Show client and daemon versions.
     Version,
+    /// Manage containers and images in a full-screen terminal interface
+    Tui,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -492,6 +494,7 @@ async fn run_command(client: &Client, command: Command) -> i32 {
             .await
         }
         Command::Version => version(client).await,
+        Command::Tui => tui(client).await,
     }
 }
 
@@ -952,6 +955,23 @@ async fn stats(client: &Client, container: &str, no_stream: bool) -> Result<(), 
         }
     }
     Ok(())
+}
+
+async fn tui(client: &Client) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            print_err(&format!("finding the tug binary: {e}"));
+            return 1;
+        }
+    };
+    match tug_tui::run(client.clone(), exe).await {
+        Ok(code) => code,
+        Err(e) => {
+            print_err(&e);
+            1
+        }
+    }
 }
 
 async fn version(client: &Client) -> i32 {

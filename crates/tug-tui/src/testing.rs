@@ -1,4 +1,6 @@
-//! Helpers for tests that drive the TUI: a daemon that serves from memory.
+//! Helpers for tests that drive the TUI: a daemon that serves from memory, and a pseudo-terminal.
+
+mod pty;
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -14,15 +16,19 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hyper::server::conn::http1;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
+pub use pty::Pty;
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tug_api::ApiError;
 use tug_api::container::{ContainerInspect, ContainerSummary, Event, EventType};
 use tug_api::image::ImageSummary;
+use tug_api::stream::{STDOUT, UPGRADE_PROTO, encode_exit, encode_frame};
 use tug_client::client::Client;
 
 /// A response the daemon keeps open.
@@ -55,6 +61,8 @@ fn lock(shared: &Shared) -> MutexGuard<'_, Inner> {
 }
 
 /// A stand-in for `tugd` on a temporary socket. It must live on a tokio runtime.
+///
+/// An exec gets a tiny shell that echoes what is typed and ends on `exit`.
 pub struct FakeDaemon {
     dir: tempfile::TempDir,
     shared: Shared,
@@ -191,12 +199,13 @@ async fn serve(listener: UnixListener, shared: Shared) {
     while let Ok((stream, _)) = listener.accept().await {
         let service = TowerToHyperService::new(router.clone());
         connections.spawn(async move {
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
     }
 }
 
-async fn handle(shared: Shared, request: Request) -> Response {
+async fn handle(shared: Shared, mut request: Request) -> Response {
+    let upgrade = hyper::upgrade::on(&mut request);
     let method = request.method().clone();
     let uri = request.uri().to_string();
     let uri = uri.strip_prefix("/v1").unwrap_or(&uri);
@@ -220,6 +229,11 @@ async fn handle(shared: Shared, request: Request) -> Response {
 
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), segments.as_slice()) {
+        ("GET", ["version"]) => json(&serde_json::json!({
+            "version": "0.0.0", "api_version": "v1", "kernel": "fake", "os": "linux", "arch": "fake"
+        })),
+        ("POST", ["containers", _, "exec"]) => exec(upgrade),
+        ("POST", ["containers", _, "exec", _, "resize"]) => StatusCode::NO_CONTENT.into_response(),
         ("GET", ["events"]) => open(&shared, Feed::Events),
         ("GET", ["containers"]) => json(&lock(&shared).containers),
         ("GET", ["images"]) => json(&lock(&shared).images),
@@ -235,6 +249,41 @@ async fn handle(shared: Shared, request: Request) -> Response {
         ("POST", ["images", "pull"]) => open(&shared, Feed::Pull),
         ("DELETE", ["images", ..]) => json(&serde_json::json!({ "untagged": [], "deleted": [] })),
         _ => failure(ApiError::not_found(format!("no route for {line}"))),
+    }
+}
+
+/// Takes over the connection and runs the echo shell on it.
+fn exec(upgrade: OnUpgrade) -> Response {
+    tokio::spawn(echo_shell(upgrade));
+    let headers = [(header::CONNECTION, "Upgrade"), (header::UPGRADE, UPGRADE_PROTO)];
+    (StatusCode::SWITCHING_PROTOCOLS, headers, [("x-tug-exec-id", "1")]).into_response()
+}
+
+/// What a shell on a raw terminal does, as far as the tests need it.
+async fn echo_shell(upgrade: OnUpgrade) -> Option<()> {
+    const PROMPT: &[u8] = b"sh$ ";
+    let mut io = TokioIo::new(upgrade.await.ok()?);
+    let mut out = Vec::new();
+    encode_frame(STDOUT, PROMPT, &mut out);
+    let (mut line, mut typed) = (Vec::new(), [0; 256]);
+    loop {
+        io.write_all(&out).await.ok()?;
+        out.clear();
+        let n = io.read(&mut typed).await.ok().filter(|n| *n > 0)?;
+        for &byte in &typed[..n] {
+            if byte != b'\r' {
+                line.push(byte);
+                encode_frame(STDOUT, &[byte], &mut out);
+                continue;
+            }
+            encode_frame(STDOUT, b"\r\n", &mut out);
+            if line == b"exit" {
+                encode_exit(0, &mut out);
+                return io.write_all(&out).await.ok();
+            }
+            line.clear();
+            encode_frame(STDOUT, PROMPT, &mut out);
+        }
     }
 }
 
