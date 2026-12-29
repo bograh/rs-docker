@@ -148,7 +148,10 @@ mod tests {
         let (status, body) = call(state.clone(), Method::GET, "/v1/volumes", None).await;
         assert_eq!(status, StatusCode::OK);
         let rows: Vec<Volume> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(rows, [anon.clone(), data.clone()]);
+        // Sorted by name; the anonymous name is random hex, so it can land either side of "data".
+        let mut want = vec![anon.clone(), data.clone()];
+        want.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(rows, want);
 
         let (status, body) = call(state.clone(), Method::DELETE, "/v1/volumes/data?force=true", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
