@@ -157,3 +157,27 @@ Any other key fails with `unknown log option "<key>" (want max-size or max-file)
 ## Open items to note at the end
 - The daemon default is 10 MiB × 5 = 50 MiB per container. Docker's json-file driver has no limit by default; its local driver uses 20 MB × 5. Recorded as a decision; easy to change.
 - `max-file=1` is refused (design: crash safety).
+
+---
+
+## Execution notes (2026-12-29)
+
+**Status:** All four tasks are done and reviewed. The root test `log_rotation_end_to_end` compiles but hasn't run (no root yet).
+
+**Commits:** 6094047 (plan), 36bbdd1 (shim), 96c2c03 (readers), 48c744a (limits and CLI), 2952aa3 (root test).
+
+**Verification:** workspace fmt, clippy (every root-tests feature) and `cargo test --workspace` pass.
+
+**Deviations:**
+- If creating the new segment fails, the shim renames the old file back. If that also fails, it keeps appending to the newest old segment. The readers and the follower were checked to handle that segment growing.
+- `parse_memory` moved to `tug_api::size`, so tugd can parse `--log-max-size`. `tug_client::format` re-exports it.
+- Readers open `container.log` while listing and list again if it was rotated meanwhile.
+- The daemon flags can also be set with `TUGD_LOG_MAX_SIZE` and `TUGD_LOG_MAX_FILES`.
+- The root test's loop pauses briefly, so the follow attaches before pruning starts.
+- The design said `--log-opt` errors exit 125 "like other bad flags". In fact `-m`, `-p` and `-v` errors exit 1. `--log-opt` keeps 125.
+
+**Open minor items:** these are in `.superpowers/sdd/progress.md` under P8. They include:
+- A fractional `max-size` such as `0.5` truncates to 0, which means no limit.
+- One fsync per record while a rename keeps failing.
+- No directory fsync after rotation.
+- More directory scans on the runtime in the follower.

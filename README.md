@@ -8,12 +8,14 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Run containers in the background or interactively, with a terminal.
 - Start, stop, restart, kill and remove containers, and run commands inside running ones.
 - Show a container's logs, resource usage, configuration and exit code.
+- Limit the size of container logs with `--log-opt max-size` and `max-file` (10 MB × 5 by default).
 - Isolate each container with its own processes, filesystem and network.
 - Limit a container's memory, CPU and number of processes.
 - Mount host folders into a container.
 - Give containers internet access and publish their ports on the host.
 - Keep containers running while the tug daemon restarts.
 - Run on the same machine as Docker.
+- Manage containers and images in a full-screen terminal interface with `tug tui`.
 
 In [tests on a 4-vCPU cloud VM](bench/results-2026-12-28.md), `run --rm alpine true` took a median of 39 ms with tug and 192 ms with Docker 29. `ps` and `exec` answered in about a millisecond, against 162 ms and 35 ms for Docker. Each running container cost the engine 1.3 MiB of memory, against 11.3 MiB for Docker, and each container run cost the machine 44 ms of CPU time with bridge networking, against 186 ms. A freshly started daemon used 6.6 MiB, but it held on to 126 MiB after serving large logs, close to the 169 MiB Docker's daemons held under the same conditions.
 
@@ -80,7 +82,7 @@ Start a web server in a container, then open <http://localhost:8080>:
 tug run -d --name web -p 8080:80 nginx
 ```
 
-Remove it with `tug rm -f web`. Run `tug --help` to see every command.
+Remove it with `tug rm -f web`. Run `tug tui` to manage containers in a full-screen view, or `tug --help` to see every command.
 
 ### Build from source
 
