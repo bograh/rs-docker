@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, RuntimeError};
+use crate::seccomp::{self, SeccompError};
 
 /// `PATH` for processes whose environment does not set one (Docker's default).
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -38,6 +39,32 @@ pub struct RuntimeSpec {
     /// How large the container log may grow. Absent in older specs: no limit.
     #[serde(default)]
     pub log: LogLimits,
+    /// The seccomp filter of the init process and of every exec. Absent in older specs:
+    /// the default profile.
+    #[serde(default)]
+    pub seccomp: SeccompMode,
+}
+
+/// Which system calls container processes may make.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeccompMode {
+    /// Docker's default profile.
+    #[default]
+    Default,
+    /// No filter.
+    Unconfined,
+}
+
+impl SeccompMode {
+    /// The filter program `spawn` and `exec_in` take for this mode: `None` when unconfined.
+    /// Compile it before starting anything; the child only installs it.
+    pub fn program(self) -> std::result::Result<Option<Vec<libc::sock_filter>>, SeccompError> {
+        match self {
+            SeccompMode::Default => seccomp::default_program().map(Some),
+            SeccompMode::Unconfined => Ok(None),
+        }
+    }
 }
 
 /// Rotation limits of the container log: at most `max_files` files (the current one included)
@@ -285,6 +312,7 @@ mod tests {
             network: NetworkMode::None,
             cleanup: Cleanup::default(),
             log: LogLimits { max_size: 1 << 20, max_files: 3 },
+            seccomp: SeccompMode::Unconfined,
         }
     }
 
@@ -295,6 +323,16 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains(r#""network":{"mode":"none"}"#), "{json}");
         assert_eq!(serde_json::from_str::<RuntimeSpec>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn seccomp_modes_on_the_wire_and_as_programs() {
+        assert_eq!(serde_json::to_string(&SeccompMode::Default).unwrap(), r#""default""#);
+        assert_eq!(serde_json::to_string(&SeccompMode::Unconfined).unwrap(), r#""unconfined""#);
+        assert!(SeccompMode::Unconfined.program().unwrap().is_none());
+        if seccomp::supported_arch() {
+            assert!(SeccompMode::Default.program().unwrap().is_some_and(|p| !p.is_empty()));
+        }
     }
 
     #[test]
@@ -312,6 +350,7 @@ mod tests {
         assert_eq!(s.cleanup, Cleanup { unmount_rootfs: true, remove_cgroup: true });
         assert!(s.mounts.is_empty() && s.process.env.is_empty() && !s.process.tty && !s.process.stdin);
         assert_eq!(s.log, LogLimits { max_size: 0, max_files: 0 }, "no limit");
+        assert_eq!(s.seccomp, SeccompMode::Default, "an old spec gets the default profile");
         s.validate().unwrap();
     }
 

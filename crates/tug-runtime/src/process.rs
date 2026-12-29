@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{IoContext, Result, RuntimeError, SetupError};
 use crate::setup;
-use crate::spec::{ExecSpec, NetworkMode, RuntimeSpec};
+use crate::spec::{ExecSpec, NetworkMode, RuntimeSpec, SeccompMode};
 use crate::sys;
 
 /// How long `exec_in` waits for the exec child to `execve` or report a setup error. A root
@@ -121,9 +121,14 @@ pub(crate) fn open_dir(path: &Path) -> Result<File> {
 /// sets up the rootfs and execs `spec.process`. Returns once `execve` succeeded; a setup
 /// or exec failure is returned as `RuntimeError::Setup`.
 ///
+/// `seccomp` is the compiled filter of `spec.seccomp` (see `SeccompMode::program`), installed
+/// right before `execve`: `Some` for `Default`, `None` for `Unconfined`. Anything else is
+/// refused, so a `Default` container never runs unfiltered.
+///
 /// The caller must be single-threaded (tug-shim is); the cgroup and rootfs must be prepared.
-pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
+pub fn spawn(spec: &RuntimeSpec, seccomp: Option<&[libc::sock_filter]>) -> Result<Process> {
     spec.validate()?;
+    check_seccomp(spec.seccomp, seccomp)?;
     if !sys::is_single_threaded() {
         return Err(RuntimeError::NotSingleThreaded);
     }
@@ -159,7 +164,7 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
     let pid = unsafe { sys::clone3(&mut args) }.ctx("clone3")?;
     if pid == 0 {
         drop(sync_r);
-        setup::child_main(spec, &child_io, netns.as_ref(), &parent, sync_w);
+        setup::child_main(spec, &child_io, netns.as_ref(), &parent, sync_w, seccomp);
     }
     // SAFETY: CLONE_PIDFD made the kernel store a new descriptor we now own.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
@@ -173,7 +178,8 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
 /// The new process is born in the container's PID namespace (this process temporarily
 /// joins it for children with `setns(CLONE_NEWPID)`, restored right after `clone3`) and in
 /// its cgroup; the child then joins the mount, UTS, IPC, cgroup and network namespaces,
-/// resolves the user from the container's files, drops privileges and execs.
+/// resolves the user from the container's files, drops privileges and execs, under the
+/// `seccomp` filter as for `spawn`.
 ///
 /// The child is non-dumpable until `execve` and closes every descriptor inherited from the
 /// caller except the container's pidfd (until it has joined the namespaces) and the sync
@@ -189,8 +195,14 @@ pub fn spawn(spec: &RuntimeSpec) -> Result<Process> {
 ///   `/dev/pts` instance, so e.g. `tty` inside the container cannot name it.
 ///
 /// The caller must be single-threaded (tug-shim is).
-pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -> Result<Process> {
+pub fn exec_in(
+    container: BorrowedFd<'_>,
+    spec: &RuntimeSpec,
+    exec: &ExecSpec,
+    seccomp: Option<&[libc::sock_filter]>,
+) -> Result<Process> {
     exec.validate()?;
+    check_seccomp(spec.seccomp, seccomp)?;
     if !sys::is_single_threaded() {
         return Err(RuntimeError::NotSingleThreaded);
     }
@@ -217,7 +229,7 @@ pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -
         drop(cgroup);
         drop(own_pidns);
         drop(sync_r);
-        setup::exec_child_main(container, spec, exec, &child_io, &parent, sync_w);
+        setup::exec_child_main(container, spec, exec, &child_io, &parent, sync_w, seccomp);
     }
     // Restore pid_for_children whatever happened, so later children are born here again.
     let restored = sys::setns(own_pidns.as_fd(), libc::CLONE_NEWPID);
@@ -239,6 +251,17 @@ pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -
         return Err(e).ctx("restore pid namespace");
     }
     finish_start(process, sync_r, Some(EXEC_SETUP_TIMEOUT))
+}
+
+/// The filter passed in must be the one the spec asks for.
+fn check_seccomp(mode: SeccompMode, program: Option<&[libc::sock_filter]>) -> Result<()> {
+    match (mode, program) {
+        (SeccompMode::Default, Some(_)) | (SeccompMode::Unconfined, None) => Ok(()),
+        (SeccompMode::Default, None) => Err(RuntimeError::InvalidSpec("seccomp filter is missing".into())),
+        (SeccompMode::Unconfined, Some(_)) => {
+            Err(RuntimeError::InvalidSpec("seccomp filter given for an unconfined container".into()))
+        }
+    }
 }
 
 /// Wait for the child's verdict on the sync pipe: EOF without data means its `execve`
@@ -292,6 +315,15 @@ pub fn read_to_eof(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seccomp_program_must_match_the_mode() {
+        let prog = [libc::sock_filter { code: 0, jt: 0, jf: 0, k: 0 }];
+        assert!(check_seccomp(SeccompMode::Default, Some(&prog)).is_ok());
+        assert!(check_seccomp(SeccompMode::Unconfined, None).is_ok());
+        assert!(check_seccomp(SeccompMode::Default, None).is_err());
+        assert!(check_seccomp(SeccompMode::Unconfined, Some(&prog)).is_err());
+    }
 
     #[test]
     fn decodes_wait_status() {

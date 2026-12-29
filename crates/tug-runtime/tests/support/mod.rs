@@ -6,12 +6,12 @@
 //! back an `Outcome` as JSON through a pipe.
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
 use tug_runtime::process::{Process, WaitStatus};
-use tug_runtime::{RuntimeError, RuntimeSpec, SetupError, spawn};
+use tug_runtime::{ExecSpec, RuntimeError, RuntimeSpec, SetupError};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Outcome {
@@ -57,6 +57,20 @@ pub fn in_child(f: impl FnOnce() -> String) -> String {
     // SAFETY: reap the child we forked.
     unsafe { libc::waitpid(pid, &mut status, 0) };
     out
+}
+
+/// `tug_runtime::spawn` with the filter the spec asks for.
+pub fn spawn(spec: &RuntimeSpec) -> Result<Process, RuntimeError> {
+    tug_runtime::spawn(spec, program(spec)?.as_deref())
+}
+
+/// `tug_runtime::exec_in` with the filter the spec asks for.
+pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -> Result<Process, RuntimeError> {
+    tug_runtime::exec_in(container, spec, exec, program(spec)?.as_deref())
+}
+
+fn program(spec: &RuntimeSpec) -> Result<Option<Vec<libc::sock_filter>>, RuntimeError> {
+    spec.seccomp.program().map_err(|e| RuntimeError::Setup(SetupError::msg("load seccomp filter", e.to_string())))
 }
 
 pub fn read_all(fd: Option<OwnedFd>) -> String {

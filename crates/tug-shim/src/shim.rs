@@ -6,14 +6,15 @@ use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tug_runtime::cgroup::Cgroup;
 use tug_runtime::logfmt::{self, Stream};
 use tug_runtime::process::{self, ContainerIo, Process};
 use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimState, StartReply};
-use tug_runtime::spec::{ExecSpec, RuntimeSpec};
-use tug_runtime::{IoContext, Result, RuntimeError, overlay, sys};
+use tug_runtime::spec::{ExecSpec, RuntimeSpec, SeccompMode};
+use tug_runtime::{IoContext, Result, RuntimeError, SetupError, overlay, sys};
 
 use crate::log::{LogFile, SegmentFile};
 use crate::os;
@@ -30,6 +31,21 @@ const MAX_CONNS: usize = 64;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const POLLIN: i16 = libc::POLLIN;
 const POLLOUT: i16 = libc::POLLOUT;
+
+/// The seccomp filter for `mode`, compiled once per shim and shared by the container and its
+/// execs. `None` only when the container is unconfined: a failure to compile is an error.
+fn seccomp_filter(mode: SeccompMode) -> Result<Option<&'static [libc::sock_filter]>> {
+    static DEFAULT: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    if mode == SeccompMode::Unconfined {
+        return Ok(None);
+    }
+    if let Some(filter) = DEFAULT.get() {
+        return Ok(Some(filter));
+    }
+    let program =
+        mode.program().map_err(|e| RuntimeError::Setup(SetupError::msg("load seccomp filter", e.to_string())))?;
+    Ok(program.map(|p| DEFAULT.get_or_init(|| p).as_slice()))
+}
 
 /// The shim's side of one process's stdio.
 struct Pipes {
@@ -214,7 +230,7 @@ impl Shim {
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).ctx("chmod shim.sock")?;
             listener.set_nonblocking(true).ctx("set listener non-blocking")?;
             let sigfd = os::sigchld_fd().ctx("signalfd")?;
-            let mut init = process::spawn(&spec)?;
+            let mut init = process::spawn(&spec, seccomp_filter(spec.seccomp)?)?;
             match Pipes::new(mem::take(&mut init.io), spec.process.stdin) {
                 Ok(pipes) => Ok((sigfd, init, pipes)),
                 Err(e) => {
@@ -648,7 +664,8 @@ impl Shim {
     fn start_exec(&mut self, spec: &ExecSpec) -> Result<(ExecSession, OwnedFd)> {
         let (ours, theirs) = UnixStream::pair().ctx("socketpair")?;
         let client = Client::new(ours).ctx("set exec socket non-blocking")?;
-        let mut process = process::exec_in(self.init.pidfd.as_fd(), &self.spec, spec)?;
+        let filter = seccomp_filter(self.spec.seccomp)?;
+        let mut process = process::exec_in(self.init.pidfd.as_fd(), &self.spec, spec, filter)?;
         let pipes = match Pipes::new(mem::take(&mut process.io), spec.stdin) {
             Ok(p) => p,
             Err(e) => {
@@ -820,6 +837,7 @@ mod tests {
             network: NetworkMode::Host,
             cleanup: Cleanup { unmount_rootfs: false, remove_cgroup: false },
             log: Default::default(),
+            seccomp: Default::default(),
         };
         let listener = os::bind_private(&spec.socket_path()).unwrap();
         let log = LogFile::open(&spec.log_path(), spec.log).unwrap();
@@ -836,6 +854,15 @@ mod tests {
             Response::Error { message, .. } => message,
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seccomp_filter_is_compiled_once() {
+        assert!(seccomp_filter(SeccompMode::Unconfined).unwrap().is_none());
+        let first = seccomp_filter(SeccompMode::Default).unwrap().unwrap();
+        let second = seccomp_filter(SeccompMode::Default).unwrap().unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert!(seccomp_filter(SeccompMode::Unconfined).unwrap().is_none());
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::caps;
 use crate::environ;
 use crate::error::SetupError;
 use crate::process::ChildStdio;
+use crate::seccomp;
 use crate::spec::{BindMount, ExecSpec, NetworkMode, RuntimeSpec};
 use crate::sys;
 use crate::user::{self, ExecUser};
@@ -66,6 +67,7 @@ pub(crate) fn child_main(
     netns: Option<&File>,
     parent: &OwnedFd,
     sync: OwnedFd,
+    filter: Option<&[libc::sock_filter]>,
 ) -> ! {
     if let Err(e) = make_undumpable() {
         report_and_exit(sync, &e);
@@ -74,7 +76,7 @@ pub(crate) fn child_main(
         report_and_exit(sync, &e);
     }
     // A panic must not unwind out of here into the copy of the parent's stack.
-    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_container(spec, stdio, netns))) {
+    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_container(spec, stdio, netns, filter))) {
         Ok(Ok(never)) => match never {},
         Ok(Err(e)) => e,
         Err(_) => SetupError::msg("setup", "panic during container setup"),
@@ -126,7 +128,12 @@ pub(crate) fn report_and_exit(sync: OwnedFd, err: &SetupError) -> ! {
     unsafe { libc::_exit(err.exit_code()) }
 }
 
-fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) -> Result<Infallible, SetupError> {
+fn init_container(
+    spec: &RuntimeSpec,
+    stdio: &ChildStdio,
+    netns: Option<&File>,
+    filter: Option<&[libc::sock_filter]>,
+) -> Result<Infallible, SetupError> {
     reset_signals();
     setup_stdio(stdio)?;
     process_defaults()?;
@@ -149,7 +156,7 @@ fn init_container(spec: &RuntimeSpec, stdio: &ChildStdio, netns: Option<&File>) 
     step("create working directory", fs::create_dir_all(&spec.process.cwd))?;
     drop_privileges(&user)?;
     keep_after_parent()?;
-    exec_process(&spec.process.args, &env, &spec.process.cwd)
+    exec_process(&spec.process.args, &env, &spec.process.cwd, filter)
 }
 
 /// Entry point of an exec child (already in the container's PID namespace and cgroup).
@@ -161,6 +168,7 @@ pub(crate) fn exec_child_main(
     stdio: &ChildStdio,
     parent: &OwnedFd,
     sync: OwnedFd,
+    filter: Option<&[libc::sock_filter]>,
 ) -> ! {
     if let Err(e) = make_undumpable() {
         report_and_exit(sync, &e);
@@ -170,7 +178,7 @@ pub(crate) fn exec_child_main(
     }
     let sync_fd = sync.as_raw_fd();
     // A panic must not unwind out of here into the copy of the parent's stack.
-    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_exec(container, spec, exec, stdio, sync_fd))) {
+    let err = match panic::catch_unwind(AssertUnwindSafe(|| init_exec(container, spec, exec, stdio, sync_fd, filter))) {
         Ok(Ok(never)) => match never {},
         Ok(Err(e)) => e,
         Err(_) => SetupError::msg("exec", "panic during exec setup"),
@@ -184,6 +192,7 @@ fn init_exec(
     exec: &ExecSpec,
     stdio: &ChildStdio,
     sync: RawFd,
+    filter: Option<&[libc::sock_filter]>,
 ) -> Result<Infallible, SetupError> {
     reset_signals();
     setup_stdio(stdio)?;
@@ -207,7 +216,7 @@ fn init_exec(
     let cwd = exec.cwd.as_deref().unwrap_or(&spec.process.cwd);
     drop_privileges(&user)?;
     keep_after_parent()?;
-    exec_process(&exec.args, &env, cwd)
+    exec_process(&exec.args, &env, cwd, filter)
 }
 
 /// Docker's defaults for container processes, instead of whatever the shim inherited from
@@ -485,8 +494,14 @@ pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
     step("set no_new_privs", caps::set_no_new_privs())
 }
 
-/// chdir, resolve the command in the process's PATH, and execve. Returns only on failure.
-pub(crate) fn exec_process(args: &[String], env: &[String], cwd: &str) -> Result<Infallible, SetupError> {
+/// chdir, resolve the command in the process's PATH, load the seccomp filter and execve.
+/// Returns only on failure.
+pub(crate) fn exec_process(
+    args: &[String],
+    env: &[String],
+    cwd: &str,
+    filter: Option<&[libc::sock_filter]>,
+) -> Result<Infallible, SetupError> {
     step(&format!("chdir {cwd}"), std::env::set_current_dir(cwd))?;
     let arg0 = args.first().ok_or_else(|| SetupError::msg("exec", "empty command"))?;
     let path = environ::find_executable(arg0, environ::path_var(env))?;
@@ -499,6 +514,11 @@ pub(crate) fn exec_process(args: &[String], env: &[String], cwd: &str) -> Result
     // Everything above stderr becomes close-on-exec; that includes the sync pipe, so a
     // successful execve shows up in the parent as EOF.
     step("mark descriptors close-on-exec", sys::cloexec_from(3))?;
+    // Last, so the filter does not have to allow anything setup needs. Only execve, or
+    // reporting its failure and _exit, happens under it.
+    if let Some(filter) = filter {
+        step("load seccomp filter", seccomp::install(filter))?;
+    }
     // SAFETY: path, argv and envp are NUL-terminated (arrays of) C strings that outlive the call.
     unsafe { libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     Err(SetupError::exec(arg0, &io::Error::last_os_error()))
