@@ -6,10 +6,11 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use tug_api::ErrorCode;
-use tug_api::container::{ContainerStatus, StatsSample};
-use tug_client::client::{ClientError, image_path};
 use support::{Daemon, is_mounted, req, run_capture};
+use tug_api::ErrorCode;
+use tug_api::container::{ContainerStatus, LogOptions, StatsSample};
+use tug_api::stream::{Frame, FrameDecoder};
+use tug_client::client::{ClientError, image_path};
 
 #[tokio::test(flavor = "current_thread")]
 async fn run_captures_output_and_exit_code() {
@@ -191,6 +192,69 @@ async fn restart_preserves_logs_and_appends() {
     d.wait(&id).await;
     let logs = d.logs(&id, false).await;
     assert_eq!(String::from_utf8_lossy(&logs), "run\nrun\n");
+}
+
+/// The number of the first line of `out`, after checking that the lines run without gaps or
+/// duplicates up to `line-19999`. A leading fragment is skipped: records are chunks of output,
+/// so the oldest one kept can start in the middle of a line.
+fn first_of_contiguous_lines(out: &[u8]) -> u32 {
+    let text = std::str::from_utf8(out).expect("UTF-8 logs");
+    assert!(text.ends_with('\n'), "output does not end with a full line");
+    let mut lines = text.split_terminator('\n').peekable();
+    // A suffix of a `line-N` that starts with `line-` is the whole line.
+    lines.next_if(|l| !l.starts_with("line-"));
+    let number = |l: &str| -> u32 {
+        l.strip_prefix("line-").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("unexpected line {l:?}"))
+    };
+    let first = number(lines.next().expect("at least one line"));
+    let mut last = first;
+    for line in lines {
+        let n = number(line);
+        assert_eq!(n, last + 1, "gap or duplicate after line-{last}");
+        last = n;
+    }
+    assert_eq!(last, 19999, "output stops early");
+    first
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn log_rotation_end_to_end() {
+    use futures::StreamExt;
+    let d = Daemon::start();
+    // The first sleep lets the follow attach before any output. The short pauses keep it from
+    // falling so far behind that unread files are deleted.
+    let script = "sleep 1; i=0; while [ $i -lt 20000 ]; do echo line-$i; i=$((i+1)); \
+                  if [ $((i % 2000)) -eq 0 ]; then sleep 0.1; fi; done";
+    let mut r = req(&["sh", "-c", script]);
+    r.log = Some(LogOptions { max_size: Some(64 << 10), max_files: Some(3) });
+    let id = d.create(&r).await;
+    d.start_container(&id).await;
+    let followed = tokio::time::timeout(Duration::from_secs(60), d.logs(&id, true)).await.expect("follow ended");
+    assert_eq!(d.wait(&id).await.status_code, 0);
+    first_of_contiguous_lines(&followed);
+
+    let files: Vec<_> = std::fs::read_dir(d.container_dir(&id).join("logs"))
+        .expect("logs directory")
+        .map(|e| e.expect("logs entry").file_name())
+        .collect();
+    assert_eq!(files.len(), 3, "{files:?}");
+
+    let logs = d.logs(&id, false).await;
+    assert!(first_of_contiguous_lines(&logs) > 0, "the oldest lines were not rotated away");
+
+    let q = format!("/containers/{id}/logs?follow=false&tail=5");
+    let mut body = d.client.stream_lines(hyper::Method::GET, &q, None).await.expect("logs --tail");
+    let mut dec = FrameDecoder::new();
+    let mut tail = Vec::new();
+    while let Some(chunk) = body.next().await {
+        dec.push(&chunk.expect("logs chunk"));
+        while let Some(f) = dec.next().expect("log frame") {
+            if let Frame::Stdout(b) = f {
+                tail.extend_from_slice(&b);
+            }
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&tail), "line-19995\nline-19996\nline-19997\nline-19998\nline-19999\n");
 }
 
 #[tokio::test(flavor = "current_thread")]
