@@ -378,7 +378,9 @@ async fn stop_ends_always() {
     let i = d.inspect(&id).await;
     assert_eq!(i.state.status, ContainerStatus::Exited);
     assert!(i.state.manually_stopped);
-    assert_eq!(i.state.exit_code, Some(1));
+    // 1 if the stop cancelled the pending restart; 143 if the restart fired first and the
+    // stop ended that run.
+    assert!(matches!(i.state.exit_code, Some(1) | Some(143)), "{:?}", i.state);
     let count = i.state.restart_count;
     assert_eq!(stays(&d, &id, ContainerStatus::Exited, 2).await.state.restart_count, count);
 }

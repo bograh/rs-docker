@@ -68,6 +68,14 @@ fn not_running(c: &Container) -> ApiError {
     ApiError::conflict(format!("container {} is not running", c.short_id()))
 }
 
+fn shim_still_running(c: &Container) -> ApiError {
+    ApiError::conflict(format!("a shim is still running for container {}", c.short_id()))
+}
+
+fn is_shim_still_running(c: &Container, e: &ApiError) -> bool {
+    e.code == ErrorCode::Conflict && e.message == shim_still_running(c).message
+}
+
 fn ensure_registered(d: &Daemon, c: &Container) -> Result<(), ApiError> {
     if d.containers.contains(c.id()) {
         Ok(())
@@ -127,7 +135,15 @@ async fn start_locked(d: &AppState, c: &Arc<Container>, _guard: &MutexGuard<'_, 
     if c.is_running() {
         return Err(ApiError::conflict(format!("container {} is already running", c.short_id())));
     }
-    launch(d, c, true).await.1
+    let res = launch(d, c, true).await.1;
+    // The start cancelled a pending restart: a container still `Restarting` would stay so
+    // for good. The policy is not applied to a failed manual start.
+    if let Err(e) = &res
+        && c.state().state.status == ContainerStatus::Restarting
+    {
+        record_failed_start(c, e.clone()).await;
+    }
+    res
 }
 
 /// Start a run, `c.lock` held and the container known not to be running: a new generation
@@ -183,7 +199,7 @@ impl Undo {
 fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
     let sock = spec::socket_path(&c.dir);
     if shim_alive(&sock).map_err(|e| internal("probing shim socket", e))? {
-        return Err(ApiError::conflict(format!("a shim is still running for container {}", c.short_id())));
+        return Err(shim_still_running(c));
     }
     let log_offset = log_resume_offset(&spec::log_path(&c.dir), 0).map_err(|e| internal("reading container log", e))?;
 
@@ -491,34 +507,27 @@ fn schedule_restart(d: AppState, c: Arc<Container>, run: u64, delay: Duration) {
 
 /// An automatic start (a scheduled restart or one at daemon startup) failed, `c.lock` held:
 /// record it as a failed exit (again, if the start got as far as recording it; a failure to
-/// prepare records nothing), then apply the policy again.
+/// prepare records nothing), then apply the policy again. Not when a shim is still running
+/// for the container: retrying could never succeed while that process runs unmonitored, so
+/// it is left `Exited` with the error for the user to sort out.
 async fn start_failed(d: &AppState, c: &Arc<Container>, guard: &MutexGuard<'_, ()>, generation: u64, e: ApiError) {
+    let orphan = is_shim_still_running(c, &e);
     tracing::warn!("{}: automatic start failed: {}", c.short_id(), e.message);
-    let c2 = c.clone();
-    let recorded = tokio::task::spawn_blocking(move || {
-        let res = c2.update_state(|s| {
-            if s.state.status != ContainerStatus::Dead {
-                s.state.status = ContainerStatus::Exited;
-            }
-            s.state.pid = None;
-            s.state.finished_at = Some(now_ns());
-            s.state.exit_code = Some(e.exit_code.unwrap_or(125));
-            s.state.signal = None;
-            s.state.oom_killed = false;
-            s.state.error = Some(e.message);
-            s.shim_pid = None;
-        });
-        if let Err(e) = res {
-            tracing::warn!("{}: persisting state: {e}", c2.short_id());
-        }
-        c2.notify_exit();
-    })
-    .await;
-    if let Err(e) = recorded {
-        tracing::warn!("{}: recording the failed start: {e}", c.short_id());
+    record_failed_start(c, e).await;
+    if orphan {
+        tracing::warn!("{}: not restarting while an unmonitored shim runs; stop it by hand", c.short_id());
+        return;
     }
     // A failed start ran for no time: the backoff keeps growing.
     apply_policy(d, c, guard, generation, Duration::ZERO).await;
+}
+
+/// `Container::record_failed_start` on a blocking thread.
+async fn record_failed_start(c: &Arc<Container>, e: ApiError) {
+    let c2 = c.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || c2.record_failed_start(&e)).await {
+        tracing::warn!("{}: recording the failed start: {e}", c.short_id());
+    }
 }
 
 async fn watch_shim(dir: &Path) -> Outcome {
@@ -654,7 +663,8 @@ pub async fn kill(d: &AppState, c: &Arc<Container>, signal: i32) -> Result<(), A
         let c2 = c.clone();
         let found = blocking(move || Ok::<_, ApiError>(c2.mark_for_kill())).await.map_err(|e| e.0)?;
         match found {
-            ContainerStatus::Running => signal_container(&d, &c, signal).await,
+            // Marked: one that ended before the signal reached it counts as killed, as Docker.
+            ContainerStatus::Running => kill_ok_if_exited(&d, &c, signal).await,
             ContainerStatus::Restarting => {
                 // The lock orders this after a scheduled start already under way.
                 let _guard = c.lock.lock().await;
@@ -670,7 +680,7 @@ pub async fn kill(d: &AppState, c: &Arc<Container>, signal: i32) -> Result<(), A
                         Ok(())
                     }
                     // That start went ahead: the signal is for the new run.
-                    ContainerStatus::Running => signal_container(&d, &c, signal).await,
+                    ContainerStatus::Running => kill_ok_if_exited(&d, &c, signal).await,
                     // Cancelled meanwhile.
                     _ => Ok(()),
                 }

@@ -14,7 +14,10 @@ use std::time::Duration;
 
 use tug_api::container::{ContainerState, ContainerStatus, RestartPolicy, RestartPolicyName};
 
+use tug_api::ApiError;
+
 use super::Container;
+use super::config::now_ns;
 use super::lifecycle::LOST_EXIT_CODE;
 
 /// How a run ended, as far as the policy cares.
@@ -217,6 +220,27 @@ impl Container {
             }
         }
         st.status
+    }
+
+    /// A failed start, `lock` held: an `Exited` exit (a `Dead` one stays `Dead`) with the
+    /// error's exit code (125 by default) and message. Wakes waiters.
+    pub(crate) fn record_failed_start(&self, e: &ApiError) {
+        let res = self.update_state(|s| {
+            if s.state.status != ContainerStatus::Dead {
+                s.state.status = ContainerStatus::Exited;
+            }
+            s.state.pid = None;
+            s.state.finished_at = Some(now_ns());
+            s.state.exit_code = Some(e.exit_code.unwrap_or(125));
+            s.state.signal = None;
+            s.state.oom_killed = false;
+            s.state.error = Some(e.message.clone());
+            s.shim_pid = None;
+        });
+        if let Err(err) = res {
+            tracing::warn!("{}: persisting state: {err}", self.short_id());
+        }
+        self.notify_exit();
     }
 
     /// `lock` held: a new generation, and a `Restarting` container becomes `Exited` (with the
@@ -443,6 +467,23 @@ mod tests {
         c.update_state(|s| s.state.status = ContainerStatus::Created).unwrap();
         assert_eq!(c.mark_for_stop(), ContainerStatus::Created);
         assert!(!c.state().state.manually_stopped);
+    }
+
+    #[test]
+    fn failed_start_leaves_restarting() {
+        let (_dir, c) = container(Always);
+        c.update_state(|s| s.state.status = ContainerStatus::Restarting).unwrap();
+        let rx = c.subscribe_exit();
+        c.begin_start(true);
+        c.record_failed_start(&ApiError::invalid("no such file").with_exit_code(127));
+        let st = c.state().state;
+        assert_eq!((st.status, st.exit_code), (ContainerStatus::Exited, Some(127)));
+        assert_eq!(st.error.as_deref(), Some("no such file"));
+        assert!(rx.has_changed().unwrap());
+        c.update_state(|s| s.state.status = ContainerStatus::Dead).unwrap();
+        c.record_failed_start(&ApiError::internal("x"));
+        let st = c.state().state;
+        assert_eq!((st.status, st.exit_code), (ContainerStatus::Dead, Some(125)));
     }
 
     #[test]

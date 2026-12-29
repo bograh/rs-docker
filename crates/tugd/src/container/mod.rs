@@ -426,7 +426,10 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
     }
     // Cancel a scheduled restart, and any restart decision still to come for an exit.
     let c2 = c.clone();
-    blocking(move || Ok::<_, ApiError>(c2.cancel_restart(false))).await.map_err(|e| e.0)?;
+    if blocking(move || Ok::<_, ApiError>(c2.cancel_restart(false))).await.map_err(|e| e.0)? {
+        // Waiters for the next exit get the last one, even if the removal fails below.
+        c.notify_exit();
+    }
     if c.is_running() {
         // Forced: SIGKILL through the shim and wait for the monitor to record the exit. If
         // the shim cannot be reached, kill the cgroup instead (the shim then sees the exit).
