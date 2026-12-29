@@ -19,6 +19,8 @@ use crate::{Ipam, NetConfig, NetError, Netlink, Nft, netns, veth_name};
 const CONTAINER_IF: &str = "eth0";
 /// How long `attach` waits for an address held by a link that is being deleted.
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
+/// How long attaching a container without ports trusts the last check of the nft table.
+const TABLE_RECHECK: Duration = Duration::from_secs(5);
 
 /// What `attach` set up for a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,17 @@ struct State {
     /// apart: a deletion overtaken by a new attach must not release its lease.
     deleting: HashMap<String, u64>,
     last_deletion: u64,
+    /// Containers that may own nft rules, so that `nft` is not run for the others.
+    /// `None` until the rules have been listed: then any container may.
+    rule_owners: Option<HashSet<String>>,
+    /// When the table was last known to be there.
+    table_checked: Option<Instant>,
+}
+
+impl State {
+    fn may_own_rules(&self, id: &str) -> bool {
+        self.rule_owners.as_ref().is_none_or(|owners| owners.contains(id))
+    }
 }
 
 impl Shared {
@@ -127,7 +140,7 @@ impl BridgeNet {
     /// the process exits first, `reconcile` finishes the job.
     pub fn detach(&self, id: &str) {
         let mut state = self.shared.lock();
-        self.remove_rules_and_netns(id);
+        self.remove_rules_and_netns(&mut state, id);
         if state.deleting.contains_key(id) {
             return;
         }
@@ -159,12 +172,12 @@ impl BridgeNet {
     /// Removes the state of every container not in `running`. Never creates
     /// the bridge or the table.
     pub fn reconcile(&self, running: &HashSet<String>) {
-        let _guard = self.shared.lock();
+        let mut state = self.shared.lock();
 
         match self.leases() {
             Ok(leases) => {
                 for id in leases.keys().filter(|id| !running.contains(*id)) {
-                    self.detach_locked(id);
+                    self.detach_locked(&mut state, id);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "cannot read address leases"),
@@ -185,8 +198,9 @@ impl BridgeNet {
 
         match self.nft.tagged_containers() {
             Ok(tagged) => {
+                state.rule_owners.get_or_insert_default().extend(tagged.iter().cloned());
                 for id in tagged.iter().filter(|id| !running.contains(*id)) {
-                    if let Err(e) = self.nft.delete_container(id) {
+                    if let Err(e) = self.delete_rules(&mut state, id) {
                         tracing::warn!(id = %id, error = %e, "cannot delete port rules");
                     }
                 }
@@ -206,14 +220,23 @@ impl BridgeNet {
 
     fn attach_locked(&self, state: &mut State, id: &str, ports: &[PortMapping]) -> Result<Attached, NetError> {
         if !ports.is_empty() {
-            self.check_ports(id, ports)?;
+            self.check_ports(state, id, ports)?;
         }
-        if state.ready {
-            // Cheap when present; restores a table flushed by someone else.
-            self.nft.ensure_table().map_err(unavailable)?;
-        } else {
+        if !state.ready {
             self.ensure_host().map_err(unavailable)?;
             state.ready = true;
+            state.table_checked = Some(Instant::now());
+        } else if !ports.is_empty() || state.table_checked.is_none_or(|at| at.elapsed() >= TABLE_RECHECK) {
+            // Restores a table flushed by someone else. It costs an `nft` run, so
+            // containers without ports only pay for it now and then.
+            self.nft.ensure_table().map_err(unavailable)?;
+            state.table_checked = Some(Instant::now());
+        }
+        if state.rule_owners.is_none() {
+            match self.nft.tagged_containers() {
+                Ok(tagged) => state.rule_owners = Some(tagged.into_iter().collect()),
+                Err(e) => tracing::warn!(error = %e, "cannot list port rules"),
+            }
         }
         let ip = self.ipam.allocate(id)?;
         // The lease is ours again: an unfinished deletion must not release it.
@@ -227,7 +250,7 @@ impl BridgeNet {
         let mut host = Netlink::open()?;
         delete_link(&mut host, &veth)?;
         netns::destroy(&path);
-        self.nft.delete_container(id)?;
+        self.delete_rules(state, id)?;
 
         netns::create(&path)?;
 
@@ -248,6 +271,10 @@ impl BridgeNet {
         inside.add_default_route4(gateway)?;
 
         if !ports.is_empty() {
+            // Recorded first, so that a batch that failed half way is still cleaned up.
+            if let Some(owners) = state.rule_owners.as_mut() {
+                owners.insert(id.to_string());
+            }
             self.nft.add_ports(id, ip, ports)?;
         }
         Ok(Attached { ip, gateway, netns: path, veth })
@@ -256,7 +283,7 @@ impl BridgeNet {
     /// Fails if a host port is claimed twice, by another container, or by a
     /// host process. Drops the rules `id` itself left behind, which would
     /// otherwise count against it.
-    fn check_ports(&self, id: &str, ports: &[PortMapping]) -> Result<(), NetError> {
+    fn check_ports(&self, state: &mut State, id: &str, ports: &[PortMapping]) -> Result<(), NetError> {
         let mut wanted: Vec<(Protocol, Option<Ipv4Addr>, u16)> = Vec::with_capacity(ports.len());
         for port in ports {
             if port.host_port == 0 || port.container_port == 0 {
@@ -273,7 +300,7 @@ impl BridgeNet {
             wanted.push(entry);
         }
 
-        self.nft.delete_container(id).map_err(unavailable)?;
+        self.delete_rules(state, id).map_err(unavailable)?;
         let reserved = self.nft.reserved_ports().map_err(unavailable)?;
         for entry in wanted {
             if reserved.iter().any(|other| overlaps(*other, entry)) {
@@ -307,18 +334,30 @@ impl BridgeNet {
         Ok(())
     }
 
+    /// Deletes `id`'s port rules, if it may have any.
+    fn delete_rules(&self, state: &mut State, id: &str) -> Result<(), NetError> {
+        if !state.may_own_rules(id) {
+            return Ok(());
+        }
+        self.nft.delete_container(id)?;
+        if let Some(owners) = state.rule_owners.as_mut() {
+            owners.remove(id);
+        }
+        Ok(())
+    }
+
     /// `detach`, all of it before returning.
-    fn detach_locked(&self, id: &str) {
+    fn detach_locked(&self, state: &mut State, id: &str) {
         let veth = veth_name(id);
         if let Err(e) = Netlink::open().and_then(|mut nl| delete_link(&mut nl, &veth)) {
             tracing::warn!(id = %id, veth = %veth, error = %e, "cannot delete veth");
         }
-        self.remove_rules_and_netns(id);
+        self.remove_rules_and_netns(state, id);
         release(&self.ipam, id);
     }
 
-    fn remove_rules_and_netns(&self, id: &str) {
-        if let Err(e) = self.nft.delete_container(id) {
+    fn remove_rules_and_netns(&self, state: &mut State, id: &str) {
+        if let Err(e) = self.delete_rules(state, id) {
             tracing::warn!(id = %id, error = %e, "cannot delete port rules");
         }
         // An ID that is not a plain file name never had a namespace.
@@ -495,6 +534,86 @@ mod tests {
         }
         assert!(matches!(net.attach("abc", &[]), Err(NetError::Unavailable(_))));
         assert!(!dir.path().join("network").exists());
+    }
+
+    /// An `nft` that logs its arguments and lists a table with one rule, owned by `old`.
+    fn fake_nft(dir: &std::path::Path) -> (BridgeNet, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, log) = (dir.join("nft"), dir.join("nft.log"));
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+if [ "$1" = -j ]; then
+    echo '{{"nftables":[{{"rule":{{"chain":"prerouting","handle":1,"comment":"tug:old","expr":[]}}}}]}}'
+else
+    cat > /dev/null
+fi
+"#,
+            log.display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test's fork can hold the script open for writing for a moment.
+        while std::process::Command::new(&bin).stdin(std::process::Stdio::null()).output().is_err() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(&log, "").unwrap();
+        let mut cfg = NetConfig::new(dir.join("network"));
+        cfg.nft_bin = bin;
+        cfg.bridge = "tugnone0".to_string();
+        (BridgeNet::new(cfg), log)
+    }
+
+    fn runs(log: &std::path::Path) -> usize {
+        fs::read_to_string(log).unwrap().lines().count()
+    }
+
+    #[test]
+    fn portless_attach_and_detach_do_not_run_nft_once_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (net, log) = fake_nft(dir.path());
+        {
+            let mut state = net.shared.lock();
+            state.ready = true;
+            state.table_checked = Some(Instant::now());
+            state.rule_owners = Some(HashSet::new());
+        }
+        // Fails at the namespace without root, after every step that could run nft.
+        let _ = net.attach("abc", &[]);
+        net.detach("abc");
+        assert!(net.settle(Duration::from_secs(5)));
+        assert_eq!(runs(&log), 0);
+    }
+
+    #[test]
+    fn rules_are_deleted_only_for_containers_that_may_own_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let (net, log) = fake_nft(dir.path());
+
+        // Nothing listed yet: any container may own rules.
+        net.detach("abc");
+        assert_eq!(runs(&log), 1);
+
+        // Reconcile learns the owners; `old` is running, so its rules stay.
+        net.reconcile(&HashSet::from(["old".to_string()]));
+        assert_eq!(runs(&log), 2);
+        net.detach("abc");
+        assert_eq!(runs(&log), 2);
+
+        // `old` is listed, deleted, and then forgotten.
+        net.detach("old");
+        assert_eq!(runs(&log), 4, "list and delete");
+        net.detach("old");
+        assert_eq!(runs(&log), 4);
+    }
+
+    #[test]
+    fn a_failed_delete_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = net(dir.path());
+        net.shared.lock().rule_owners = Some(HashSet::from(["abc".to_string()]));
+        net.detach("abc");
+        assert!(net.shared.lock().may_own_rules("abc"));
     }
 
     #[test]

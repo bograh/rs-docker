@@ -388,3 +388,22 @@ fn attach_is_idempotent_for_same_id() {
     assert_eq!(fx.rules_of("a1"), 2);
     assert_reaches_gateway(&second.netns);
 }
+
+#[test]
+fn portless_attach_and_detach_run_no_nft_after_setup() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = fixture();
+    let (bin, log) = (f.dir.path().join("nft"), f.dir.path().join("nft.log"));
+    fs::write(&bin, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec nft \"$@\"\n", log.display())).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = f.net.config().clone();
+    cfg.nft_bin = bin;
+    f.net = BridgeNet::new(cfg);
+
+    f.attach("first", &[]).unwrap();
+    fs::write(&log, "").unwrap();
+    f.attach("second", &[]).unwrap();
+    f.net.detach("second");
+    f.net.detach("first");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "");
+}
