@@ -301,6 +301,7 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         auto_remove: false,
         log: None,
         security_opt: Vec::new(),
+        restart_policy: None,
     }
 }
 

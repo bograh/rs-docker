@@ -53,6 +53,38 @@ pub struct ContainerCreate {
     /// Security options (`--security-opt`), as given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub security_opt: Vec<String>,
+    /// When to restart the container after it exits (`--restart`); `None` means `no`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<RestartPolicy>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicyName {
+    #[default]
+    No,
+    OnFailure,
+    Always,
+    UnlessStopped,
+}
+
+impl std::fmt::Display for RestartPolicyName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RestartPolicyName::No => "no",
+            RestartPolicyName::OnFailure => "on-failure",
+            RestartPolicyName::Always => "always",
+            RestartPolicyName::UnlessStopped => "unless-stopped",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartPolicy {
+    pub name: RestartPolicyName,
+    /// Restarts allowed by `on-failure`; 0 means no limit.
+    #[serde(default)]
+    pub maximum_retry_count: u32,
 }
 
 /// Log limits as requested; a missing field takes the daemon's default.
@@ -220,6 +252,8 @@ pub enum ContainerStatus {
     Running,
     Exited,
     Dead,
+    /// Exited, with an automatic start pending.
+    Restarting,
 }
 
 /// Runtime state of a container. Times are nanoseconds since the Unix epoch.
@@ -244,6 +278,12 @@ pub struct ContainerState {
     /// Bridge address while the container is running.
     #[serde(default)]
     pub ip_address: Option<String>,
+    /// Automatic restarts since the last manual start.
+    #[serde(default)]
+    pub restart_count: u32,
+    /// Set by `stop` and `kill`, cleared by the next manual start.
+    #[serde(default)]
+    pub manually_stopped: bool,
 }
 
 /// One row of `tug ps`.
@@ -386,6 +426,36 @@ mod tests {
         assert_eq!(serde_json::to_string(&NetworkSetting::Host).unwrap(), r#""host""#);
         assert_eq!(serde_json::from_str::<NetworkSetting>(r#""host""#).unwrap(), NetworkSetting::Host);
         assert_eq!(serde_json::to_string(&ContainerStatus::Exited).unwrap(), r#""exited""#);
+    }
+
+    #[test]
+    fn restart_policy_round_trips() {
+        use RestartPolicyName::{Always, No, OnFailure, UnlessStopped};
+        for (name, text) in
+            [(No, "no"), (OnFailure, "on-failure"), (Always, "always"), (UnlessStopped, "unless-stopped")]
+        {
+            let p = RestartPolicy { name, maximum_retry_count: 3 };
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(json, format!(r#"{{"name":"{text}","maximum_retry_count":3}}"#));
+            assert_eq!(serde_json::from_str::<RestartPolicy>(&json).unwrap(), p);
+            assert_eq!(name.to_string(), text);
+        }
+        let p: RestartPolicy = serde_json::from_str(r#"{"name":"always"}"#).unwrap();
+        assert_eq!(p.maximum_retry_count, 0);
+        assert_eq!(serde_json::to_string(&ContainerStatus::Restarting).unwrap(), r#""restarting""#);
+    }
+
+    #[test]
+    fn old_json_without_restart_fields_loads() {
+        let req: ContainerCreate = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+        assert_eq!(req.restart_policy, None);
+        assert!(!serde_json::to_string(&req).unwrap().contains("restart_policy"));
+
+        let state: ContainerState = serde_json::from_str(r#"{"status":"exited","exit_code":1}"#).unwrap();
+        assert_eq!((state.restart_count, state.manually_stopped), (0, false));
+        let state = ContainerState { restart_count: 2, manually_stopped: true, ..state };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<ContainerState>(&json).unwrap(), state);
     }
 
     #[test]

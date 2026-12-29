@@ -99,7 +99,7 @@ pub struct ListParams {
     all: bool,
 }
 
-/// `GET /v1/containers?all=` → running containers (or all), newest first.
+/// `GET /v1/containers?all=` → running and restarting containers (or all), newest first.
 pub async fn list(
     State(d): State<AppState>,
     params: Result<Query<ListParams>, QueryRejection>,
@@ -110,7 +110,7 @@ pub async fn list(
         .list()
         .iter()
         .map(|c| c.summary())
-        .filter(|s| params.all || s.state.status == ContainerStatus::Running)
+        .filter(|s| params.all || matches!(s.state.status, ContainerStatus::Running | ContainerStatus::Restarting))
         .collect();
     rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
     Ok(Json(rows))
@@ -499,6 +499,32 @@ pub(crate) mod tests {
         c.update_state(|s| s.state.status = ContainerStatus::Exited).unwrap();
         assert!(c.summary().ports.is_empty());
         assert_eq!(c.inspect().ports.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_without_all_includes_running_and_restarting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        for (name, status) in [
+            ("created", ContainerStatus::Created),
+            ("running", ContainerStatus::Running),
+            ("restarting", ContainerStatus::Restarting),
+            ("exited", ContainerStatus::Exited),
+            ("dead", ContainerStatus::Dead),
+        ] {
+            create(&state, &format!(r#"{{"image":"alpine:3.20","name":"{name}"}}"#)).await;
+            state.containers.resolve(name).unwrap().update_state(|s| s.state.status = status).unwrap();
+        }
+        let names = async |uri| {
+            let (_, body) = call(state.clone(), Method::GET, uri, None).await;
+            let rows: Vec<ContainerSummary> = serde_json::from_slice(&body).unwrap();
+            let mut names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("/v1/containers").await, ["restarting", "running"]);
+        assert_eq!(names("/v1/containers?all=true").await.len(), 5);
     }
 
     #[tokio::test]

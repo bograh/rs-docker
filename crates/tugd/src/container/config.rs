@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tug_api::ApiError;
 use tug_api::container::{
     ContainerCreate, ContainerState, ContainerStatus, LogConfig, MountSpec, NetworkSetting, PortMapping,
+    RestartPolicyName,
 };
 use tug_image::oci::ImageConfigFile;
 use tug_image::{Digest, Image};
@@ -85,6 +86,8 @@ impl Default for StoredState {
                 oom_killed: false,
                 error: None,
                 ip_address: None,
+                restart_count: 0,
+                manually_stopped: false,
             },
             shim_pid: None,
             log_offset: 0,
@@ -168,6 +171,7 @@ pub fn merge(
     let log = log_defaults.with(req.log.unwrap_or_default());
     log.validate().map_err(ApiError::invalid)?;
     parse_security_opts(&req.security_opt)?;
+    validate_restart_policy(req)?;
 
     Ok(StoredConfig {
         id: id.to_string(),
@@ -211,6 +215,20 @@ pub fn parse_security_opts(opts: &[String]) -> Result<SeccompMode, ApiError> {
         }
     }
     Ok(mode)
+}
+
+fn validate_restart_policy(req: &ContainerCreate) -> Result<(), ApiError> {
+    let Some(policy) = req.restart_policy else { return Ok(()) };
+    if policy.maximum_retry_count > 0 && policy.name != RestartPolicyName::OnFailure {
+        return Err(ApiError::invalid(format!(
+            "maximum retry count cannot be used with restart policy \"{}\"",
+            policy.name
+        )));
+    }
+    if req.auto_remove && policy.name != RestartPolicyName::No {
+        return Err(ApiError::invalid("conflicting options: --restart and --rm"));
+    }
+    Ok(())
 }
 
 fn short(id: &str) -> &str {
@@ -288,7 +306,7 @@ fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use tug_api::ErrorCode;
-    use tug_api::container::LogOptions;
+    use tug_api::container::{LogOptions, RestartPolicy};
     use tug_image::oci::{ContainerConfig, RootFs};
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -621,6 +639,46 @@ mod tests {
             let r = ContainerCreate { security_opt: strs(&["seccomp=unconfined", opt]), ..req() };
             let e = merged(&r, NetworkSetting::None).unwrap_err();
             let message = format!("unsupported security option \"{opt}\"{hint}");
+            assert_eq!((e.code, e.message), (ErrorCode::Invalid, message));
+        }
+    }
+
+    fn with_restart(name: RestartPolicyName, maximum_retry_count: u32, auto_remove: bool) -> ContainerCreate {
+        let restart_policy = Some(RestartPolicy { name, maximum_retry_count });
+        ContainerCreate { restart_policy, auto_remove, ..req() }
+    }
+
+    #[test]
+    fn restart_policies_are_accepted_and_kept() {
+        use RestartPolicyName::{Always, No, OnFailure, UnlessStopped};
+        for (name, count, rm) in [
+            (No, 0, false),
+            (No, 0, true),
+            (OnFailure, 0, false),
+            (OnFailure, 5, false),
+            (Always, 0, false),
+            (UnlessStopped, 0, false),
+        ] {
+            let r = with_restart(name, count, rm);
+            let c = merged(&r, NetworkSetting::None).unwrap();
+            assert_eq!(c.request.restart_policy, r.restart_policy);
+        }
+    }
+
+    #[test]
+    fn bad_restart_policies_are_invalid() {
+        use RestartPolicyName::{Always, No, OnFailure, UnlessStopped};
+        let retries = |name| format!("maximum retry count cannot be used with restart policy \"{name}\"");
+        let rm = "conflicting options: --restart and --rm".to_string();
+        for (r, message) in [
+            (with_restart(No, 1, false), retries("no")),
+            (with_restart(Always, 1, false), retries("always")),
+            (with_restart(UnlessStopped, 2, false), retries("unless-stopped")),
+            (with_restart(OnFailure, 0, true), rm.clone()),
+            (with_restart(Always, 0, true), rm.clone()),
+            (with_restart(UnlessStopped, 0, true), rm),
+        ] {
+            let e = merged(&r, NetworkSetting::None).unwrap_err();
             assert_eq!((e.code, e.message), (ErrorCode::Invalid, message));
         }
     }

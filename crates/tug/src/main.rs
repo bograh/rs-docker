@@ -9,7 +9,7 @@ use futures::StreamExt;
 use hyper::Method;
 use tug_api::container::{
     ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
-    LogOptions, MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
+    LogOptions, MountSpec, NetworkSetting, PortMapping, RestartPolicy, RestartPolicyName, StatsSample, WaitResponse,
 };
 use tug_api::image::{ImageSummary, PullProgress, PullRequest};
 use tug_api::size::parse_log_size;
@@ -227,6 +227,9 @@ pub struct CreateFlags {
     /// Security option: `seccomp=unconfined` turns the system call filter off. Repeatable.
     #[arg(long = "security-opt", value_name = "OPT")]
     pub security_opt: Vec<String>,
+    /// Restart policy: `no`, `on-failure[:N]`, `always` or `unless-stopped`.
+    #[arg(long, value_name = "POLICY")]
+    pub restart: Option<String>,
     /// Keep stdin open.
     #[arg(short = 'i', long)]
     pub interactive: bool,
@@ -259,6 +262,32 @@ impl CreateFlags {
             }
         }
         Ok((!self.log_opt.is_empty()).then_some(log))
+    }
+
+    /// The `--restart` flag; `None` when it was not given.
+    fn restart_policy(&self) -> Result<Option<RestartPolicy>, String> {
+        let Some(value) = &self.restart else { return Ok(None) };
+        let invalid = || format!("invalid restart policy {value:?}");
+        let (name, count) = match value.split_once(':') {
+            Some((name, count)) => (name, Some(count)),
+            None => (value.as_str(), None),
+        };
+        let name = match name {
+            "no" => RestartPolicyName::No,
+            "on-failure" => RestartPolicyName::OnFailure,
+            "always" => RestartPolicyName::Always,
+            "unless-stopped" => RestartPolicyName::UnlessStopped,
+            _ => return Err(invalid()),
+        };
+        let maximum_retry_count = match count {
+            None => 0,
+            // Digits only: `parse` alone would take `+3`.
+            Some(n) if name == RestartPolicyName::OnFailure && n.bytes().all(|b| b.is_ascii_digit()) => {
+                n.parse().map_err(|_| invalid())?
+            }
+            Some(_) => return Err(invalid()),
+        };
+        Ok(Some(RestartPolicy { name, maximum_retry_count }))
     }
 
     pub fn to_request(&self, image: String, cmd: Vec<String>) -> Result<ContainerCreate, String> {
@@ -310,6 +339,7 @@ impl CreateFlags {
             auto_remove: self.rm,
             log: self.log_options()?,
             security_opt: self.security_opt.clone(),
+            restart_policy: self.restart_policy()?,
         })
     }
 }
@@ -619,9 +649,11 @@ fn line(out: &mut dyn Write, text: &str, inline: &mut bool) {
     *inline = false;
 }
 
-/// The create request, or the error message and exit code. A bad `--log-opt` exits 125.
+/// The create request, or the error message and exit code. A bad `--log-opt` or
+/// `--restart` exits 125.
 fn create_request(args: &CreateArgs) -> Result<ContainerCreate, (String, i32)> {
     args.flags.log_options().map_err(|e| (e, 125))?;
+    args.flags.restart_policy().map_err(|e| (e, 125))?;
     args.flags.to_request(args.image.clone(), args.cmd.clone()).map_err(|e| (e, 1))
 }
 
@@ -1140,6 +1172,49 @@ mod tests {
             let (e, code) = create_request(&create_args(&["tug", "create", "--log-opt", opt, "alpine"])).unwrap_err();
             assert_eq!(code, 125, "{opt}");
             assert!(e.starts_with(message), "{e}");
+        }
+    }
+
+    #[test]
+    fn restart_flag_builds_the_request() {
+        use RestartPolicyName::{Always, No, OnFailure, UnlessStopped};
+        assert_eq!(request(&["tug", "create", "alpine"]).unwrap().restart_policy, None);
+        for (value, name, maximum_retry_count) in [
+            ("no", No, 0),
+            ("always", Always, 0),
+            ("unless-stopped", UnlessStopped, 0),
+            ("on-failure", OnFailure, 0),
+            ("on-failure:0", OnFailure, 0),
+            ("on-failure:5", OnFailure, 5),
+        ] {
+            let req = request(&["tug", "create", "--restart", value, "alpine"]).unwrap();
+            assert_eq!(req.restart_policy, Some(RestartPolicy { name, maximum_retry_count }), "{value}");
+        }
+        match Cli::try_parse_from(["tug", "run", "--restart=always", "alpine"]).unwrap().command {
+            Command::Run(a) => assert_eq!(a.create.flags.restart.as_deref(), Some("always")),
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_restart_policies_exit_125() {
+        for value in [
+            "",
+            "sometimes",
+            "Always",
+            "no:1",
+            "always:0",
+            "unless-stopped:2",
+            "on-failure:",
+            "on-failure:x",
+            "on-failure:-1",
+            "on-failure:+1",
+            "on-failure:1:2",
+            "on-failure:4294967296",
+        ] {
+            let args = create_args(&["tug", "create", "--restart", value, "alpine"]);
+            let (e, code) = create_request(&args).unwrap_err();
+            assert_eq!((e, code), (format!("invalid restart policy \"{value}\""), 125));
         }
     }
 

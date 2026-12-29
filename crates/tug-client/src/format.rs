@@ -89,14 +89,17 @@ pub fn status_text(s: &ContainerState, now_ns: u64) -> String {
             Some(t) => format!("Up {}", human_duration(now_ns.saturating_sub(t))),
             None => "Up".to_string(),
         },
-        ContainerStatus::Exited => {
-            let code = s.exit_code.or(s.signal.map(|sig| 128 + sig)).unwrap_or(0);
-            match s.finished_at {
-                Some(t) => format!("Exited ({code}) {}", human_ago(t, now_ns)),
-                None => format!("Exited ({code})"),
-            }
-        }
+        ContainerStatus::Exited => ended_text("Exited", s, now_ns),
+        ContainerStatus::Restarting => ended_text("Restarting", s, now_ns),
         ContainerStatus::Dead => "Dead".to_string(),
+    }
+}
+
+fn ended_text(word: &str, s: &ContainerState, now_ns: u64) -> String {
+    let code = s.exit_code.or(s.signal.map(|sig| 128 + sig)).unwrap_or(0);
+    match s.finished_at {
+        Some(t) => format!("{word} ({code}) {}", human_ago(t, now_ns)),
+        None => format!("{word} ({code})"),
     }
 }
 
@@ -296,6 +299,8 @@ mod tests {
             oom_killed: false,
             error: None,
             ip_address: None,
+            restart_count: 0,
+            manually_stopped: false,
         };
         assert_eq!(status_text(&base, now), "Created");
         let running =
@@ -308,6 +313,8 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(status_text(&exited, now), "Exited (3) 2 seconds ago");
+        let restarting = ContainerState { status: ContainerStatus::Restarting, ..exited };
+        assert_eq!(status_text(&restarting, now), "Restarting (3) 2 seconds ago");
         let dead = ContainerState { status: ContainerStatus::Dead, ..base };
         assert_eq!(status_text(&dead, now), "Dead");
     }

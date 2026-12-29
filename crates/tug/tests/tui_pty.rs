@@ -31,6 +31,8 @@ fn web() -> ContainerSummary {
             oom_killed: false,
             error: None,
             ip_address: None,
+            restart_count: 0,
+            manually_stopped: false,
         },
         ports: vec!["8080:80".parse::<PortMapping>().unwrap()],
     }

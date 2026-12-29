@@ -422,7 +422,7 @@ impl State {
         }
         if let Some(c) = self.container(&open.id) {
             match c.state.status {
-                ContainerStatus::Exited => {
+                ContainerStatus::Exited | ContainerStatus::Restarting => {
                     let code = c.state.exit_code.or(c.state.signal.map(|s| s.saturating_add(128))).unwrap_or(0);
                     lines.push(format!("-- container exited with code {code}"));
                 }
