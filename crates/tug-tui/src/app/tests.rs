@@ -752,3 +752,19 @@ fn random_run(seed: u64, messages: u32) {
         terminal.draw(|frame| crate::view::draw(&state, frame, now)).unwrap();
     }
 }
+
+#[test]
+fn a_restarting_container_counts_as_active_but_has_no_shell() {
+    let mut state = State::new(80, 24, false);
+    let mut flapping = container("flap", "alpine", false);
+    flapping.state.status = ContainerStatus::Restarting;
+    send(&mut state, Message::Connected);
+    send(&mut state, Message::Containers(vec![flapping]));
+    // Listed without `a`, as `ps` lists it.
+    assert_eq!(selected(&state), "flap");
+    // `s` cancels the restart loop rather than starting it again.
+    assert_eq!(typed(&mut state, "s"), [act("flap", Action::Stop)]);
+    send(&mut state, Message::ActionDone { id: "id-flap".into(), action: Action::Stop, result: Ok(()) });
+    assert_eq!(typed(&mut state, "e"), []);
+    assert_eq!(message(&state), "flap is not running");
+}

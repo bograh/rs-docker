@@ -385,7 +385,7 @@ impl State {
         let matches = |text: &str| text.to_lowercase().contains(&filter);
         self.containers
             .iter()
-            .filter(|c| self.show_stopped || running(c))
+            .filter(|c| self.show_stopped || active(c))
             .filter(|c| matches(&c.name) || matches(&c.image))
             .collect()
     }
@@ -676,6 +676,12 @@ pub fn update(state: &mut State, message: Message, now_ns: u64) -> Vec<Effect> {
 
 pub(crate) fn running(c: &ContainerSummary) -> bool {
     c.state.status == ContainerStatus::Running
+}
+
+/// Running, or between an exit and an automatic restart: shown without `a`, stopped by `s`,
+/// and removed only with force, as `ps` and the daemon treat it.
+pub(crate) fn active(c: &ContainerSummary) -> bool {
+    matches!(c.state.status, ContainerStatus::Running | ContainerStatus::Restarting)
 }
 
 fn tidy(text: &str) -> String {

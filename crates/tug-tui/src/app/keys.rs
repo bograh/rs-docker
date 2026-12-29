@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
-use super::{Action, Effect, Link, LogView, Mode, Open, Removal, Screen, State, Tab, running};
+use super::{Action, Effect, Link, LogView, Mode, Open, Removal, Screen, State, Tab, active, running};
 
 /// Columns moved by one press of `←` or `→`.
 const HSCROLL: usize = 8;
@@ -226,7 +226,7 @@ impl State {
             None if self.screen == Screen::Containers => self.container_rows().get(self.container_cursor.row).copied(),
             None => None,
         }?;
-        Some((c.id.clone(), c.name.clone(), running(c)))
+        Some((c.id.clone(), c.name.clone(), active(c)))
     }
 
     /// Says why nothing can be asked of the daemon.
@@ -257,7 +257,8 @@ impl State {
     }
 
     fn shell(&mut self, now_ns: u64, effects: &mut Vec<Effect>) {
-        let Some((id, name, up)) = self.target() else { return };
+        let Some((id, name, _)) = self.target() else { return };
+        let up = self.container(&id).is_some_and(running);
         if self.refuse_offline(now_ns) {
         } else if !up {
             self.notify(&format!("{name} is not running"), now_ns);
