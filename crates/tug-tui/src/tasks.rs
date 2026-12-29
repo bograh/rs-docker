@@ -239,9 +239,15 @@ async fn read_stats(client: &Client, tx: &Sender, id: &str) -> Result<(), Client
     let path = format!("/containers/{}/stats?stream=true", encode_segment(id));
     let body = client.stream_lines(Method::GET, &path, None).await?;
     // The first sample has nothing to compare with and always reports 0% CPU.
-    let mut samples = Box::pin(ndjson::<StatsSample, _>(body).skip(1));
+    // Only a good sample is skipped: an error in its place must still end the stream with it.
+    let mut samples = Box::pin(ndjson::<StatsSample, _>(body));
+    let mut first = true;
     while let Some(sample) = samples.next().await {
-        if !send(tx, Message::Stats { id: id.to_string(), sample: sample? }).await {
+        let sample = sample?;
+        if std::mem::take(&mut first) {
+            continue;
+        }
+        if !send(tx, Message::Stats { id: id.to_string(), sample }).await {
             break;
         }
     }
