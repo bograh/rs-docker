@@ -164,3 +164,29 @@ The controller does this one.
 ## Open items to note at the end
 - `tug update --restart` (changing the policy of an existing container) is not implemented.
 - Healthchecks don't trigger restarts. Docker's don't either; that's Swarm's job.
+
+---
+
+## Execution notes (2026-12-29)
+
+**Status:** Tasks 1–3 are done and reviewed. The five root tests compile but haven't run.
+
+**Commits:** f8a7410 (plan), 6b82cfc (types, validation, display), 95a4f08 (restarting), d497403 (edge cases), 7dba075 (TUI).
+
+**Verification:** `cargo fmt --all --check`, clippy with every root-tests feature at `-D warnings`, and `cargo test --workspace` (487 passed) are all clean.
+
+**Deviations:**
+- A start at daemon startup resets `restart_count` and `manually_stopped`, as Docker's `resetRestartManager` does.
+- `stop` on an already exited container sets `manually_stopped` and bumps the generation. This closes a race between the exit and the restart decision.
+- If a manual start fails on a container in `Restarting`, it is recorded as `Exited` without applying the policy, so it can't be stranded.
+- If a `kill` finds the process already gone after marking it, it answers 204, as Docker does.
+- If startup finds a live orphan shim (a crash between launching and persisting), it records the failure and leaves the container `Exited`, without reattaching: the saved state has no pid for that run.
+- The TUI treats `Restarting` as active for the list filter, `s` and removal, but not for the shell.
+
+**Open minor items:**
+- A cancelled restart of a lost-shim exit shows `Exited (255)` instead of `Dead`.
+- An `always` container whose first start failed is started at daemon startup, where Docker's `HasBeenStartedBefore` would skip it.
+- `rmi -f` succeeds on the image of a `Restarting` container. Its layers are kept, so the restart still works.
+- Root-test gaps: an `unless-stopped` container stopped by hand across a daemon restart, a stopped `always` container coming back, and kill during `Restarting`.
+- A foreground `tug run` with a policy returns after the first exit.
+- `tug update --restart` is not implemented.

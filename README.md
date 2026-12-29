@@ -15,6 +15,7 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Mount host folders into a container.
 - Give containers internet access and publish their ports on the host.
 - Keep containers running while the tug daemon restarts.
+- Restart containers automatically with `--restart on-failure`, `always` or `unless-stopped`.
 - Run on the same machine as Docker.
 - Manage containers and images in a full-screen terminal interface with `tug tui`.
 
