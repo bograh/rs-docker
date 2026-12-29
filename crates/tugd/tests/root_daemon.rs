@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use support::{Daemon, is_mounted, req, run_capture};
 use tug_api::ErrorCode;
-use tug_api::container::{ContainerCreate, ContainerStatus, LogOptions, StatsSample};
+use tug_api::container::{ContainerCreate, ContainerStatus, LogOptions, RestartPolicy, RestartPolicyName, StatsSample};
 use tug_api::stream::{Frame, FrameDecoder};
 use tug_client::client::{ClientError, image_path};
 
@@ -288,4 +288,147 @@ async fn security_opt_selects_the_seccomp_mode() {
     let unconfined = ContainerCreate { security_opt: vec!["seccomp=unconfined".to_string()], ..req(&status) };
     let (out, _, code) = run_capture(&d, unconfined).await;
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), code), ("Seccomp:\t0\n", 0));
+}
+
+/// `req` with a restart policy.
+fn req_restart(cmd: &[&str], name: RestartPolicyName, maximum_retry_count: u32) -> ContainerCreate {
+    ContainerCreate { restart_policy: Some(RestartPolicy { name, maximum_retry_count }), ..req(cmd) }
+}
+
+/// Inspect `id` every 100 ms for `secs` seconds and check it never leaves `status`.
+async fn stays(d: &Daemon, id: &str, status: ContainerStatus, secs: u64) -> tug_api::container::ContainerInspect {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let i = d.inspect(id).await;
+        assert_eq!(i.state.status, status, "{:?}", i.state);
+        if Instant::now() >= deadline {
+            return i;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn on_failure_restarts_until_the_limit() {
+    let d = Daemon::start();
+    let id = d.create(&req_restart(&["sh", "-c", "echo run; exit 3"], RestartPolicyName::OnFailure, 2)).await;
+    d.start_container(&id).await;
+    // Two restarts, 100 ms and 200 ms apart, then it stays exited.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let i = loop {
+        let i = d.inspect(&id).await;
+        if i.state.status == ContainerStatus::Exited && i.state.restart_count == 2 {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "{:?}", i.state);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(i.state.exit_code, Some(3));
+    assert!(!i.state.manually_stopped);
+    let i = stays(&d, &id, ContainerStatus::Exited, 2).await;
+    assert_eq!(i.state.restart_count, 2);
+    assert_eq!(String::from_utf8_lossy(&d.logs(&id, false).await), "run\nrun\nrun\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn always_restarts_after_exit_0() {
+    let d = Daemon::start();
+    // `id` exits 0 (the fixture has no `true`).
+    let id = d.create(&req_restart(&["id"], RestartPolicyName::Always, 0)).await;
+    d.start_container(&id).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let i = d.inspect(&id).await;
+        if i.state.restart_count >= 3 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", i.state);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
+    let i = d.inspect(&id).await;
+    assert_eq!(i.state.status, ContainerStatus::Exited);
+    assert!(i.state.manually_stopped);
+    let count = i.state.restart_count;
+    assert_eq!(stays(&d, &id, ContainerStatus::Exited, 2).await.state.restart_count, count);
+
+    // A manual start clears the count and the flag.
+    d.start_container(&id).await;
+    let i = d.inspect(&id).await;
+    assert!(!i.state.manually_stopped);
+    assert!(i.state.restart_count < count, "{:?}", i.state);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_ends_always() {
+    let d = Daemon::start();
+    // During a run.
+    let id = d.create(&req_restart(&["sleep", "100"], RestartPolicyName::Always, 0)).await;
+    d.start_container(&id).await;
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
+    let i = stays(&d, &id, ContainerStatus::Exited, 2).await;
+    assert!(i.state.manually_stopped);
+    assert_eq!(i.state.restart_count, 0);
+
+    // During `Restarting`: the delays grow, so polling catches it.
+    let id = d.create(&req_restart(&["sh", "-c", "exit 1"], RestartPolicyName::Always, 0)).await;
+    d.start_container(&id).await;
+    d.wait_status(&id, ContainerStatus::Restarting, 30).await;
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
+    let i = d.inspect(&id).await;
+    assert_eq!(i.state.status, ContainerStatus::Exited);
+    assert!(i.state.manually_stopped);
+    assert_eq!(i.state.exit_code, Some(1));
+    let count = i.state.restart_count;
+    assert_eq!(stays(&d, &id, ContainerStatus::Exited, 2).await.state.restart_count, count);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unless_stopped_survives_daemon_restart() {
+    let mut d = Daemon::start();
+    let kept = d.create(&req_restart(&["sleep", "100"], RestartPolicyName::UnlessStopped, 0)).await;
+    let left = d.create(&req_restart(&["sleep", "100"], RestartPolicyName::No, 0)).await;
+    let mut pids = Vec::new();
+    for id in [&kept, &left] {
+        d.start_container(id).await;
+        pids.push(d.shim_pid(id));
+        pids.push(d.inspect(id).await.state.pid.expect("init pid"));
+    }
+    // A reboot: tugd, the shims and the containers all die.
+    d.kill_daemon();
+    for pid in pids {
+        // SAFETY: plain kill(2) on pids read from state.json and inspect.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.respawn();
+
+    let i = d.wait_status(&kept, ContainerStatus::Running, 10).await;
+    assert!(!i.state.manually_stopped);
+    let i = d.inspect(&left).await;
+    assert!(matches!(i.state.status, ContainerStatus::Dead | ContainerStatus::Exited), "{:?}", i.state);
+    let status = i.state.status;
+    stays(&d, &left, status, 2).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm_force_during_restarting() {
+    let d = Daemon::start();
+    let id = d.create(&req_restart(&["sh", "-c", "exit 1"], RestartPolicyName::Always, 0)).await;
+    d.start_container(&id).await;
+    d.wait_status(&id, ContainerStatus::Restarting, 30).await;
+    let err = d.client.delete::<()>(&format!("/containers/{id}")).await.unwrap_err();
+    let ClientError::Api(api) = &err else { panic!("expected an API error, got {err:?}") };
+    assert_eq!(api.code, ErrorCode::Conflict);
+
+    d.client.delete::<()>(&format!("/containers/{id}?force=true")).await.expect("rm -f");
+    // The cancelled restart never brings it back.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gone = matches!(
+        d.client.get::<serde_json::Value>(&format!("/containers/{id}")).await,
+        Err(ClientError::Api(ref e)) if e.code == ErrorCode::NotFound
+    );
+    assert!(gone, "container {id} still exists");
+    assert!(!d.container_dir(&id).exists());
+    assert!(!std::path::Path::new(support::CGROUP_PARENT).join(&id).exists(), "cgroup dir should be gone");
 }

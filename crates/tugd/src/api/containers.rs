@@ -142,11 +142,12 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/containers/prune`: remove every container that is not running.
+/// `POST /v1/containers/prune`: remove every container that is neither running nor
+/// restarting.
 pub async fn prune(State(d): State<AppState>) -> Json<PruneResponse> {
     let mut deleted = Vec::new();
     for c in d.containers.list() {
-        if c.is_running() {
+        if matches!(c.state().state.status, ContainerStatus::Running | ContainerStatus::Restarting) {
             continue;
         }
         match remove_container(&d, &c, false).await {
@@ -462,6 +463,67 @@ pub(crate) mod tests {
         let resp: PruneResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(resp.deleted, vec![done.id]);
         assert_eq!(state.containers.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restarting_is_stopped_killed_refused_by_rm_and_kept_by_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        for name in ["a", "b", "c"] {
+            let body = format!(r#"{{"image":"alpine:3.20","name":"{name}","restart_policy":{{"name":"always"}}}}"#);
+            let (status, body) = create(&state, &body).await;
+            assert_eq!(status, StatusCode::CREATED, "{body:?}");
+            state
+                .containers
+                .resolve(name)
+                .unwrap()
+                .update_state(|s| {
+                    s.state.status = ContainerStatus::Restarting;
+                    s.state.exit_code = Some(3);
+                })
+                .unwrap();
+        }
+
+        // rm without force is refused, as for a running container; prune leaves it alone.
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/containers/a", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let e: ApiError = serde_json::from_slice(&body).unwrap();
+        assert!(e.message.contains("cannot remove running container"), "{}", e.message);
+        let (_, body) = call(state.clone(), Method::POST, "/v1/containers/prune", None).await;
+        assert!(serde_json::from_slice::<PruneResponse>(&body).unwrap().deleted.is_empty());
+
+        // stop: Exited with the last exit, manually stopped; a waiter for the next exit wakes.
+        let mut events = state.events.subscribe();
+        let a = state.containers.resolve("a").unwrap();
+        let waiter = tokio::spawn({
+            let a = a.clone();
+            async move { lifecycle::wait_exit(&a).await }
+        });
+        tokio::task::yield_now().await;
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/a/stop", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        let st = a.state().state;
+        assert_eq!((st.status, st.exit_code, st.manually_stopped), (ContainerStatus::Exited, Some(3), true));
+        assert_eq!(waiter.await.unwrap().status_code, 3);
+        let ev = events.try_recv().unwrap();
+        assert_eq!(ev.action, "stop");
+        assert!(events.try_recv().is_err(), "no die without a process");
+
+        // kill: the same, with a kill event.
+        let (status, body) = call(state.clone(), Method::POST, "/v1/containers/b/kill", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        let st = state.containers.resolve("b").unwrap().state().state;
+        assert_eq!((st.status, st.manually_stopped), (ContainerStatus::Exited, true));
+        assert_eq!(events.try_recv().unwrap().action, "kill");
+        // A second kill finds it not running.
+        let (status, _) = call(state.clone(), Method::POST, "/v1/containers/b/kill", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // rm -f removes it.
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/containers/c?force=true", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        assert!(state.containers.resolve("c").is_err());
     }
 
     /// Bridge as the default, without touching the host.

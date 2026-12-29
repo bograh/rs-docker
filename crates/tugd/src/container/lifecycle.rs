@@ -1,9 +1,12 @@
 //! The container lifecycle: prepare and start (through `tug-shim`), the per-container exit
 //! monitor, stop/kill/restart/wait, and recovery at daemon startup.
 //!
-//! Locking: start, stop, restart and rm hold `Container::lock`. The monitor never takes it
-//! (stop waits for the monitor while holding it); it is the only writer of the
-//! running → exited/dead transition.
+//! Locking: start, stop, restart and rm hold `Container::lock`. The monitor records the exit
+//! without it (stop waits for that while holding it); it is the only writer of the
+//! running → exited/dead transition. Only then does it take the lock to apply the restart
+//! policy. Scheduled restarts take it after their delay, never across it. `kill` takes it
+//! only to cancel a pending restart. See `restart` for the generation that keeps a stale
+//! restart from starting anything.
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufReader, Read, Write};
@@ -17,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{MutexGuard, watch};
 use tug_api::ApiError;
 use tug_api::ErrorCode;
-use tug_api::container::{ContainerState, ContainerStatus, EventType, WaitResponse};
+use tug_api::container::{ContainerState, ContainerStatus, EventType, RestartPolicyName, WaitResponse};
 use tug_runtime::cgroup::Cgroup;
 use tug_runtime::logfmt;
 use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimClient, StartReply};
@@ -25,6 +28,7 @@ use tug_runtime::spec;
 use tug_runtime::{BindMount, Cleanup, ProcessSpec, RuntimeError, RuntimeSpec, SetupError, overlay};
 
 use super::config::now_ns;
+use super::restart::{self, Exit};
 use super::{Container, event_attrs, remove_container};
 use crate::api::blocking;
 use crate::daemon::{AppState, Daemon};
@@ -40,7 +44,7 @@ const WAIT_RETRY: Duration = Duration::from_secs(1);
 /// Longest stop timeout honoured (keeps deadline arithmetic far from overflow).
 const MAX_STOP_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Exit code recorded when no exit status could be recovered (as the shim does).
-const LOST_EXIT_CODE: i32 = 255;
+pub(crate) const LOST_EXIT_CODE: i32 = 255;
 
 const HOST_HOSTS: &str = "/etc/hosts";
 const HOST_RESOLV: &str = "/etc/resolv.conf";
@@ -116,17 +120,36 @@ pub async fn start(d: &AppState, c: &Arc<Container>) -> Result<(), ApiError> {
     .await
 }
 
-/// `start` for a caller already holding `c.lock` (`guard`).
+/// The manual `start` for a caller already holding `c.lock` (`guard`). It cancels a pending
+/// restart and resets the restart count, the backoff and the manual-stop flag.
 async fn start_locked(d: &AppState, c: &Arc<Container>, _guard: &MutexGuard<'_, ()>) -> Result<(), ApiError> {
     ensure_registered(d, c)?;
     if c.is_running() {
         return Err(ApiError::conflict(format!("container {} is already running", c.short_id())));
     }
+    launch(d, c, true).await.1
+}
+
+/// Start a run, `c.lock` held and the container known not to be running: a new generation
+/// (with the resets of a manual start if `reset`), then the start itself. Returns the run's
+/// generation with the result.
+async fn launch(d: &AppState, c: &Arc<Container>, reset: bool) -> (u64, Result<(), ApiError>) {
     let (d2, c2) = (d.clone(), c.clone());
-    blocking(move || start_blocking(&d2, &c2)).await.map_err(|e| e.0)?;
-    spawn_monitor(d.clone(), c.clone());
-    d.events.emit(EventType::Container, "start", c.id(), event_attrs(c));
-    Ok(())
+    let started = tokio::task::spawn_blocking(move || {
+        let generation = c2.begin_start(reset);
+        (generation, start_blocking(&d2, &c2))
+    })
+    .await;
+    match started {
+        Ok((generation, Ok(()))) => {
+            spawn_monitor(d.clone(), c.clone(), generation);
+            d.events.emit(EventType::Container, "start", c.id(), event_attrs(c));
+            (generation, Ok(()))
+        }
+        Ok((generation, Err(e))) => (generation, Err(e)),
+        // Matches no generation, so nothing restarts off it.
+        Err(e) => (u64::MAX, Err(internal("start task failed", e))),
+    }
 }
 
 /// What to undo when a start fails, released in reverse order of preparation.
@@ -400,18 +423,102 @@ enum Outcome {
     Lost,
 }
 
-/// One task per running container: wait for the exit, record it, auto-remove.
-pub(crate) fn spawn_monitor(d: AppState, c: Arc<Container>) {
+/// One task per running container: wait for the exit, record it, then auto-remove or apply
+/// the restart policy. `generation` is the run's (see `restart`).
+pub(crate) fn spawn_monitor(d: AppState, c: Arc<Container>, generation: u64) {
     tokio::spawn(async move {
         let outcome = watch_shim(&c.dir).await;
         record_exit(&d, &c, outcome).await;
-        if c.config.auto_remove
-            && let Err(e) = remove_container(&d, &c, false).await
-            && e.code != ErrorCode::NotFound
-        {
-            tracing::warn!("{}: auto-remove: {e}", c.short_id());
+        if c.config.auto_remove {
+            if let Err(e) = remove_container(&d, &c, false).await
+                && e.code != ErrorCode::NotFound
+            {
+                tracing::warn!("{}: auto-remove: {e}", c.short_id());
+            }
+            return;
+        }
+        if restart::policy(&c).name == RestartPolicyName::No {
+            return;
+        }
+        // Taken only now: a stop holding it waits for the exit recorded above.
+        let guard = c.lock.lock().await;
+        let st = c.state().state;
+        let ran_for = Duration::from_nanos(st.finished_at.unwrap_or(0).saturating_sub(st.started_at.unwrap_or(0)));
+        apply_policy(&d, &c, &guard, generation, ran_for).await;
+    });
+}
+
+/// After the run of generation `run` ended (or an automatic start failed), `c.lock` held:
+/// if the policy says so, mark the container `Restarting` and schedule its start.
+async fn apply_policy(d: &AppState, c: &Arc<Container>, _guard: &MutexGuard<'_, ()>, run: u64, ran_for: Duration) {
+    let registered = d.containers.contains(c.id());
+    let c2 = c.clone();
+    let delay = match tokio::task::spawn_blocking(move || c2.plan_restart(run, registered, ran_for)).await {
+        Ok(delay) => delay,
+        Err(e) => {
+            tracing::warn!("{}: restart decision failed: {e}", c.short_id());
+            None
+        }
+    };
+    if let Some(delay) = delay {
+        tracing::info!("{}: restarting in {delay:?}", c.short_id());
+        schedule_restart(d.clone(), c.clone(), run, delay);
+    }
+}
+
+/// The pending restart: sleep (without the lock), then start the container if nothing has
+/// happened to it since the decision of generation `run`.
+fn schedule_restart(d: AppState, c: Arc<Container>, run: u64, delay: Duration) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let guard = c.lock.lock().await;
+        let registered = d.containers.contains(c.id());
+        let c2 = c.clone();
+        match tokio::task::spawn_blocking(move || c2.claim_restart(run, registered)).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("{}: scheduled restart failed: {e}", c.short_id());
+                return;
+            }
+        }
+        let (generation, res) = launch(&d, &c, false).await;
+        if let Err(e) = res {
+            start_failed(&d, &c, &guard, generation, e).await;
         }
     });
+}
+
+/// An automatic start (a scheduled restart or one at daemon startup) failed, `c.lock` held:
+/// record it as a failed exit (again, if the start got as far as recording it; a failure to
+/// prepare records nothing), then apply the policy again.
+async fn start_failed(d: &AppState, c: &Arc<Container>, guard: &MutexGuard<'_, ()>, generation: u64, e: ApiError) {
+    tracing::warn!("{}: automatic start failed: {}", c.short_id(), e.message);
+    let c2 = c.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        let res = c2.update_state(|s| {
+            if s.state.status != ContainerStatus::Dead {
+                s.state.status = ContainerStatus::Exited;
+            }
+            s.state.pid = None;
+            s.state.finished_at = Some(now_ns());
+            s.state.exit_code = Some(e.exit_code.unwrap_or(125));
+            s.state.signal = None;
+            s.state.oom_killed = false;
+            s.state.error = Some(e.message);
+            s.shim_pid = None;
+        });
+        if let Err(e) = res {
+            tracing::warn!("{}: persisting state: {e}", c2.short_id());
+        }
+        c2.notify_exit();
+    })
+    .await;
+    if let Err(e) = recorded {
+        tracing::warn!("{}: recording the failed start: {e}", c.short_id());
+    }
+    // A failed start ran for no time: the backoff keeps growing.
+    apply_policy(d, c, guard, generation, Duration::ZERO).await;
 }
 
 async fn watch_shim(dir: &Path) -> Outcome {
@@ -537,8 +644,45 @@ async fn record_exit(d: &AppState, c: &Arc<Container>, outcome: Outcome) {
 // ---------------------------------------------------------------------------------------
 // kill / stop / restart / wait
 
-/// Send `signal` to the container's init process through its shim.
+/// `kill`: send `signal` to the container's init process. The container is marked manually
+/// stopped first, whether or not the signal ends it. A `Restarting` container has its pending
+/// restart cancelled instead and becomes `Exited`.
 pub async fn kill(d: &AppState, c: &Arc<Container>, signal: i32) -> Result<(), ApiError> {
+    // Detached: a client hanging up must not leave the mark without the signal.
+    let (d, c) = (d.clone(), c.clone());
+    detached(async move {
+        let c2 = c.clone();
+        let found = blocking(move || Ok::<_, ApiError>(c2.mark_for_kill())).await.map_err(|e| e.0)?;
+        match found {
+            ContainerStatus::Running => signal_container(&d, &c, signal).await,
+            ContainerStatus::Restarting => {
+                // The lock orders this after a scheduled start already under way.
+                let _guard = c.lock.lock().await;
+                ensure_registered(&d, &c)?;
+                match c.state().state.status {
+                    ContainerStatus::Restarting => {
+                        let c2 = c.clone();
+                        blocking(move || Ok::<_, ApiError>(c2.cancel_restart(true))).await.map_err(|e| e.0)?;
+                        c.notify_exit();
+                        let mut attrs = event_attrs(&c);
+                        attrs.insert("signal".into(), signal.to_string());
+                        d.events.emit(EventType::Container, "kill", c.id(), attrs);
+                        Ok(())
+                    }
+                    // That start went ahead: the signal is for the new run.
+                    ContainerStatus::Running => signal_container(&d, &c, signal).await,
+                    // Cancelled meanwhile.
+                    _ => Ok(()),
+                }
+            }
+            _ => Err(not_running(&c)),
+        }
+    })
+    .await
+}
+
+/// Send `signal` to the container's init process through its shim, without marking it.
+async fn signal_container(d: &AppState, c: &Arc<Container>, signal: i32) -> Result<(), ApiError> {
     if !c.is_running() {
         return Err(not_running(c));
     }
@@ -586,9 +730,9 @@ pub(crate) async fn wait_stopped(c: &Container, rx: &mut watch::Receiver<u64>, t
     }
 }
 
-/// `kill`, where "not running" counts as success.
+/// `signal_container`, where "not running" counts as success.
 async fn kill_ok_if_exited(d: &AppState, c: &Arc<Container>, signal: i32) -> Result<(), ApiError> {
-    match kill(d, c, signal).await {
+    match signal_container(d, c, signal).await {
         Err(e) if e.code == ErrorCode::Conflict => Ok(()),
         r => r,
     }
@@ -615,13 +759,26 @@ pub async fn stop(d: &AppState, c: &Arc<Container>, timeout: Duration) -> Result
     .await
 }
 
-/// `stop` for a caller holding `c.lock`: the stop signal, then SIGKILL after `timeout`.
+/// `stop` for a caller holding `c.lock`: the stop signal, then SIGKILL after `timeout`. The
+/// container is marked manually stopped first (unless it was never started), which also
+/// cancels a pending restart; a `Restarting` container just becomes `Exited`.
 async fn stop_locked(
     d: &AppState,
     c: &Arc<Container>,
     timeout: Duration,
     _guard: &MutexGuard<'_, ()>,
 ) -> Result<(), ApiError> {
+    let c2 = c.clone();
+    match blocking(move || Ok::<_, ApiError>(c2.mark_for_stop())).await.map_err(|e| e.0)? {
+        ContainerStatus::Running => {}
+        ContainerStatus::Restarting => {
+            // No process, so no `die`. Waiters for the next exit get the last one.
+            d.events.emit(EventType::Container, "stop", c.id(), event_attrs(c));
+            c.notify_exit();
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
     if !c.is_running() {
         return Ok(());
     }
@@ -676,7 +833,8 @@ pub async fn wait_exit(c: &Arc<Container>) -> WaitResponse {
 
 /// At startup, before serving: reattach monitors to live shims, record exits that happened
 /// while tugd was down, mark the rest dead (cleaning up after them), remove auto-remove
-/// containers that have ended, and reconcile the network.
+/// containers that have ended, reconcile the network, then start the stopped containers
+/// whose restart policy says so.
 pub async fn recover(d: &AppState) {
     let mut running = HashSet::new();
     for c in d.containers.list() {
@@ -688,7 +846,7 @@ pub async fn recover(d: &AppState) {
         if probe_shim(&spec::socket_path(&dir)).await != Some(false) {
             tracing::info!("{}: shim alive; reattaching", c.short_id());
             running.insert(c.id().to_string());
-            spawn_monitor(d.clone(), c.clone());
+            spawn_monitor(d.clone(), c.clone(), c.restart_ctl().generation);
             continue;
         }
         let exit_path = spec::exit_path(&dir);
@@ -720,9 +878,53 @@ pub async fn recover(d: &AppState) {
     }
 
     let net = d.network.clone();
+    let reattached = running.clone();
     if let Err(e) = tokio::task::spawn_blocking(move || net.reconcile(&running)).await {
         tracing::warn!("network reconcile failed: {e}");
     }
+
+    for c in d.containers.list() {
+        if !reattached.contains(c.id()) {
+            boot_start(d, &c);
+        }
+    }
+}
+
+/// Docker's rules at daemon startup, for a container that is not running: `always` starts,
+/// `unless-stopped` unless stopped by hand, `on-failure` if its last exit calls for it. One
+/// task per container, through the normal locked start, so a slow start delays nothing else.
+/// A container that was never started is left alone, and one left `Restarting` counts as
+/// exited with its recorded exit.
+fn boot_start(d: &AppState, c: &Arc<Container>) {
+    let st = c.state().state;
+    if !matches!(st.status, ContainerStatus::Exited | ContainerStatus::Dead | ContainerStatus::Restarting) {
+        return;
+    }
+    let start = restart::start_at_boot(&restart::policy(c), Exit::of(&st), st.manually_stopped, st.restart_count);
+    if !start && st.status != ContainerStatus::Restarting {
+        return;
+    }
+    let seen = c.restart_ctl().generation;
+    let (d, c) = (d.clone(), c.clone());
+    tokio::spawn(async move {
+        let guard = c.lock.lock().await;
+        let registered = d.containers.contains(c.id());
+        let c2 = c.clone();
+        match tokio::task::spawn_blocking(move || c2.claim_boot_start(seen, registered, start)).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("{}: start at daemon startup failed: {e}", c.short_id());
+                return;
+            }
+        }
+        tracing::info!("{}: starting (restart policy)", c.short_id());
+        // As Docker: a fresh start, so the count and the manual-stop flag are reset.
+        let (generation, res) = launch(&d, &c, true).await;
+        if let Err(e) = res {
+            start_failed(&d, &c, &guard, generation, e).await;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------

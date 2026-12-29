@@ -2,6 +2,7 @@
 //! or name, generated names, and removal.
 pub mod config;
 pub mod lifecycle;
+pub mod restart;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,11 +39,25 @@ pub struct Container {
     state: Mutex<StoredState>,
     /// Bumped on every exit.
     exited: watch::Sender<u64>,
+    /// The restart generation and backoff (see `restart`).
+    restart: Mutex<restart::RestartCtl>,
 }
 
 impl Container {
     fn new(config: StoredConfig, dir: PathBuf, state: StoredState) -> Self {
-        Self { config, dir, lock: tokio::sync::Mutex::new(()), state: Mutex::new(state), exited: watch::channel(0).0 }
+        Self {
+            config,
+            dir,
+            lock: tokio::sync::Mutex::new(()),
+            state: Mutex::new(state),
+            exited: watch::channel(0).0,
+            restart: Mutex::new(restart::RestartCtl::default()),
+        }
+    }
+
+    /// Taken before the state lock, never after.
+    pub(crate) fn restart_ctl(&self) -> MutexGuard<'_, restart::RestartCtl> {
+        self.restart.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, StoredState> {
@@ -402,12 +417,16 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
     if !d.containers.contains(c.id()) {
         return Err(ApiError::not_found(format!("no such container: {}", c.id())));
     }
-    if c.is_running() && !force {
+    let busy = matches!(c.state().state.status, ContainerStatus::Running | ContainerStatus::Restarting);
+    if busy && !force {
         return Err(ApiError::conflict(format!(
             "cannot remove running container {}; stop it or use force",
             c.short_id()
         )));
     }
+    // Cancel a scheduled restart, and any restart decision still to come for an exit.
+    let c2 = c.clone();
+    blocking(move || Ok::<_, ApiError>(c2.cancel_restart(false))).await.map_err(|e| e.0)?;
     if c.is_running() {
         // Forced: SIGKILL through the shim and wait for the monitor to record the exit. If
         // the shim cannot be reached, kill the cgroup instead (the shim then sees the exit).
