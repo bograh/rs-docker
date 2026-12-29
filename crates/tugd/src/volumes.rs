@@ -5,6 +5,8 @@
 //!
 //! Lock order for changes that involve containers: `Daemon::volume_gate`, then the store's
 //! own mutex.
+pub mod copyup;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;

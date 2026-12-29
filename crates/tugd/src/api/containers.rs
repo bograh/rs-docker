@@ -8,17 +8,19 @@ use serde::Deserialize;
 use std::time::Duration;
 use tug_api::ApiError;
 use tug_api::container::{
-    ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, NetworkSetting,
-    PruneResponse, WaitResponse,
+    ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, MountSpec,
+    NetworkSetting, PruneResponse, WaitResponse,
 };
 use tug_image::ImageError;
 use tug_image::oci::ImageConfigFile;
 
 use super::{JsonBody, blocking};
-use crate::container::{self, config, event_attrs, lifecycle, name_conflict, remove_container, validate_name};
-use crate::daemon::AppState;
+use crate::container::{
+    self, config, event_attrs, lifecycle, name_conflict, remove_anonymous_volumes, remove_container, validate_name,
+};
+use crate::daemon::{AppState, Daemon};
 use crate::error::ApiErr;
-use crate::sys;
+use crate::{sys, volumes};
 
 fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiErr> {
     q.map(|Query(t)| t).map_err(|e| ApiErr(ApiError::invalid(e.body_text())))
@@ -64,8 +66,12 @@ pub async fn create(
         None => container::random_name(|n| d.containers.name_taken(n)),
     };
 
+    // Volume removal and prune wait for this, so a volume resolved below cannot vanish
+    // before the container that uses it is recorded.
+    let volume_gate = d.volume_gate.clone().read_owned().await;
     let daemon = d.clone();
     let c = blocking(move || {
+        let _volume_gate = volume_gate;
         let default_network = daemon.network.default_setting();
         // Fail now rather than at the first start.
         if req.network == Some(NetworkSetting::Bridge) && default_network != NetworkSetting::Bridge {
@@ -73,17 +79,34 @@ pub async fn create(
                 "bridge networking is unavailable (needs nft and CAP_NET_ADMIN); use --network none or host",
             ));
         }
-        let stored = config::merge(&id, &name, &req, &image, &cfg, default_network, daemon.config.log_defaults)?;
+        let mut stored = config::merge(&id, &name, &req, &image, &cfg, default_network, daemon.config.log_defaults)?;
         let dir = daemon.containers.dir_of(&stored.id);
-        let result = sys::private_dir(&dir)
-            .and_then(|()| sys::private_dir(&dir.join(container::LOGS_DIR)))
-            .map_err(|e| ApiError::internal(format!("creating {}: {e}", dir.display())))
-            .and_then(|()| daemon.containers.insert(stored));
-        if result.is_err()
-            && let Err(e) = std::fs::remove_dir_all(&dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!("cleaning up {}: {e}", dir.display());
+        let mut anonymous = Vec::new();
+        let result = resolve_volumes(&daemon, &mut stored.mounts, &mut anonymous).and_then(|()| {
+            sys::private_dir(&dir)
+                .and_then(|()| sys::private_dir(&dir.join(container::LOGS_DIR)))
+                .map_err(|e| ApiError::internal(format!("creating {}: {e}", dir.display())))
+                .and_then(|()| daemon.containers.insert(stored))
+        });
+        match &result {
+            Ok(_) => {
+                for name in &anonymous {
+                    volumes::emit(&daemon, "create", name);
+                }
+            }
+            Err(_) => {
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!("cleaning up {}: {e}", dir.display());
+                }
+                // Made for this container alone, which does not exist. Named ones stay.
+                for name in &anonymous {
+                    if let Err(e) = daemon.volumes.remove(name) {
+                        tracing::warn!("removing anonymous volume {name}: {e}");
+                    }
+                }
+            }
         }
         result
     })
@@ -91,6 +114,26 @@ pub async fn create(
 
     d.events.emit(EventType::Container, "create", c.id(), event_attrs(&c));
     Ok((StatusCode::CREATED, Json(CreateResponse { id: c.id().to_string(), name: c.config.name.clone() })))
+}
+
+/// Create the volumes `mounts` name that don't exist yet, and an anonymous volume for each
+/// mount with an empty source, writing its generated name into the mount. The names of the
+/// anonymous volumes go to `anonymous` as they are made, so the caller can remove them if
+/// the create fails. The caller holds `volume_gate` (shared).
+fn resolve_volumes(d: &Daemon, mounts: &mut [MountSpec], anonymous: &mut Vec<String>) -> Result<(), ApiError> {
+    for m in mounts.iter_mut().filter(|m| config::is_volume(m)) {
+        if m.source.is_empty() {
+            let (meta, _) = d.volumes.create(None, true)?;
+            m.source = meta.name.clone();
+            anonymous.push(meta.name);
+        } else {
+            let (meta, created) = d.volumes.create(Some(&m.source), false)?;
+            if created {
+                volumes::emit(d, "create", &meta.name);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,9 +167,12 @@ pub async fn inspect(State(d): State<AppState>, Path(key): Path<String>) -> Resu
 pub struct RemoveParams {
     #[serde(default)]
     force: bool,
+    /// Also remove the container's anonymous volumes (`rm -v`).
+    #[serde(default)]
+    volumes: bool,
 }
 
-/// `DELETE /v1/containers/{id}?force=` → 204.
+/// `DELETE /v1/containers/{id}?force=&volumes=` → 204.
 pub async fn remove(
     State(d): State<AppState>,
     Path(key): Path<String>,
@@ -135,10 +181,16 @@ pub async fn remove(
     let params = query(params)?;
     let c = d.containers.resolve(&key)?;
     // Its own task: a client hanging up must not cancel a kill-and-remove half way.
-    let force = params.force;
-    tokio::spawn(async move { remove_container(&d, &c, force).await })
-        .await
-        .map_err(|e| ApiError::internal(format!("remove task failed: {e}")))??;
+    let (force, volumes) = (params.force, params.volumes);
+    tokio::spawn(async move {
+        remove_container(&d, &c, force).await?;
+        if volumes {
+            remove_anonymous_volumes(&d, &c).await;
+        }
+        Ok::<_, ApiError>(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("remove task failed: {e}")))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -524,6 +576,172 @@ pub(crate) mod tests {
         let (status, body) = call(state.clone(), Method::DELETE, "/v1/containers/c?force=true", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
         assert!(state.containers.resolve("c").is_err());
+    }
+
+    fn volume_names(state: &AppState) -> Vec<String> {
+        state.volumes.list().unwrap().into_iter().map(|v| v.name).collect()
+    }
+
+    #[tokio::test]
+    async fn create_makes_named_and_anonymous_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        let mut events = state.events.subscribe();
+        let bind = dir.path().display().to_string();
+        let body = format!(
+            r#"{{"image":"alpine:3.20","name":"db","mounts":[{{"source":"data","destination":"/data"}},{{"source":"","destination":"/anon","readonly":true}},{{"source":"{bind}","destination":"/bind"}}]}}"#
+        );
+        let (status, body) = create(&state, &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+
+        let c = state.containers.resolve("db").unwrap();
+        let anon = c.config.mounts[1].source.clone();
+        assert_eq!(anon.len(), 64, "{anon:?}");
+        assert_eq!(c.config.mounts[0].source, "data");
+        assert_eq!(c.config.mounts[2].source, bind);
+        assert!(c.config.mounts[1].readonly);
+        assert_eq!(c.config.anonymous_volumes(), [anon.as_str()]);
+        let mut want = vec!["data".to_string(), anon.clone()];
+        want.sort();
+        assert_eq!(volume_names(&state), want);
+        assert!(state.volumes.get(&anon).unwrap().anonymous);
+        assert!(!state.volumes.get("data").unwrap().anonymous);
+        assert_eq!(state.containers_using_volume(&anon), [c.id().to_string()]);
+        // Survives a reload: every start reuses the same volume.
+        let reloaded = crate::container::ContainerStore::load(&state.config.containers_dir()).unwrap();
+        assert_eq!(reloaded.resolve("db").unwrap().config.mounts, c.config.mounts);
+
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            seen.push((ev.r#type, ev.action, ev.id));
+        }
+        assert_eq!(
+            seen,
+            [
+                (EventType::Volume, "create".to_string(), "data".to_string()),
+                (EventType::Volume, "create".to_string(), anon.clone()),
+                (EventType::Container, "create".to_string(), c.id().to_string()),
+            ]
+        );
+
+        // An existing named volume is reused, without a create event.
+        let body = r#"{"image":"alpine:3.20","mounts":[{"source":"data","destination":"/d"}]}"#;
+        assert_eq!(create(&state, body).await.0, StatusCode::CREATED);
+        assert_eq!(events.try_recv().unwrap().r#type, EventType::Container);
+        assert_eq!(volume_names(&state).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_create_removes_its_anonymous_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        // A volume whose directory is a file cannot be read: its create fails after the
+        // anonymous volume and the named one before it were made.
+        std::fs::write(dir.path().join("volumes/broken"), b"").unwrap();
+        let body = r#"{"image":"alpine:3.20","mounts":[{"source":"","destination":"/a"},{"source":"kept","destination":"/k"},{"source":"broken","destination":"/b"}]}"#;
+        let (status, body) = create(&state, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
+        assert_eq!(volume_names(&state), ["kept"]);
+        assert!(state.containers.list().is_empty());
+        assert_eq!(std::fs::read_dir(state.config.containers_dir()).unwrap().count(), 0);
+
+        // A failure in validation creates nothing at all.
+        for body in [
+            r#"{"image":"alpine:3.20","mounts":[{"source":"","destination":"/a"},{"source":"v","destination":"/b"}]}"#,
+            r#"{"image":"alpine:3.20","mounts":[{"source":"","destination":"/a"},{"source":"x2","destination":"/a/"}]}"#,
+            r#"{"image":"alpine:3.20","mounts":[{"source":"","destination":"/a"},{"source":"/no/such/dir","destination":"/b"}]}"#,
+        ] {
+            let (status, body) = create(&state, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        }
+        assert_eq!(volume_names(&state), ["kept"]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_destinations_are_400() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        let body =
+            r#"{"image":"alpine:3.20","mounts":[{"source":"a1","destination":"/d"},{"source":"","destination":"/d"}]}"#;
+        let (status, body) = create(&state, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let e: ApiError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(e.message, "duplicate mount point: /d");
+        assert!(volume_names(&state).is_empty());
+    }
+
+    /// Creates `name` with a named volume `keep` and an anonymous one; returns the latter.
+    async fn with_volumes(state: &AppState, name: &str, auto_remove: bool) -> String {
+        let body = format!(
+            r#"{{"image":"alpine:3.20","name":"{name}","auto_remove":{auto_remove},"mounts":[{{"source":"keep","destination":"/k"}},{{"source":"","destination":"/a"}}]}}"#
+        );
+        let (status, body) = create(state, &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        state.containers.resolve(name).unwrap().config.mounts[1].source.clone()
+    }
+
+    #[tokio::test]
+    async fn rm_with_volumes_removes_only_anonymous_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+
+        // Without `volumes`, everything stays.
+        let anon = with_volumes(&state, "plain", false).await;
+        let (status, _) = call(state.clone(), Method::DELETE, "/v1/containers/plain", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(volume_names(&state).contains(&anon));
+        state.volumes.remove(&anon).unwrap();
+
+        let anon = with_volumes(&state, "web", false).await;
+        // Another container mounting the anonymous volume by name keeps it.
+        let shared = with_volumes(&state, "other", false).await;
+        let body =
+            format!(r#"{{"image":"alpine:3.20","name":"user","mounts":[{{"source":"{shared}","destination":"/s"}}]}}"#);
+        assert_eq!(create(&state, &body).await.0, StatusCode::CREATED);
+
+        let mut events = state.events.subscribe();
+        let (status, body) = call(state.clone(), Method::DELETE, "/v1/containers/web?volumes=true", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        assert!(!volume_names(&state).contains(&anon));
+        assert!(volume_names(&state).contains(&"keep".to_string()));
+        let actions: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok()).map(|e| (e.r#type, e.action, e.id)).collect();
+        assert_eq!(actions[1], (EventType::Volume, "destroy".to_string(), anon));
+
+        let (status, _) = call(state.clone(), Method::DELETE, "/v1/containers/other?volumes=true", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(volume_names(&state).contains(&shared), "still used by `user`");
+        let (status, _) = call(state.clone(), Method::DELETE, "/v1/containers/user?volumes=true", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(volume_names(&state).contains(&shared), "named by `user`, so not its anonymous volume");
+        assert_eq!(state.containers_using_volume("keep"), Vec::<String>::new());
+
+        let (status, _) = call(state.clone(), Method::DELETE, "/v1/containers/x?volumes=nope", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn auto_remove_deletes_anonymous_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        put_image(&state.store, "docker.io/library/alpine:3.20");
+        let anon = with_volumes(&state, "once", true).await;
+        let kept = with_volumes(&state, "kept", false).await;
+        for name in ["once", "kept"] {
+            let c = state.containers.resolve(name).unwrap();
+            c.update_state(|s| s.state.status = ContainerStatus::Exited).unwrap();
+        }
+        // Recovery at daemon startup auto-removes ended `--rm` containers, as the monitor
+        // does when one exits.
+        lifecycle::recover(&state).await;
+        assert!(state.containers.resolve("once").is_err());
+        let names = volume_names(&state);
+        assert!(!names.contains(&anon));
+        assert!(names.contains(&kept) && names.contains(&"keep".to_string()), "{names:?}");
     }
 
     /// Bridge as the default, without touching the host.

@@ -1,0 +1,553 @@
+//! Copy-up: the one-time copy of an image directory into a new volume, at the first start
+//! of a container that mounts it.
+//!
+//! tugd runs as root and the image content is untrusted, so nothing here builds a path from
+//! image content:
+//! - the destination is opened with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS |
+//!   RESOLVE_NO_XDEV)` on a directory fd of the merged rootfs, so `..` and symlinks (absolute
+//!   or relative) resolve inside the rootfs, as they would for the container;
+//! - the tree is walked with `*at()` calls on directory fds and single entry names from
+//!   `readdir`. Every open uses `O_NOFOLLOW`, every stat `AT_SYMLINK_NOFOLLOW`, and the
+//!   metadata copied is that of the fd actually opened, so an entry swapped for a symlink
+//!   mid-copy is either refused or copied as a symlink, never followed;
+//! - entries are created in a fresh temporary directory next to `_data` with `O_EXCL` /
+//!   `mkdirat` / `symlinkat` (all fail on an existing name), then the whole directory is
+//!   renamed over the empty `_data`. An error removes the temporary directory, so a volume is
+//!   never left half copied.
+use std::ffi::{CStr, CString};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use tug_api::ApiError;
+
+use super::VolumeStore;
+
+/// Deepest directory nesting copied; deeper trees fail the copy (and bound the fds held).
+pub const MAX_DEPTH: usize = 128;
+/// The temporary directory, inside the volume's own directory, next to `_data`.
+const TEMP_NAME: &str = ".copyup.tmp";
+
+/// Serializes `populate`, so two containers starting with the same new volume don't both
+/// copy into it.
+static POPULATE: Mutex<()> = Mutex::new(());
+
+/// What `copy_up` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The image directory was copied into `_data` (also when it was empty: `_data` then
+    /// only took its mode, owner and times).
+    Copied,
+    /// `_data` already had content; it was left alone.
+    NotEmpty,
+    /// The destination does not exist in the image.
+    NoSource,
+    /// The destination (or a path component) is not a directory in the image.
+    NotADirectory,
+}
+
+/// Copy-up for volume `name` mounted at `destination` of the mounted rootfs `rootfs`, unless
+/// already done in the volume's life; then record that it was done.
+pub fn populate(store: &VolumeStore, name: &str, rootfs: &Path, destination: &str) -> Result<(), ApiError> {
+    let _lock = POPULATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if store.get(name)?.populated {
+        return Ok(());
+    }
+    let outcome = copy_up(rootfs, destination, &store.data_path(name))
+        .map_err(|e| ApiError::internal(format!("copying {destination} from the image into volume {name}: {e}")))?;
+    tracing::debug!("volume {name}: copy-up of {destination}: {outcome:?}");
+    store.mark_populated(name)
+}
+
+/// Copy the directory at `destination` inside `rootfs` into the empty directory `data`.
+pub fn copy_up(rootfs: &Path, destination: &str, data: &Path) -> io::Result<Outcome> {
+    if fs::read_dir(data)?.next().is_some() {
+        return Ok(Outcome::NotEmpty);
+    }
+    let root = open_trusted_dir(rootfs)?;
+    let src = match open_in_root(root.as_fd(), destination) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Outcome::NoSource),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return Ok(Outcome::NotADirectory),
+        Err(e) => return Err(context(&format!("opening {destination} in the image"), e)),
+    };
+    let top = fstat(src.as_fd())?;
+
+    let parent = data.parent().ok_or_else(|| io::Error::other(format!("{} has no parent", data.display())))?;
+    let tmp = parent.join(TEMP_NAME);
+    // Left by a crash during an earlier copy.
+    remove_tree(&tmp)?;
+    DirBuilder::new().mode(0o700).create(&tmp).map_err(|e| context(&format!("creating {}", tmp.display()), e))?;
+
+    let result = (|| {
+        let dst = open_trusted_dir(&tmp)?;
+        let copier = Copier { chown: is_root() };
+        copier.copy_dir(src.as_fd(), dst.as_fd(), Path::new(destination), 0)?;
+        copier.apply(dst.as_fd(), &top).map_err(|e| context(destination, e))?;
+        // The data reaches the disk before the volume is marked populated.
+        // SAFETY: `dst` is an open fd for the duration of the call.
+        cvt(unsafe { libc::syncfs(dst.as_raw_fd()) })?;
+        // Atomic: `_data` is empty, so the rename replaces it.
+        fs::rename(&tmp, data).map_err(|e| context(&format!("renaming into {}", data.display()), e))?;
+        File::open(parent)?.sync_all()
+    })();
+    if let Err(e) = result {
+        if let Err(e) = remove_tree(&tmp) {
+            tracing::warn!("removing {}: {e}", tmp.display());
+        }
+        return Err(e);
+    }
+    Ok(Outcome::Copied)
+}
+
+fn context(what: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// `remove_dir_all` (which does not follow symlinks), with a missing `path` being fine.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(&format!("removing {}", path.display()), e)),
+        _ => Ok(()),
+    }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r) }
+}
+
+/// A directory tugd itself made (never one from the image), opened without following a
+/// final symlink.
+fn open_trusted_dir(path: &Path) -> io::Result<OwnedFd> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| context(&format!("opening {}", path.display()), e))?;
+    Ok(f.into())
+}
+
+/// Open directory `path` (absolute, in container terms) under `root`, resolving every
+/// component, symlinks and `..` included, as if `root` were `/`.
+fn open_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<OwnedFd> {
+    let rel = path.trim_start_matches('/');
+    let rel = CString::new(if rel.is_empty() { "." } else { rel })
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: open_how is plain integers (and non_exhaustive, so it can't be built with a
+    // literal); all-zero is valid and means no flags.
+    let mut how: libc::open_how = unsafe { mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+    // EAGAIN: a concurrent rename somewhere on the host; the kernel asks for a retry.
+    for _ in 0..16 {
+        // SAFETY: `root` is an open fd, `rel` a NUL-terminated string and `how` a valid
+        // open_how whose size is passed; all outlive the call.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                rel.as_ptr(),
+                &how as *const libc::open_how,
+                mem::size_of::<libc::open_how>(),
+            )
+        };
+        if r >= 0 {
+            // SAFETY: openat2 returned a new fd that nothing else owns.
+            return Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) });
+        }
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+            return Err(e);
+        }
+    }
+    Err(io::Error::other("openat2 kept failing with EAGAIN"))
+}
+
+fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    // SAFETY: stat is plain data; all-zero is a valid value.
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    // SAFETY: `fd` is open and `st` writable for the duration of the call.
+    cvt(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
+    Ok(st)
+}
+
+/// `lstat` of the entry `name` of `dir`.
+fn lstat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: stat is plain data; all-zero is a valid value.
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    // SAFETY: `dir` is open, `name` NUL-terminated and `st` writable for the call.
+    cvt(unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
+    Ok(st)
+}
+
+/// `openat` of the entry `name` of `dir`; `O_NOFOLLOW` and `O_CLOEXEC` are always added.
+fn open_at(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` NUL-terminated for the duration of the call.
+    let fd = cvt(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) })?;
+    // SAFETY: openat returned a new fd that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The entry names of `dir`, without `.` and `..`. Single path components: `readdir`
+/// never returns `/` or NUL in a name.
+fn entries(dir: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
+    // fdopendir takes ownership of the fd it is given, so give it a duplicate.
+    // SAFETY: `dir` is open; F_DUPFD_CLOEXEC returns a new fd or -1.
+    let dup = cvt(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+    // SAFETY: `dup` is an open directory fd that nothing else uses; on success the DIR owns it.
+    let dirp = unsafe { libc::fdopendir(dup) };
+    if dirp.is_null() {
+        let e = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so `dup` is still ours to close.
+        unsafe { libc::close(dup) };
+        return Err(e);
+    }
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from a successful fdopendir and is closed only here.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let dirp = Dir(dirp);
+    // The duplicate shares the original's offset.
+    // SAFETY: `dirp.0` is a valid, open DIR.
+    unsafe { libc::rewinddir(dirp.0) };
+    let mut names = Vec::new();
+    loop {
+        // readdir signals errors only through errno.
+        // SAFETY: __errno_location returns this thread's errno, always valid to write.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: `dirp.0` is a valid, open DIR used by this thread only.
+        let ent = unsafe { libc::readdir(dirp.0) };
+        if ent.is_null() {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(0) { Ok(names) } else { Err(e) };
+        }
+        // SAFETY: `ent` points to a dirent valid until the next readdir; d_name is
+        // NUL-terminated. It is copied out at once.
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if name != c"." && name != c".." {
+            names.push(name.to_owned());
+        }
+    }
+}
+
+/// The target of the symlink `name` in `dir`, as bytes (never resolved).
+fn read_link_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<CString> {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: `dir` is open, `name` NUL-terminated and `buf` writable for `buf.len()` bytes.
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = n as usize;
+    if n >= buf.len() {
+        return Err(io::Error::other("symlink target too long"));
+    }
+    buf.truncate(n);
+    CString::new(buf).map_err(|_| io::Error::other("symlink target contains NUL"))
+}
+
+fn times(st: &libc::stat) -> [libc::timespec; 2] {
+    [
+        libc::timespec { tv_sec: st.st_atime, tv_nsec: st.st_atime_nsec as _ },
+        libc::timespec { tv_sec: st.st_mtime, tv_nsec: st.st_mtime_nsec as _ },
+    ]
+}
+
+fn file_type(st: &libc::stat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
+}
+
+struct Copier {
+    /// Keep uid/gid (only possible as root).
+    chown: bool,
+}
+
+impl Copier {
+    /// Owner, then mode (chown clears set-id bits), then times, of the open `fd`.
+    fn apply(&self, fd: BorrowedFd<'_>, st: &libc::stat) -> io::Result<()> {
+        if self.chown {
+            // SAFETY: `fd` is open for the duration of the call.
+            cvt(unsafe { libc::fchown(fd.as_raw_fd(), st.st_uid, st.st_gid) })?;
+        }
+        // SAFETY: as above.
+        cvt(unsafe { libc::fchmod(fd.as_raw_fd(), st.st_mode & 0o7777) })?;
+        let t = times(st);
+        // SAFETY: `fd` is open and `t` is two valid timespecs.
+        cvt(unsafe { libc::futimens(fd.as_raw_fd(), t.as_ptr()) })?;
+        Ok(())
+    }
+
+    /// Copy the entries of `src` into the empty `dst`. `rel` names `src` in messages only.
+    fn copy_dir(&self, src: BorrowedFd<'_>, dst: BorrowedFd<'_>, rel: &Path, depth: usize) -> io::Result<()> {
+        for name in entries(src).map_err(|e| context(&format!("reading {}", rel.display()), e))? {
+            let path = rel.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+            self.copy_entry(src, dst, &name, &path, depth).map_err(|e| context(&path.display().to_string(), e))?;
+        }
+        Ok(())
+    }
+
+    fn copy_entry(
+        &self,
+        src: BorrowedFd<'_>,
+        dst: BorrowedFd<'_>,
+        name: &CStr,
+        path: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
+        let st = lstat_at(src, name)?;
+        match file_type(&st) {
+            libc::S_IFDIR => {
+                if depth >= MAX_DEPTH {
+                    return Err(io::Error::other(format!("directories nested more than {MAX_DEPTH} deep")));
+                }
+                let s = open_at(src, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+                // What was opened, which O_NOFOLLOW | O_DIRECTORY made a real directory.
+                let st = fstat(s.as_fd())?;
+                // SAFETY: `dst` is open and `name` NUL-terminated for the call. Fails on an
+                // existing name.
+                cvt(unsafe { libc::mkdirat(dst.as_raw_fd(), name.as_ptr(), 0o700) })?;
+                let d = open_at(dst, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+                self.copy_dir(s.as_fd(), d.as_fd(), path, depth + 1)?;
+                // Last: the mode may forbid writing, and the copy changed the mtime.
+                self.apply(d.as_fd(), &st)
+            }
+            libc::S_IFREG => {
+                // O_NONBLOCK: never hang on a FIFO swapped in since the stat.
+                let s = open_at(src, name, libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK, 0)?;
+                let st = fstat(s.as_fd())?;
+                if file_type(&st) != libc::S_IFREG {
+                    return Err(io::Error::other("changed type during the copy"));
+                }
+                let d = open_at(dst, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+                let mut from = File::from(s);
+                let mut to = File::from(d);
+                io::copy(&mut from, &mut to)?;
+                self.apply(to.as_fd(), &st)
+            }
+            libc::S_IFLNK => {
+                let target = read_link_at(src, name)?;
+                // SAFETY: `target` and `name` are NUL-terminated and `dst` is open for the
+                // call. Fails on an existing name; the target is stored, not followed.
+                cvt(unsafe { libc::symlinkat(target.as_ptr(), dst.as_raw_fd(), name.as_ptr()) })?;
+                if self.chown {
+                    // SAFETY: as above; AT_SYMLINK_NOFOLLOW changes the link itself.
+                    cvt(unsafe {
+                        libc::fchownat(dst.as_raw_fd(), name.as_ptr(), st.st_uid, st.st_gid, libc::AT_SYMLINK_NOFOLLOW)
+                    })?;
+                }
+                let t = times(&st);
+                // SAFETY: as above, with two valid timespecs.
+                cvt(unsafe { libc::utimensat(dst.as_raw_fd(), name.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) })?;
+                Ok(())
+            }
+            _ => {
+                tracing::warn!("copy-up: skipping {}: not a file, directory or symlink", path.display());
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// A rootfs and an empty `_data` inside a volume dir.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        rootfs: PathBuf,
+        data: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("merged");
+        let data = dir.path().join("vol/_data");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        Fixture { rootfs, data, _dir: dir }
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let f = File::open(path).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    fn mtime(path: &Path) -> i64 {
+        fs::symlink_metadata(path).unwrap().mtime()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn leftovers(f: &Fixture) -> bool {
+        f.data.parent().unwrap().join(TEMP_NAME).exists()
+    }
+
+    #[test]
+    fn copies_files_dirs_symlinks_modes_and_times() {
+        let f = fixture();
+        let src = f.rootfs.join("srv/data");
+        fs::create_dir_all(src.join("sub/deeper")).unwrap();
+        fs::write(src.join("file"), b"hello").unwrap();
+        fs::set_permissions(src.join("file"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(src.join("sub/script"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(src.join("sub/script"), fs::Permissions::from_mode(0o4755)).unwrap();
+        symlink("/etc/passwd", src.join("abs")).unwrap();
+        // A FIFO is skipped.
+        let fifo = CString::new(src.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        symlink("../file", src.join("sub/rel")).unwrap();
+        set_mtime(&src.join("file"), 1_000_000);
+        set_mtime(&src.join("sub/deeper"), 2_000_000);
+        fs::set_permissions(src.join("sub/deeper"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        set_mtime(&src, 3_000_000);
+
+        assert_eq!(copy_up(&f.rootfs, "/srv/data", &f.data).unwrap(), Outcome::Copied);
+        let d = &f.data;
+        assert_eq!(fs::read(d.join("file")).unwrap(), b"hello");
+        assert_eq!(mode(&d.join("file")), 0o640);
+        assert_eq!(mtime(&d.join("file")), 1_000_000);
+        assert_eq!(mode(&d.join("sub/script")), 0o4755);
+        assert_eq!(fs::read_link(d.join("abs")).unwrap(), Path::new("/etc/passwd"));
+        assert_eq!(fs::read_link(d.join("sub/rel")).unwrap(), Path::new("../file"));
+        assert_eq!(mode(&d.join("sub/deeper")), 0o555);
+        assert_eq!(mtime(&d.join("sub/deeper")), 2_000_000);
+        assert!(!d.join("fifo").exists());
+        // `_data` itself takes the image directory's mode and times.
+        assert_eq!(mode(d), 0o750);
+        assert_eq!(mtime(d), 3_000_000);
+        let (s, c) = (fs::metadata(src.join("file")).unwrap(), fs::metadata(d.join("file")).unwrap());
+        if is_root() {
+            assert_eq!((c.uid(), c.gid()), (s.uid(), s.gid()));
+        } else {
+            // SAFETY: geteuid has no preconditions.
+            assert_eq!(c.uid(), unsafe { libc::geteuid() });
+        }
+        assert!(!leftovers(&f));
+        // Test cleanup must be able to delete it.
+        fs::set_permissions(d.join("sub/deeper"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(src.join("sub/deeper"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn symlinks_resolve_inside_the_rootfs() {
+        let f = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), b"host").unwrap();
+        // An absolute and a relative escape: both resolve inside the rootfs, where nothing
+        // is, and the host directory is never read.
+        symlink(outside.path(), f.rootfs.join("abs")).unwrap();
+        symlink("../../../../../../../..", f.rootfs.join("rel")).unwrap();
+        assert_eq!(copy_up(&f.rootfs, "/abs", &f.data).unwrap(), Outcome::NoSource);
+        let rel = format!("/rel{}", outside.path().display());
+        assert_eq!(copy_up(&f.rootfs, &rel, &f.data).unwrap(), Outcome::NoSource);
+        assert_eq!(fs::read_dir(&f.data).unwrap().count(), 0);
+
+        // A symlink inside the rootfs is followed within it, as the container would.
+        fs::create_dir_all(f.rootfs.join("real")).unwrap();
+        fs::write(f.rootfs.join("real/x"), b"in").unwrap();
+        symlink("/real", f.rootfs.join("link")).unwrap();
+        // A symlink in the tree pointing out is copied as a symlink, not followed.
+        symlink(outside.path().join("secret"), f.rootfs.join("real/escape")).unwrap();
+        assert_eq!(copy_up(&f.rootfs, "/link", &f.data).unwrap(), Outcome::Copied);
+        assert_eq!(fs::read(f.data.join("x")).unwrap(), b"in");
+        assert!(fs::symlink_metadata(f.data.join("escape")).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn missing_or_non_directory_sources_copy_nothing() {
+        let f = fixture();
+        fs::write(f.rootfs.join("file"), b"x").unwrap();
+        assert_eq!(copy_up(&f.rootfs, "/nope", &f.data).unwrap(), Outcome::NoSource);
+        assert_eq!(copy_up(&f.rootfs, "/file", &f.data).unwrap(), Outcome::NotADirectory);
+        assert_eq!(copy_up(&f.rootfs, "/file/sub", &f.data).unwrap(), Outcome::NotADirectory);
+        assert!(!leftovers(&f));
+    }
+
+    #[test]
+    fn a_non_empty_data_dir_is_left_alone() {
+        let f = fixture();
+        fs::create_dir_all(f.rootfs.join("d")).unwrap();
+        fs::write(f.rootfs.join("d/image"), b"image").unwrap();
+        fs::write(f.data.join("mine"), b"user").unwrap();
+        assert_eq!(copy_up(&f.rootfs, "/d", &f.data).unwrap(), Outcome::NotEmpty);
+        assert!(!f.data.join("image").exists());
+        assert_eq!(fs::read(f.data.join("mine")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn an_error_leaves_nothing_behind() {
+        let f = fixture();
+        let mut deep = f.rootfs.join("d");
+        for _ in 0..=MAX_DEPTH {
+            deep.push("n");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(f.rootfs.join("d/file"), b"x").unwrap();
+        // A leftover from a crash is cleared first.
+        fs::create_dir_all(f.data.parent().unwrap().join(TEMP_NAME).join("junk")).unwrap();
+        let e = copy_up(&f.rootfs, "/d", &f.data).unwrap_err();
+        assert!(e.to_string().contains("nested more than"), "{e}");
+        assert_eq!(fs::read_dir(&f.data).unwrap().count(), 0);
+        assert!(!leftovers(&f));
+    }
+
+    #[test]
+    fn populate_runs_once_per_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VolumeStore::open(dir.path()).unwrap();
+        let rootfs = dir.path().join("merged");
+        fs::create_dir_all(rootfs.join("data")).unwrap();
+        fs::write(rootfs.join("data/a"), b"1").unwrap();
+        store.create(Some("vol"), false).unwrap();
+
+        populate(&store, "vol", &rootfs, "/data").unwrap();
+        assert!(store.get("vol").unwrap().populated);
+        assert_eq!(fs::read(store.data_path("vol").join("a")).unwrap(), b"1");
+
+        // Not again, even once the volume is emptied.
+        fs::remove_file(store.data_path("vol").join("a")).unwrap();
+        populate(&store, "vol", &rootfs, "/data").unwrap();
+        assert_eq!(fs::read_dir(store.data_path("vol")).unwrap().count(), 0);
+
+        // A volume the user filled is only marked.
+        store.create(Some("filled"), false).unwrap();
+        fs::write(store.data_path("filled").join("mine"), b"x").unwrap();
+        populate(&store, "filled", &rootfs, "/data").unwrap();
+        assert!(store.get("filled").unwrap().populated);
+        assert!(!store.data_path("filled").join("a").exists());
+
+        // A failed copy leaves it unpopulated, for the next start to retry.
+        store.create(Some("bad"), false).unwrap();
+        let mut deep = rootfs.join("deep");
+        for _ in 0..=MAX_DEPTH {
+            deep.push("n");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let e = populate(&store, "bad", &rootfs, "/deep").unwrap_err();
+        assert!(e.message.starts_with("copying /deep from the image into volume bad: "), "{}", e.message);
+        assert!(!store.get("bad").unwrap().populated);
+        assert_eq!(populate(&store, "nosuch", &rootfs, "/data").unwrap_err().code, tug_api::ErrorCode::NotFound);
+    }
+}

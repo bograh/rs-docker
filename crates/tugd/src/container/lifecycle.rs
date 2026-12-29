@@ -7,7 +7,7 @@
 //! policy. Scheduled restarts take it after their delay, never across it. `kill` takes it
 //! only to cancel a pending restart. See `restart` for the generation that keeps a stale
 //! restart from starting anything.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufReader, Read, Write};
 use std::net::Ipv4Addr;
@@ -27,13 +27,15 @@ use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimClient, StartR
 use tug_runtime::spec;
 use tug_runtime::{BindMount, Cleanup, ProcessSpec, RuntimeError, RuntimeSpec, SetupError, overlay};
 
+use super::config::is_volume;
 use super::config::now_ns;
 use super::restart::{self, Exit};
-use super::{Container, event_attrs, remove_container};
+use super::{Container, auto_remove, event_attrs};
 use crate::api::blocking;
 use crate::daemon::{AppState, Daemon};
 use crate::error::runtime_error;
 use crate::network::PreparedNetwork;
+use crate::volumes::copyup;
 
 /// Bound on each blocking shim request (connect aside); a timed-out client is discarded.
 const SHIM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -159,6 +161,15 @@ async fn launch(d: &AppState, c: &Arc<Container>, reset: bool) -> (u64, Result<(
     match started {
         Ok((generation, Ok(()))) => {
             spawn_monitor(d.clone(), c.clone(), generation);
+            for m in c.config.mounts.iter().filter(|m| is_volume(m)) {
+                let attrs = BTreeMap::from([
+                    ("driver".to_string(), "local".to_string()),
+                    ("container".to_string(), c.id().to_string()),
+                    ("destination".to_string(), m.destination.clone()),
+                    ("read/write".to_string(), (!m.readonly).to_string()),
+                ]);
+                d.events.emit(EventType::Volume, "mount", &m.source, attrs);
+            }
             d.events.emit(EventType::Container, "start", c.id(), event_attrs(c));
             (generation, Ok(()))
         }
@@ -330,6 +341,19 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
     overlay::mount_overlay(&lowers, &upper, &work, &merged).map_err(|e| runtime_error(&e))?;
     undo.overlay = Some(merged.clone());
 
+    // 1b. Volumes: what each mounts, copying the image's content into new ones.
+    let mut volume_mounts = Vec::new();
+    for m in &c.config.mounts {
+        let source = if is_volume(m) {
+            let data = volume_data(d, &m.source)?;
+            copyup::populate(&d.volumes, &m.source, &merged, &m.destination)?;
+            data
+        } else {
+            PathBuf::from(&m.source)
+        };
+        volume_mounts.push(BindMount { source, destination: m.destination.clone(), readonly: m.readonly });
+    }
+
     // 2. Cgroup (a leftover one from a crash is killed and removed first).
     let cg_path = cgroup_path(d, c);
     if fs::symlink_metadata(&cg_path).is_ok() {
@@ -344,11 +368,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
 
     // 4. hostname/hosts/resolv.conf in the state dir, never in merged/.
     let mut mounts = write_files(&c.dir, &c.config.hostname, &net)?;
-    mounts.extend(c.config.mounts.iter().map(|m| BindMount {
-        source: PathBuf::from(&m.source),
-        destination: m.destination.clone(),
-        readonly: m.readonly,
-    }));
+    mounts.extend(volume_mounts);
 
     // 5. The spec.
     let spec = RuntimeSpec {
@@ -373,6 +393,21 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
     };
     spec.validate().map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok((spec, net.ip))
+}
+
+/// The directory to mount for volume `name`; an error if it was removed behind tug's back.
+fn volume_data(d: &Daemon, name: &str) -> Result<PathBuf, ApiError> {
+    let missing = || ApiError::not_found(format!("volume {name} is missing"));
+    match d.volumes.get(name) {
+        Ok(_) => {}
+        Err(e) if e.code == ErrorCode::NotFound => return Err(missing()),
+        Err(e) => return Err(e),
+    }
+    let data = d.volumes.data_path(name);
+    if !data.is_dir() {
+        return Err(missing());
+    }
+    Ok(data)
 }
 
 fn read_or_empty(path: &str) -> Result<String, ApiError> {
@@ -446,11 +481,7 @@ pub(crate) fn spawn_monitor(d: AppState, c: Arc<Container>, generation: u64) {
         let outcome = watch_shim(&c.dir).await;
         record_exit(&d, &c, outcome).await;
         if c.config.auto_remove {
-            if let Err(e) = remove_container(&d, &c, false).await
-                && e.code != ErrorCode::NotFound
-            {
-                tracing::warn!("{}: auto-remove: {e}", c.short_id());
-            }
+            auto_remove(&d, &c).await;
             return;
         }
         if restart::policy(&c).name == RestartPolicyName::No {
@@ -878,12 +909,8 @@ pub async fn recover(d: &AppState) {
 
     for c in d.containers.list() {
         let ended = matches!(c.state().state.status, ContainerStatus::Exited | ContainerStatus::Dead);
-        if c.config.auto_remove
-            && ended
-            && !running.contains(c.id())
-            && let Err(e) = remove_container(d, &c, false).await
-        {
-            tracing::warn!("{}: auto-remove: {e}", c.short_id());
+        if c.config.auto_remove && ended && !running.contains(c.id()) {
+            auto_remove(d, &c).await;
         }
     }
 

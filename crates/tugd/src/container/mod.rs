@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde::Serialize;
 use tokio::sync::watch;
-use tug_api::ApiError;
 use tug_api::container::{ContainerInspect, ContainerStatus, ContainerSummary, EventType};
+use tug_api::{ApiError, ErrorCode};
 use tug_runtime::cgroup::Cgroup;
 use tug_runtime::overlay;
 
@@ -464,6 +464,33 @@ pub async fn remove_container(d: &AppState, c: &Arc<Container>, force: bool) -> 
     c.notify_exit();
     d.events.emit(EventType::Container, "destroy", c.id(), event_attrs(c));
     Ok(())
+}
+
+/// After `c` was removed (`rm -v`, `--rm`): remove the anonymous volumes it was created
+/// with, unless another container uses one. Named volumes always stay. Failures are only
+/// logged: the container is gone either way.
+pub async fn remove_anonymous_volumes(d: &AppState, c: &Container) {
+    for name in c.config.anonymous_volumes() {
+        match crate::volumes::remove_volume(d, name).await {
+            Ok(()) => {}
+            // In use by another container, or already removed.
+            Err(e) if matches!(e.code, ErrorCode::Conflict | ErrorCode::NotFound) => {
+                tracing::debug!("{}: keeping volume {name}: {e}", c.short_id());
+            }
+            Err(e) => tracing::warn!("{}: removing volume {name}: {e}", c.short_id()),
+        }
+    }
+}
+
+/// Auto-remove (`--rm`) of a container whose run ended: the container and its anonymous
+/// volumes.
+pub(crate) async fn auto_remove(d: &AppState, c: &Arc<Container>) {
+    match remove_container(d, c, false).await {
+        Ok(()) => remove_anonymous_volumes(d, c).await,
+        // Removed by someone else meanwhile.
+        Err(e) if e.code == ErrorCode::NotFound => {}
+        Err(e) => tracing::warn!("{}: auto-remove: {e}", c.short_id()),
+    }
 }
 
 /// The filesystem side of `remove_container`. Nothing is deleted if the rootfs stays

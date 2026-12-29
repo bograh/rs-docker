@@ -2,7 +2,7 @@
 //! semantics), and the persisted `config.json` / `state.json` records.
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,19 @@ pub struct StoredConfig {
 }
 
 impl StoredConfig {
+    /// Names of the anonymous volumes this container was created with (`-v /path`): the
+    /// ones `rm -v` and `--rm` remove. The stored mounts are the request's, in order, with
+    /// the generated names filled in.
+    pub fn anonymous_volumes(&self) -> Vec<&str> {
+        self.request
+            .mounts
+            .iter()
+            .zip(&self.mounts)
+            .filter(|(asked, stored)| asked.source.is_empty() && !stored.source.is_empty() && is_volume(stored))
+            .map(|(_, stored)| stored.source.as_str())
+            .collect()
+    }
+
     /// The limits the shim applies to the log.
     pub fn log_limits(&self) -> LogLimits {
         self.log.map(|l| LogLimits { max_size: l.max_size, max_files: l.max_files }).unwrap_or_default()
@@ -154,8 +167,14 @@ pub fn merge(
         NetworkSetting::None | NetworkSetting::Bridge => non_empty(&req.hostname).unwrap_or(short(id)).to_string(),
     };
 
+    let mut destinations = HashSet::new();
     for m in &req.mounts {
         validate_mount(m)?;
+        // `/data`, `/data/` and `//data` are one mount point.
+        let destination: PathBuf = Path::new(&m.destination).components().collect();
+        if !destinations.insert(destination) {
+            return Err(ApiError::invalid(format!("duplicate mount point: {}", m.destination)));
+        }
     }
 
     if let Some(mem) = req.memory
@@ -274,16 +293,23 @@ fn validate_ports(ports: &[PortMapping], network: NetworkSetting) -> Result<(), 
     Ok(())
 }
 
+/// Whether the mount is of a volume (by name; empty for an anonymous one still to be
+/// created) rather than a bind mount of a host path.
+pub fn is_volume(m: &MountSpec) -> bool {
+    !m.source.starts_with('/')
+}
+
 fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
-    let source = Path::new(&m.source);
-    if !source.is_absolute() {
+    if !is_volume(m) {
+        if !Path::new(&m.source).exists() {
+            return Err(ApiError::invalid(format!("bind mount source {:?} does not exist", m.source)));
+        }
+    } else if !m.source.is_empty() && !crate::volumes::is_valid_name(&m.source) {
         return Err(ApiError::invalid(format!(
-            "invalid volume source {:?}: named volumes are not supported (use an absolute host path)",
+            "invalid volume name {:?}: only [a-zA-Z0-9][a-zA-Z0-9_.-]+ is allowed (a bind mount needs an absolute \
+             host path)",
             m.source
         )));
-    }
-    if !source.exists() {
-        return Err(ApiError::invalid(format!("bind mount source {:?} does not exist", m.source)));
     }
     if !m.destination.starts_with('/') {
         return Err(ApiError::invalid(format!(
@@ -427,17 +453,32 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Invalid);
     }
 
+    fn mount(source: &str, destination: &str) -> MountSpec {
+        MountSpec { source: source.into(), destination: destination.into(), readonly: false }
+    }
+
     #[test]
-    fn relative_volume_source_is_invalid() {
+    fn volume_and_bind_sources() {
         let image_cfg = cfg(ContainerConfig { cmd: Some(strs(&["sh"])), ..Default::default() });
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().display().to_string();
 
+        // Named and anonymous volumes are kept as asked; the caller resolves them.
         let mut r = req();
-        r.mounts = vec![MountSpec { source: "data".into(), destination: "/data".into(), readonly: false }];
-        let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Invalid);
-        assert!(e.message.contains("named volumes are not supported"), "{}", e.message);
+        r.mounts = vec![mount("data", "/data"), mount("", "/anon"), mount(&src, "/bind")];
+        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
+        assert_eq!(c.mounts, r.mounts);
+        assert!(c.anonymous_volumes().is_empty(), "not resolved yet");
+        let mut resolved = c.clone();
+        resolved.mounts[1].source = "f".repeat(64);
+        assert_eq!(resolved.anonymous_volumes(), [&*"f".repeat(64)]);
+
+        for bad in ["a/b", "x", "_x", "a b", "./data", "~/data"] {
+            r.mounts = vec![mount(bad, "/data")];
+            let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Invalid, "{bad:?}");
+            assert!(e.message.starts_with("invalid volume name"), "{}", e.message);
+        }
 
         r.mounts = vec![MountSpec { source: format!("{src}/missing"), destination: "/d".into(), readonly: false }];
         assert_eq!(
@@ -454,6 +495,21 @@ mod tests {
         r.mounts = vec![MountSpec { source: src, destination: "/data".into(), readonly: true }];
         let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.mounts, r.mounts);
+    }
+
+    #[test]
+    fn duplicate_destinations_are_invalid() {
+        let image_cfg = cfg(ContainerConfig { cmd: Some(strs(&["sh"])), ..Default::default() });
+        let src = tempfile::tempdir().unwrap();
+        let src = src.path().display().to_string();
+        let mut r = req();
+        for (a, b) in [("/data", "/data"), ("/data", "/data/"), ("/data", "//data"), ("/a/b", "/a/./b")] {
+            r.mounts = vec![mount("v1", a), mount(&src, b)];
+            let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
+            assert_eq!((e.code, e.message), (ErrorCode::Invalid, format!("duplicate mount point: {b}")));
+        }
+        r.mounts = vec![mount("v1", "/data"), mount("", "/data/sub")];
+        merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
     }
 
     #[test]

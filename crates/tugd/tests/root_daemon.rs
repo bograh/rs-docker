@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 
 use support::{Daemon, is_mounted, req, run_capture};
 use tug_api::ErrorCode;
-use tug_api::container::{ContainerCreate, ContainerStatus, LogOptions, RestartPolicy, RestartPolicyName, StatsSample};
+use tug_api::container::{
+    ContainerCreate, ContainerStatus, LogOptions, MountSpec, RestartPolicy, RestartPolicyName, StatsSample,
+};
 use tug_api::stream::{Frame, FrameDecoder};
+use tug_api::volume::Volume;
 use tug_client::client::{ClientError, image_path};
 
 #[tokio::test(flavor = "current_thread")]
@@ -433,4 +436,79 @@ async fn rm_force_during_restarting() {
     assert!(gone, "container {id} still exists");
     assert!(!d.container_dir(&id).exists());
     assert!(!std::path::Path::new(support::CGROUP_PARENT).join(&id).exists(), "cgroup dir should be gone");
+}
+
+/// `req` with volume mounts (`source` empty for an anonymous one).
+fn req_volumes(cmd: &[&str], mounts: &[(&str, &str)]) -> ContainerCreate {
+    let mounts = mounts
+        .iter()
+        .map(|(source, destination)| MountSpec {
+            source: source.to_string(),
+            destination: destination.to_string(),
+            readonly: false,
+        })
+        .collect();
+    ContainerCreate { mounts, ..req(cmd) }
+}
+
+async fn volume_names(d: &Daemon) -> Vec<String> {
+    let list: Vec<Volume> = d.client.get("/volumes").await.expect("volume ls");
+    list.into_iter().map(|v| v.name).collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn named_volume_outlives_its_container() {
+    let d = Daemon::start();
+    let (_, _, code) = run_capture(&d, req_volumes(&["sh", "-c", "echo kept > /data/f"], &[("vol", "/data")])).await;
+    assert_eq!(code, 0);
+    let (out, _, code) = run_capture(&d, req_volumes(&["cat", "/data/f"], &[("vol", "/data")])).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), code), ("kept\n", 0));
+    assert_eq!(volume_names(&d).await, ["vol"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_volume_gets_the_image_content() {
+    let d = Daemon::start();
+    let r = req_volumes(&["sh", "-c", "cat /etc2/passwd.d/real /etc2/group"], &[("etc", "/etc2")]);
+    let (out, _, code) = run_capture(&d, r).await;
+    assert_eq!(code, 0);
+    let want = format!("{}{}", tug_runtime::testing::PASSWD, tug_runtime::testing::GROUP);
+    assert_eq!(String::from_utf8_lossy(&out), want);
+    let v: Volume = d.client.get("/volumes/etc").await.expect("volume inspect");
+    let data = std::path::Path::new(&v.mountpoint);
+    assert_eq!(std::fs::read_link(data.join("passwd")).unwrap(), std::path::Path::new("/etc/passwd.d/real"));
+
+    // Only once: what the first container removed stays removed.
+    let r = req_volumes(&["sh", "-c", "cat /etc2/group"], &[("etc", "/etc2")]);
+    std::fs::remove_file(data.join("group")).unwrap();
+    let (_, _, code) = run_capture(&d, r).await;
+    assert_ne!(code, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_remove_deletes_the_anonymous_volume() {
+    let d = Daemon::start();
+    let mut r = req_volumes(&["id"], &[("", "/scratch"), ("named", "/named")]);
+    r.auto_remove = true;
+    let id = d.create(&r).await;
+    assert_eq!(volume_names(&d).await.len(), 2);
+    d.start_container(&id).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while volume_names(&d).await.len() != 1 {
+        assert!(Instant::now() < deadline, "the anonymous volume was not removed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(volume_names(&d).await, ["named"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn volume_rm_refuses_a_volume_in_use() {
+    let d = Daemon::start();
+    let id = d.create(&req_volumes(&["id"], &[("busy", "/b")])).await;
+    let err = d.client.delete::<()>("/volumes/busy").await.unwrap_err();
+    let ClientError::Api(api) = &err else { panic!("expected an API error, got {err:?}") };
+    assert_eq!(api.code, ErrorCode::Conflict);
+    assert_eq!(api.message, format!("volume busy is in use by container {}", &id[..12]));
+    d.client.delete::<()>(&format!("/containers/{id}")).await.expect("rm");
+    d.client.delete::<()>("/volumes/busy").await.expect("volume rm");
 }
