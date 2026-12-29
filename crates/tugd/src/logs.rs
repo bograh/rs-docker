@@ -80,13 +80,17 @@ pub enum Chunk {
     Lost(u64),
 }
 
-/// The record telling a reader about a [`Chunk::Lost`], on stderr. `mid_line` starts it on a
-/// line of its own; a `tty` reader's terminal is raw, so its lines end in `\r\n`.
-pub fn lost_notice(bytes: u64, mid_line: bool, tty: bool) -> Record {
+/// A message of tug's own among a container's output: one line on stderr. A `tty` reader's
+/// terminal is raw, so its lines end in `\r\n`.
+pub fn notice(message: &str, tty: bool) -> Record {
     let eol = if tty { "\r\n" } else { "\n" };
-    let lead = if mid_line { eol } else { "" };
-    let text = format!("{lead}tug: {bytes} bytes of output were lost: the log rotated before they were read{eol}");
+    let text = format!("tug: {message}{eol}");
     Record { stream: Stream::Stderr, ts_nanos: logfmt::now_nanos(), data: text.into_bytes() }
+}
+
+/// The [`notice`] telling a reader about a [`Chunk::Lost`].
+pub fn lost_notice(bytes: u64, tty: bool) -> Record {
+    notice(&format!("{bytes} bytes of output were lost: the log rotated before they were read"), tty)
 }
 
 fn warn_lost(path: &Path, bytes: u64) {
@@ -105,6 +109,9 @@ pub struct SnapshotReader {
     buf: Vec<u8>,
     /// The offset just after the last complete record returned.
     end: u64,
+    /// The end of the last segment opened. `end` can fall short of it (a torn or corrupt
+    /// tail), which is not a loss.
+    covered: u64,
     /// Bytes rotated away under the reader and not yet taken.
     lost: u64,
     /// `container.log`.
@@ -117,8 +124,15 @@ impl SnapshotReader {
     pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
         let parts = segments::parts(log_dir(path))?;
         let end = parts.last().map_or(offset, |last| offset.min(last.end()));
-        let mut reader =
-            Self { file: None, rest: parts.into_iter(), buf: Vec::new(), end, lost: 0, path: path.to_path_buf() };
+        let mut reader = Self {
+            file: None,
+            rest: parts.into_iter(),
+            buf: Vec::new(),
+            end,
+            covered: end,
+            lost: 0,
+            path: path.to_path_buf(),
+        };
         reader.advance()?;
         // What was rotated away before the log was opened is not this reader's loss.
         reader.lost = 0;
@@ -137,10 +151,8 @@ impl SnapshotReader {
             let (start, len) = (part.start, part.len);
             let skip = self.end.saturating_sub(start);
             if let Some(file) = part.open(skip)? {
-                if start > self.end {
-                    warn_lost(&self.path, start - self.end);
-                    self.lost += start - self.end;
-                }
+                self.lost += start.saturating_sub(self.end.max(self.covered));
+                self.covered = start + len;
                 self.end = start + skip;
                 self.file = Some(file.take(len - skip));
                 break;
@@ -151,7 +163,11 @@ impl SnapshotReader {
 
     /// Bytes rotated away between the records returned so far and the next ones.
     pub fn take_lost(&mut self) -> u64 {
-        std::mem::take(&mut self.lost)
+        let lost = std::mem::take(&mut self.lost);
+        if lost > 0 {
+            warn_lost(&self.path, lost);
+        }
+        lost
     }
 
     /// The next complete records (none if [`Self::take_lost`] has something to report
@@ -428,7 +444,6 @@ impl LogFollower {
                 return Ok(false);
             }
             if start > self.offset {
-                warn_lost(&self.path, start - self.offset);
                 self.lost += start - self.offset;
                 self.offset = start;
             }
@@ -484,6 +499,7 @@ impl LogFollower {
     fn poll(&mut self) -> io::Result<Option<Chunk>> {
         let records = self.read_new()?;
         if self.lost > 0 {
+            warn_lost(&self.path, self.lost);
             return Ok(Some(Chunk::Lost(std::mem::take(&mut self.lost))));
         }
         Ok((!records.is_empty()).then_some(Chunk::Records(records)))
@@ -906,6 +922,25 @@ mod tests {
         let want = [read_records(&first).0, read_records(&rest).0].concat();
         let end = (torn.len() + rest.len()) as u64;
         assert_eq!(snapshot(&path, 0), (want.clone(), end));
+        // Torn bytes are not bytes rotated away, for either reader.
+        let mut reader = SnapshotReader::open(&path, 0).unwrap();
+        while reader.next_batch().unwrap().is_some() {
+            assert_eq!(reader.take_lost(), 0);
+        }
+        let mut follower = LogFollower {
+            path: path.clone(),
+            file: None,
+            offset: 0,
+            lost: 0,
+            buf: Vec::new(),
+            inotify: None,
+            exit_closed: false,
+        };
+        let mut got = Vec::new();
+        while let Some(chunk) = follower.poll().unwrap() {
+            got.extend(records_of(chunk));
+        }
+        assert_eq!(got, want);
         assert_eq!(read_tail(&path, 100, |_| true).unwrap(), (want, end));
     }
 
@@ -1100,12 +1135,32 @@ mod tests {
         assert_eq!(reader.next_batch().unwrap(), Some(records[6..].to_vec()));
     }
 
+    #[tokio::test]
+    async fn positioning_on_a_pruned_log_is_not_a_loss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("container.log");
+        let log = numbered(0..6);
+        let oldest = boundaries(&log)[2];
+        write_segments(dir, oldest, &log[oldest..], &[boundaries(&log)[4] - oldest]);
+
+        // `logs -f`: opened at the start, then moved to the snapshot's end.
+        let (_, end) = snapshot(&path, 0);
+        let mut follower = LogFollower::open(dir, &path, 0).unwrap();
+        follower.seek_to(end).unwrap();
+        assert_eq!(follower.poll().unwrap(), None);
+
+        // `--tail` and attach stay where they open: there the gap is real.
+        let mut follower = LogFollower::open(dir, &path, 0).unwrap();
+        assert_eq!(follower.poll().unwrap(), Some(Chunk::Lost(oldest as u64)));
+    }
+
     #[test]
     fn lost_notice_text_and_line_endings() {
         let text = |r: Record| String::from_utf8(r.data).unwrap();
         let want = "tug: 7 bytes of output were lost: the log rotated before they were read";
-        assert_eq!(text(lost_notice(7, false, false)), format!("{want}\n"));
-        assert_eq!(text(lost_notice(7, true, true)), format!("\r\n{want}\r\n"));
-        assert_eq!(lost_notice(7, false, false).stream, Stream::Stderr);
+        assert_eq!(text(lost_notice(7, false)), format!("{want}\n"));
+        assert_eq!(text(lost_notice(7, true)), format!("{want}\r\n"));
+        assert_eq!(lost_notice(7, false).stream, Stream::Stderr);
     }
 }

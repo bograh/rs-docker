@@ -94,14 +94,26 @@ impl LogEncoder {
     /// Say that output is missing here. Sent even with stderr filtered out: losing data
     /// matters more than the filter.
     fn encode_lost(&mut self, bytes: u64) -> Vec<u8> {
-        let notice = logs::lost_notice(bytes, self.mid_line, self.tty);
-        self.mid_line = false;
-        let mut data = notice.data.clone();
+        let out = self.encode_notice(&logs::lost_notice(bytes, self.tty));
         // What follows the gap starts afresh.
         if let Some(stamper) = self.stamper.as_mut() {
-            data.clear();
-            LineStamper::new().stamp(&notice, &mut data);
             *stamper = LineStamper::new();
+        }
+        out
+    }
+
+    /// Frame a [`logs::notice`] on a line of its own.
+    fn encode_notice(&mut self, notice: &Record) -> Vec<u8> {
+        // Ending the unfinished line is not a line of output, so it gets no timestamp.
+        let mut data = match (self.mid_line, self.tty) {
+            (false, _) => Vec::new(),
+            (true, false) => b"\n".to_vec(),
+            (true, true) => b"\r\n".to_vec(),
+        };
+        self.mid_line = false;
+        match self.stamper {
+            Some(_) => LineStamper::new().stamp(notice, &mut data),
+            None => data.extend_from_slice(&notice.data),
         }
         let mut out = Vec::new();
         encode_frame(STDERR, &data, &mut out);
@@ -536,10 +548,19 @@ async fn run_attach<I>(
     let output = async {
         let mut enc = LogEncoder::new(LogOptions::default());
         enc.tty = c.config.tty;
-        while let Some(chunk) = follower.next_chunk(&mut exited, || !c.is_running()).await? {
-            let out = match chunk {
-                Chunk::Records(records) => enc.encode(&records),
-                Chunk::Lost(n) => enc.encode_lost(n),
+        loop {
+            let out = match follower.next_chunk(&mut exited, || !c.is_running()).await {
+                Ok(Some(Chunk::Records(records))) => enc.encode(&records),
+                Ok(Some(Chunk::Lost(n))) => enc.encode_lost(n),
+                Ok(None) => break,
+                // Say so: a client takes a close without an exit frame for the end of the
+                // output and goes on to ask for the exit code.
+                Err(e) => {
+                    tracing::warn!("{}: following log: {e}", c.short_id());
+                    let message = format!("reading the container's output failed: {e}");
+                    w.write_all(&enc.encode_notice(&logs::notice(&message, enc.tty))).await?;
+                    return w.shutdown().await;
+                }
             };
             if !out.is_empty() {
                 w.write_all(&out).await?;
@@ -980,6 +1001,43 @@ mod tests {
         assert!(chunks.last().is_some_and(Result::is_err), "{chunks:?}");
     }
 
+    #[tokio::test]
+    async fn attach_reports_a_follower_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = running(&state, false).await;
+        let mut log = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"half", &mut log);
+        log.extend_from_slice(&[9; 20]);
+        fs::write(spec::log_path(&c.dir), &log).unwrap();
+        c.update_state(|s| s.state.status = ContainerStatus::Exited).unwrap();
+
+        let req = upgrade_request(Method::POST, "/v1/containers/web/attach?logs=true", "");
+        let (_, _, body) = upgrade_call(&state, req).await;
+        let got = frames(&body);
+        let [Frame::Stdout(out), Frame::Stderr(err)] = &got[..] else { panic!("{got:?}") };
+        assert_eq!(out, b"half");
+        let text = String::from_utf8_lossy(err);
+        assert!(text.starts_with("\ntug: reading the container's output failed: "), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn follow_of_a_pruned_log_has_no_loss_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Daemon::for_tests(dir.path());
+        let c = created(&state).await;
+        let mut log = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"kept\n", &mut log);
+        let cdir = state.config.containers_dir().join(&c.id);
+        // The first 100 bytes of the log were pruned.
+        fs::write(spec::log_path(&cdir).with_file_name(tug_runtime::logseg::segment_name(100)), &log).unwrap();
+        fs::write(spec::log_path(&cdir), b"").unwrap();
+
+        let (status, body) = call(state.clone(), Method::GET, "/v1/containers/web/logs?follow=true", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(frames(&body), vec![Frame::Stdout(b"kept\n".to_vec())]);
+    }
+
     #[test]
     fn lost_notice_passes_filters_and_takes_its_own_line() {
         let opts = LogOptions { stderr: false, timestamps: true, ..LogOptions::default() };
@@ -988,7 +1046,10 @@ mod tests {
         let got = frames(&enc.encode_lost(5));
         let [Frame::Stderr(data)] = &got[..] else { panic!("{got:?}") };
         let text = String::from_utf8_lossy(data);
-        assert!(text.contains("Z \n") && text.contains("Z tug: 5 bytes of output were lost"), "{text:?}");
+        // A bare newline ends the unfinished line; only the notice is stamped.
+        let line = text.strip_prefix('\n').unwrap_or_else(|| panic!("{text:?}"));
+        assert!(line.contains("Z tug: 5 bytes of output were lost") && line.ends_with("read\n"), "{text:?}");
+        assert_eq!((line.matches('Z').count(), line.matches('\n').count()), (1, 1), "{text:?}");
         // The next record is stamped, though the one before the gap ended mid-line.
         let next = frames(&enc.encode(&[Record { stream: Stream::Stdout, ts_nanos: 0, data: b"x\n".to_vec() }]));
         assert_eq!(next, vec![Frame::Stdout(b"1970-01-01T00:00:00.000000000Z x\n".to_vec())]);

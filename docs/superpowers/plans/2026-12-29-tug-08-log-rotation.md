@@ -68,10 +68,10 @@ pub fn list(dir: &Path) -> io::Result<Vec<Segment>>;
 
 `tug create` and `tug run` gain `--log-opt <KEY=VALUE>`, which can be repeated. The keys are:
 
-- `max-size`, parsed with `format::parse_memory`. `0` turns rotation off.
+- `max-size`, parsed with `tug_api::size::parse_log_size` (`parse_memory`, but a size that is not zero and rounds to 0 is an error). `0` turns rotation off.
 - `max-file`, a number.
 
-Any other key fails with `unknown log option "<key>" (want max-size or max-file)`, exit code 125. `--log-opt` errors exit 125, as Docker's do, while tug's other flag errors exit 1. If only one key is given, the client sends only that one, and the daemon fills the missing field from its defaults. That needs `LogConfig`'s fields to be optional on the wire, so make the request type `LogOptions { max_size: Option<u64>, max_files: Option<u32> }` (serde default). The stored config always has both filled.
+Any other key fails with `unknown log option "<key>" (want max-size or max-file)`, exit code 125. `--log-opt` errors exit 125, as Docker's do, while tug's other flag errors exit 1 (a bad `-m`, `-p` or `-v` value) or 2 (a command-line usage error). If only one key is given, the client sends only that one, and the daemon fills the missing field from its defaults. That needs `LogConfig`'s fields to be optional on the wire, so make the request type `LogOptions { max_size: Option<u64>, max_files: Option<u32> }` (serde default). The stored config always has both filled.
 
 ## Global constraints
 
@@ -177,7 +177,7 @@ Any other key fails with `unknown log option "<key>" (want max-size or max-file)
 - The design said `--log-opt` errors exit 125 "like other bad flags". In fact `-m`, `-p` and `-v` errors exit 1. `--log-opt` keeps 125.
 
 **Open minor items:** these are in `.superpowers/sdd/progress.md` under P8. They include:
-- A fractional `max-size` such as `0.5` truncates to 0, which means no limit.
+- Fixed after the final review: a fractional `max-size` such as `0.5` truncated to 0, which means no limit.
 - One fsync per record while a rename keeps failing.
 - No directory fsync after rotation.
 - More directory scans on the runtime in the follower.
