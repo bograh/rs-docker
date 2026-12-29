@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tokio::sync::RwLock;
+use tug_api::container::LogConfig;
 use tug_image::{Digest, PullOptions, Puller, RegistryClient, Store};
 use tug_net::NetConfig;
-use tokio::sync::RwLock;
 
 use crate::container::ContainerStore;
 use crate::events::Events;
@@ -28,6 +29,8 @@ pub struct Config {
     pub auth_file: PathBuf,
     /// Bridge network settings; its `dir` is `<root>/network`.
     pub net: NetConfig,
+    /// Log limits of containers that don't set their own (`--log-max-*`).
+    pub log_defaults: LogConfig,
 }
 
 impl Config {
@@ -119,6 +122,7 @@ impl Daemon {
             shim_cgroup: root.join("cgroup/tug-shims"),
             auth_file: root.join("auth.json"),
             net: NetConfig::new(root.join("network")),
+            log_defaults: LogConfig { max_size: 10 << 20, max_files: 5 },
         };
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();

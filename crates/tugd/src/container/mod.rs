@@ -10,12 +10,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use serde::Serialize;
+use tokio::sync::watch;
 use tug_api::ApiError;
 use tug_api::container::{ContainerInspect, ContainerStatus, ContainerSummary, EventType};
 use tug_runtime::cgroup::Cgroup;
 use tug_runtime::overlay;
-use serde::Serialize;
-use tokio::sync::watch;
 
 pub use config::{StoredConfig, StoredState};
 
@@ -469,10 +469,10 @@ pub fn event_attrs(c: &Container) -> BTreeMap<String, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::HashSet;
     use tug_api::ErrorCode;
     use tug_api::container::ContainerCreate;
     use tug_image::Digest;
-    use std::collections::HashSet;
 
     pub(crate) fn stored(id: &str, name: &str) -> StoredConfig {
         let request: ContainerCreate = serde_json::from_str(r#"{"image":"x:1"}"#).unwrap();
@@ -496,6 +496,7 @@ pub(crate) mod tests {
             hostname: id.get(..12).unwrap_or(id).to_string(),
             stop_signal: None,
             auto_remove: false,
+            log: None,
             request,
         }
     }

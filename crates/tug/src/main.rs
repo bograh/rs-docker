@@ -9,7 +9,7 @@ use futures::StreamExt;
 use hyper::Method;
 use tug_api::container::{
     ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
-    MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
+    LogOptions, MountSpec, NetworkSetting, PortMapping, StatsSample, WaitResponse,
 };
 use tug_api::image::{ImageSummary, PullProgress, PullRequest};
 use tug_api::stream::{Frame, FrameDecoder};
@@ -220,6 +220,9 @@ pub struct CreateFlags {
     /// Remove the container when it exits.
     #[arg(long)]
     pub rm: bool,
+    /// Log limit: `max-size=SIZE` (`0` for none) or `max-file=N`, repeatable.
+    #[arg(long = "log-opt", value_name = "KEY=VALUE")]
+    pub log_opt: Vec<String>,
     /// Keep stdin open.
     #[arg(short = 'i', long)]
     pub interactive: bool,
@@ -232,6 +235,28 @@ pub struct CreateFlags {
 }
 
 impl CreateFlags {
+    /// The `--log-opt` flags; `None` when there are none.
+    fn log_options(&self) -> Result<Option<LogOptions>, String> {
+        let mut log = LogOptions::default();
+        for opt in &self.log_opt {
+            let (key, value) =
+                opt.split_once('=').ok_or_else(|| format!("invalid log option {opt:?} (use KEY=VALUE)"))?;
+            match key {
+                "max-size" => {
+                    let size = format::parse_memory(value).map_err(|e| format!("invalid log option max-size: {e}"))?;
+                    log.max_size = Some(size);
+                }
+                "max-file" => {
+                    let files =
+                        value.parse().map_err(|_| format!("invalid log option max-file: {value:?} is not a number"))?;
+                    log.max_files = Some(files);
+                }
+                _ => return Err(format!("unknown log option {key:?} (want max-size or max-file)")),
+            }
+        }
+        Ok((!self.log_opt.is_empty()).then_some(log))
+    }
+
     pub fn to_request(&self, image: String, cmd: Vec<String>) -> Result<ContainerCreate, String> {
         let mut env = Vec::with_capacity(self.env.len());
         for e in &self.env {
@@ -279,6 +304,7 @@ impl CreateFlags {
             ports,
             hostname: self.hostname.clone(),
             auto_remove: self.rm,
+            log: self.log_options()?,
         })
     }
 }
@@ -588,12 +614,18 @@ fn line(out: &mut dyn Write, text: &str, inline: &mut bool) {
     *inline = false;
 }
 
+/// The create request, or the error message and exit code. A bad `--log-opt` exits 125.
+fn create_request(args: &CreateArgs) -> Result<ContainerCreate, (String, i32)> {
+    args.flags.log_options().map_err(|e| (e, 125))?;
+    args.flags.to_request(args.image.clone(), args.cmd.clone()).map_err(|e| (e, 1))
+}
+
 /// `create`, pulling the image once if the daemon does not have it. Errors are printed;
 /// the `Err` is the exit code.
 async fn create(client: &Client, args: &CreateArgs) -> Result<CreateResponse, i32> {
-    let req = args.flags.to_request(args.image.clone(), args.cmd.clone()).map_err(|e| {
+    let req = create_request(args).map_err(|(e, code)| {
         print_err(&e);
-        1
+        code
     })?;
     match client.post::<_, CreateResponse>("/containers", Some(&req)).await {
         Ok(r) => Ok(r),
@@ -1055,6 +1087,39 @@ mod tests {
         assert_eq!(req.user.as_deref(), Some("1000"));
         assert_eq!(req.network, Some(NetworkSetting::Host));
         assert!(request(&["tug", "create", "-m", "lots", "alpine"]).is_err());
+    }
+
+    #[test]
+    fn log_opts_build_the_request() {
+        let log = |argv: &[&str]| request(argv).unwrap().log;
+        assert_eq!(log(&["tug", "create", "alpine"]), None);
+        assert_eq!(
+            log(&["tug", "create", "--log-opt", "max-size=1m", "--log-opt", "max-file=4", "alpine"]),
+            Some(LogOptions { max_size: Some(1 << 20), max_files: Some(4) })
+        );
+        assert_eq!(
+            log(&["tug", "create", "--log-opt", "max-size=0", "alpine"]),
+            Some(LogOptions { max_size: Some(0), max_files: None })
+        );
+        assert_eq!(
+            log(&["tug", "create", "--log-opt=max-file=2", "alpine"]),
+            Some(LogOptions { max_size: None, max_files: Some(2) })
+        );
+    }
+
+    #[test]
+    fn bad_log_opts_exit_125() {
+        let cases = [
+            ("compress=true", r#"unknown log option "compress" (want max-size or max-file)"#),
+            ("max-size=lots", "invalid log option max-size: invalid size"),
+            ("max-file=few", r#"invalid log option max-file: "few" is not a number"#),
+            ("max-size", r#"invalid log option "max-size" (use KEY=VALUE)"#),
+        ];
+        for (opt, message) in cases {
+            let (e, code) = create_request(&create_args(&["tug", "create", "--log-opt", opt, "alpine"])).unwrap_err();
+            assert_eq!(code, 125, "{opt}");
+            assert!(e.starts_with(message), "{e}");
+        }
     }
 
     #[test]

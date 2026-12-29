@@ -9,6 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tug_api::container::{ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse};
 use tug_api::container::{ExecCreate, NetworkSetting, PortMapping, WaitResponse};
 use tug_api::stream::{Frame, FrameDecoder};
@@ -16,8 +18,6 @@ use tug_client::client::Client;
 use tug_image::Store;
 use tug_net::{BridgeNet, NetConfig, Netlink, Nft, Subnet};
 use tug_runtime::testing::fixture_image;
-use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Reference of the fixture image in the daemon's store.
 pub const FIXTURE: &str = "tug-test/fixture:latest";
@@ -299,6 +299,7 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         ports: Vec::new(),
         hostname: None,
         auto_remove: false,
+        log: None,
     }
 }
 

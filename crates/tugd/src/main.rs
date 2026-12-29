@@ -8,15 +8,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use tug_api::container::LogConfig;
+use tug_api::size::parse_memory;
 use tug_image::{ImageError, RegistryClient, Store};
 use tug_net::{NetConfig, Subnet};
 use tugd::container::{ContainerStore, lifecycle};
 use tugd::daemon::{Config, Daemon};
 use tugd::network::BridgeNetwork;
 use tugd::{api, sys};
-use tokio::net::UnixListener;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
 
 /// How long open connections (event streams, follows) get to finish after SIGTERM.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -51,6 +53,12 @@ struct Flags {
     /// nftables table holding tug's NAT and port rules.
     #[arg(long, env = "TUGD_NFT_TABLE", default_value = "tug")]
     nft_table: String,
+    /// Default size of a container log file before it is rotated (`0` turns rotation off).
+    #[arg(long, env = "TUGD_LOG_MAX_SIZE", default_value = "10m", value_parser = parse_memory)]
+    log_max_size: u64,
+    /// Default number of log files kept per container.
+    #[arg(long, env = "TUGD_LOG_MAX_FILES", default_value_t = 5)]
+    log_max_files: u32,
 }
 
 impl Flags {
@@ -67,6 +75,8 @@ impl Flags {
         net.bridge = self.bridge_name;
         net.subnet = subnet;
         net.nft_table = self.nft_table;
+        let log_defaults = LogConfig { max_size: self.log_max_size, max_files: self.log_max_files };
+        log_defaults.validate().map_err(|e| format!("--log-max-size/--log-max-files: {e}"))?;
         Ok(Config {
             root: self.root,
             socket: self.socket,
@@ -75,6 +85,7 @@ impl Flags {
             shim_cgroup: self.shim_cgroup,
             auth_file: self.auth_file,
             net,
+            log_defaults,
         })
     }
 }
@@ -239,5 +250,17 @@ mod tests {
 
         let e = config(&["--bridge-subnet", "172.31.250.1/24"]).unwrap_err();
         assert!(e.contains("--bridge-subnet"), "{e}");
+    }
+
+    #[test]
+    fn flags_parse_log_limits() {
+        assert_eq!(config(&[]).unwrap().log_defaults, LogConfig { max_size: 10 << 20, max_files: 5 });
+        let c = config(&["--log-max-size", "1g", "--log-max-files", "3"]).unwrap();
+        assert_eq!(c.log_defaults, LogConfig { max_size: 1 << 30, max_files: 3 });
+        assert_eq!(config(&["--log-max-size", "0"]).unwrap().log_defaults.max_size, 0);
+        for bad in [["--log-max-size", "lots"], ["--log-max-size", "1k"], ["--log-max-files", "1"]] {
+            let e = config(&bad).unwrap_err();
+            assert!(e.contains(bad[0]), "{e}");
+        }
     }
 }

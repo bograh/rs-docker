@@ -5,14 +5,17 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tug_api::ApiError;
-use tug_api::container::{ContainerCreate, ContainerState, ContainerStatus, MountSpec, NetworkSetting, PortMapping};
+use tug_api::container::{
+    ContainerCreate, ContainerState, ContainerStatus, LogConfig, MountSpec, NetworkSetting, PortMapping,
+};
 use tug_image::oci::ImageConfigFile;
 use tug_image::{Digest, Image};
+use tug_runtime::LogLimits;
 use tug_runtime::cgroup::{Limits, cpu_max};
 use tug_runtime::environ::merge_env;
 use tug_runtime::spec::DEFAULT_PATH;
-use serde::{Deserialize, Serialize};
 
 /// Smallest memory limit accepted (as Docker).
 pub const MIN_MEMORY: u64 = 6 * 1024 * 1024;
@@ -43,8 +46,18 @@ pub struct StoredConfig {
     pub hostname: String,
     pub stop_signal: Option<String>,
     pub auto_remove: bool,
-    /// The create request as received.
+    /// Absent in containers created before log rotation: they have no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogConfig>,
+    /// The create request as received, with `log` filled in.
     pub request: ContainerCreate,
+}
+
+impl StoredConfig {
+    /// The limits the shim applies to the log.
+    pub fn log_limits(&self) -> LogLimits {
+        self.log.map(|l| LogLimits { max_size: l.max_size, max_files: l.max_files }).unwrap_or_default()
+    }
 }
 
 /// `containers/<id>/state.json`.
@@ -96,6 +109,7 @@ pub fn merge(
     image: &Image,
     cfg: &ImageConfigFile,
     default_network: NetworkSetting,
+    log_defaults: LogConfig,
 ) -> Result<StoredConfig, ApiError> {
     let ic = &cfg.config;
 
@@ -150,6 +164,9 @@ pub fn merge(
     }
     let limits = Limits { memory_bytes: req.memory, cpus: req.cpus, pids: req.pids_limit };
 
+    let log = log_defaults.with(req.log.unwrap_or_default());
+    log.validate().map_err(ApiError::invalid)?;
+
     Ok(StoredConfig {
         id: id.to_string(),
         name: name.to_string(),
@@ -170,7 +187,8 @@ pub fn merge(
         hostname,
         stop_signal: ic.stop_signal.clone(),
         auto_remove: req.auto_remove,
-        request: req.clone(),
+        log: Some(log),
+        request: ContainerCreate { log: Some(log.into()), ..req.clone() },
     })
 }
 
@@ -249,9 +267,12 @@ fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use tug_api::ErrorCode;
+    use tug_api::container::LogOptions;
     use tug_image::oci::{ContainerConfig, RootFs};
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const LOG: LogConfig = LogConfig { max_size: 10 << 20, max_files: 5 };
 
     fn image() -> Image {
         Image {
@@ -294,10 +315,10 @@ mod tests {
     fn cmd_overrides_image_cmd_keeps_entrypoint() {
         let mut r = req();
         r.cmd = Some(strs(&["mine", "arg"]));
-        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.args, strs(&["/entry", "mine", "arg"]));
 
-        let c = merge(ID, "n", &req(), &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &req(), &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.args, strs(&["/entry", "default"]));
         assert_eq!(c.image_id, image().id);
         assert_eq!(c.chain_ids, image().chain_ids);
@@ -309,11 +330,11 @@ mod tests {
     fn entrypoint_override_drops_image_cmd() {
         let mut r = req();
         r.entrypoint = Some(strs(&["/other"]));
-        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.args, strs(&["/other"]));
 
         r.cmd = Some(strs(&["x"]));
-        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.args, strs(&["/other", "x"]));
     }
 
@@ -322,20 +343,21 @@ mod tests {
         let mut r = req();
         r.entrypoint = Some(vec![]);
         r.cmd = Some(strs(&["sh", "-c", "true"]));
-        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.args, strs(&["sh", "-c", "true"]));
     }
 
     #[test]
     fn no_command_is_invalid() {
-        let e = merge(ID, "n", &req(), &image(), &cfg(ContainerConfig::default()), NetworkSetting::None).unwrap_err();
+        let e =
+            merge(ID, "n", &req(), &image(), &cfg(ContainerConfig::default()), NetworkSetting::None, LOG).unwrap_err();
         assert_eq!(e.code, ErrorCode::Invalid);
         assert_eq!(e.message, "no command specified");
 
         // An empty entrypoint override with no cmd also leaves nothing to run.
         let mut r = req();
         r.entrypoint = Some(vec![]);
-        let e = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None).unwrap_err();
+        let e = merge(ID, "n", &r, &image(), &image_with_entrypoint(), NetworkSetting::None, LOG).unwrap_err();
         assert_eq!(e.code, ErrorCode::Invalid);
     }
 
@@ -345,11 +367,11 @@ mod tests {
             cfg(ContainerConfig { env: Some(strs(&["A=1", "B=2"])), cmd: Some(strs(&["sh"])), ..Default::default() });
         let mut r = req();
         r.env = strs(&["B=3", "C=4"]);
-        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.env, vec!["A=1".to_string(), "B=3".into(), "C=4".into(), format!("PATH={DEFAULT_PATH}")]);
 
         r.env = strs(&["PATH=/bin"]);
-        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.env, strs(&["A=1", "B=2", "PATH=/bin"]));
     }
 
@@ -357,12 +379,12 @@ mod tests {
     fn relative_workdir_is_invalid() {
         let image_cfg =
             cfg(ContainerConfig { cmd: Some(strs(&["sh"])), working_dir: Some("/app".into()), ..Default::default() });
-        let c = merge(ID, "n", &req(), &image(), &image_cfg, NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &req(), &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.cwd, "/app");
 
         let mut r = req();
         r.working_dir = Some("rel/dir".into());
-        let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err();
+        let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
         assert_eq!(e.code, ErrorCode::Invalid);
     }
 
@@ -374,24 +396,24 @@ mod tests {
 
         let mut r = req();
         r.mounts = vec![MountSpec { source: "data".into(), destination: "/data".into(), readonly: false }];
-        let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err();
+        let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
         assert_eq!(e.code, ErrorCode::Invalid);
         assert!(e.message.contains("named volumes are not supported"), "{}", e.message);
 
         r.mounts = vec![MountSpec { source: format!("{src}/missing"), destination: "/d".into(), readonly: false }];
         assert_eq!(
-            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
             ErrorCode::Invalid
         );
 
         r.mounts = vec![MountSpec { source: src.clone(), destination: "rel".into(), readonly: false }];
         assert_eq!(
-            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
             ErrorCode::Invalid
         );
 
         r.mounts = vec![MountSpec { source: src, destination: "/data".into(), readonly: true }];
-        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.mounts, r.mounts);
     }
 
@@ -402,20 +424,20 @@ mod tests {
         for h in ["", "a/b", "a b", "a\nb", &"x".repeat(65)] {
             r.hostname = Some(h.to_string());
             assert_eq!(
-                merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+                merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
                 ErrorCode::Invalid,
                 "{h:?}"
             );
         }
         r.hostname = Some("good-host".into());
-        merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap();
+        merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
 
         r.hostname = None;
         let src = tempfile::tempdir().unwrap().keep().display().to_string();
         for d in ["/", "/a/../b"] {
             r.mounts = vec![MountSpec { source: src.clone(), destination: d.into(), readonly: false }];
             assert_eq!(
-                merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+                merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
                 ErrorCode::Invalid,
                 "{d}"
             );
@@ -428,31 +450,31 @@ mod tests {
         let mut r = req();
         r.cpus = Some(-1.0);
         assert_eq!(
-            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
             ErrorCode::Invalid
         );
         r.cpus = Some(f64::NAN);
         assert_eq!(
-            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
             ErrorCode::Invalid
         );
 
         r.cpus = Some(1.5);
         r.memory = Some(1024);
         assert_eq!(
-            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap_err().code,
+            merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err().code,
             ErrorCode::Invalid
         );
 
         r.memory = Some(MIN_MEMORY);
         r.pids_limit = Some(64);
-        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None).unwrap();
+        let c = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
         assert_eq!(c.limits, Limits { memory_bytes: Some(MIN_MEMORY), cpus: Some(1.5), pids: Some(64) });
     }
 
     fn merged(req: &ContainerCreate, default: NetworkSetting) -> Result<StoredConfig, ApiError> {
         let image_cfg = cfg(ContainerConfig { cmd: Some(strs(&["sh"])), ..Default::default() });
-        merge(ID, "n", req, &image(), &image_cfg, default)
+        merge(ID, "n", req, &image(), &image_cfg, default, LOG)
     }
 
     fn publish(specs: &[&str]) -> ContainerCreate {
@@ -517,5 +539,42 @@ mod tests {
         assert_eq!(merged(&req(), NetworkSetting::Bridge).unwrap().hostname, &ID[..12]);
         let r = ContainerCreate { hostname: Some("web".into()), ..req() };
         assert_eq!(merged(&r, NetworkSetting::Bridge).unwrap().hostname, "web");
+    }
+
+    #[test]
+    fn log_defaults_fill_missing_fields() {
+        let c = merged(&req(), NetworkSetting::None).unwrap();
+        assert_eq!(c.log, Some(LOG));
+        assert_eq!(c.request.log, Some(LOG.into()));
+        assert_eq!(c.log_limits(), LogLimits { max_size: 10 << 20, max_files: 5 });
+
+        let r = ContainerCreate { log: Some(LogOptions { max_size: Some(1 << 20), max_files: None }), ..req() };
+        let c = merged(&r, NetworkSetting::None).unwrap();
+        assert_eq!(c.log, Some(LogConfig { max_size: 1 << 20, max_files: 5 }));
+        assert_eq!(c.request.log, c.log.map(LogOptions::from));
+
+        let r = ContainerCreate { log: Some(LogOptions { max_size: None, max_files: Some(3) }), ..req() };
+        assert_eq!(merged(&r, NetworkSetting::None).unwrap().log, Some(LogConfig { max_files: 3, ..LOG }));
+    }
+
+    #[test]
+    fn bad_log_limits_are_invalid() {
+        let size = "invalid log max-size: must be 0 (no limit) or between 64KiB and 1TiB (got 100 bytes)";
+        let few = "invalid log max-file: must be between 2 and 100 (got 1)";
+        let many = "invalid log max-file: must be between 2 and 100 (got 101)";
+        for (max_size, max_files, message) in [(Some(100), None, size), (None, Some(1), few), (None, Some(101), many)] {
+            let r = ContainerCreate { log: Some(LogOptions { max_size, max_files }), ..req() };
+            let e = merged(&r, NetworkSetting::None).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (ErrorCode::Invalid, message));
+        }
+    }
+
+    #[test]
+    fn stored_config_without_log_has_no_limit() {
+        let mut json = serde_json::to_value(merged(&req(), NetworkSetting::None).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("log");
+        json["request"].as_object_mut().unwrap().remove("log");
+        let old: StoredConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(old.log_limits(), LogLimits::default());
     }
 }

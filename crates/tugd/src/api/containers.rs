@@ -4,6 +4,8 @@ use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use serde::Deserialize;
+use std::time::Duration;
 use tug_api::ApiError;
 use tug_api::container::{
     ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse, EventType, NetworkSetting,
@@ -11,8 +13,6 @@ use tug_api::container::{
 };
 use tug_image::ImageError;
 use tug_image::oci::ImageConfigFile;
-use serde::Deserialize;
-use std::time::Duration;
 
 use super::{JsonBody, blocking};
 use crate::container::{self, config, event_attrs, lifecycle, name_conflict, remove_container, validate_name};
@@ -73,7 +73,7 @@ pub async fn create(
                 "bridge networking is unavailable (needs nft and CAP_NET_ADMIN); use --network none or host",
             ));
         }
-        let stored = config::merge(&id, &name, &req, &image, &cfg, default_network)?;
+        let stored = config::merge(&id, &name, &req, &image, &cfg, default_network, daemon.config.log_defaults)?;
         let dir = daemon.containers.dir_of(&stored.id);
         let result = sys::private_dir(&dir)
             .and_then(|()| sys::private_dir(&dir.join(container::LOGS_DIR)))
@@ -242,10 +242,10 @@ pub(crate) mod tests {
     use crate::daemon::Daemon;
     use crate::network::{Network, PreparedNetwork};
     use axum::http::Method;
+    use std::sync::Arc;
     use tug_api::ErrorCode;
     use tug_api::container::PortMapping;
     use tug_image::{Digest, ImageRecord, Store};
-    use std::sync::Arc;
 
     /// Store an image whose config has `Cmd: ["sh"]`; returns its ID.
     pub(crate) fn put_image(store: &Store, reference: &str) -> Digest {

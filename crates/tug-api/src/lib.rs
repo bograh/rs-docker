@@ -2,6 +2,7 @@
 pub mod container;
 pub mod error;
 pub mod image;
+pub mod size;
 pub mod stream;
 pub mod system;
 

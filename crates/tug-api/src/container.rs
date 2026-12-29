@@ -47,6 +47,61 @@ pub struct ContainerCreate {
     /// Remove the container once it exits (`--rm`).
     #[serde(default)]
     pub auto_remove: bool,
+    /// Log rotation (`--log-opt`). The daemon fills what is missing from its defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogOptions>,
+}
+
+/// Log limits as requested; a missing field takes the daemon's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<u32>,
+}
+
+/// The log limits of a container, with every field filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogConfig {
+    /// Bytes per log file; 0 means no limit.
+    pub max_size: u64,
+    /// Files kept, the one being written included.
+    pub max_files: u32,
+}
+
+impl LogConfig {
+    pub const MIN_SIZE: u64 = 64 << 10;
+    pub const MAX_SIZE: u64 = 1 << 40;
+    pub const MIN_FILES: u32 = 2;
+    pub const MAX_FILES: u32 = 100;
+
+    /// `options` over these values.
+    pub fn with(self, options: LogOptions) -> LogConfig {
+        LogConfig {
+            max_size: options.max_size.unwrap_or(self.max_size),
+            max_files: options.max_files.unwrap_or(self.max_files),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_size != 0 && !(Self::MIN_SIZE..=Self::MAX_SIZE).contains(&self.max_size) {
+            return Err(format!(
+                "invalid log max-size: must be 0 (no limit) or between 64KiB and 1TiB (got {} bytes)",
+                self.max_size
+            ));
+        }
+        if !(Self::MIN_FILES..=Self::MAX_FILES).contains(&self.max_files) {
+            return Err(format!("invalid log max-file: must be between 2 and 100 (got {})", self.max_files));
+        }
+        Ok(())
+    }
+}
+
+impl From<LogConfig> for LogOptions {
+    fn from(c: LogConfig) -> Self {
+        LogOptions { max_size: Some(c.max_size), max_files: Some(c.max_files) }
+    }
 }
 
 /// A bind mount (`-v source:destination[:ro]`).
@@ -212,7 +267,7 @@ pub struct ContainerInspect {
     pub image: String,
     pub image_id: String,
     pub created: u64,
-    /// The create request as received.
+    /// The create request as received, with `log` filled in by the daemon.
     pub config: ContainerCreate,
     /// Resolved argv (entrypoint + cmd).
     pub args: Vec<String>,
@@ -359,6 +414,36 @@ mod tests {
         assert!(serde_json::from_str::<ContainerCreate>("{}").is_err());
         let m: MountSpec = serde_json::from_str(r#"{"source":"/a","destination":"/b"}"#).unwrap();
         assert!(!m.readonly);
+    }
+
+    #[test]
+    fn log_options_round_trip_and_old_json_parses() {
+        let old: ContainerCreate = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+        assert_eq!(old.log, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"log\""));
+
+        let c = ContainerCreate { log: Some(LogOptions { max_size: Some(1 << 20), max_files: None }), ..old };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains(r#""log":{"max_size":1048576}"#), "{json}");
+        assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn log_config_fills_and_validates() {
+        let d = LogConfig { max_size: 10 << 20, max_files: 5 };
+        assert_eq!(d.with(LogOptions::default()), d);
+        assert_eq!(d.with(LogOptions { max_size: Some(0), max_files: None }), LogConfig { max_size: 0, max_files: 5 });
+        for (max_size, max_files) in [(0, 2), (LogConfig::MIN_SIZE, 100), (LogConfig::MAX_SIZE, 5)] {
+            LogConfig { max_size, max_files }.validate().unwrap();
+        }
+        for max_size in [1, LogConfig::MIN_SIZE - 1, LogConfig::MAX_SIZE + 1] {
+            let e = LogConfig { max_size, ..d }.validate().unwrap_err();
+            assert!(e.contains("max-size"), "{e}");
+        }
+        for max_files in [0, 1, 101] {
+            let e = LogConfig { max_files, ..d }.validate().unwrap_err();
+            assert!(e.contains("max-file"), "{e}");
+        }
     }
 
     #[test]
