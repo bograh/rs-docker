@@ -106,10 +106,9 @@ impl State {
             (Screen::Images, KeyCode::Esc) => self.image_filter.clear(),
             (Screen::Containers, KeyCode::Enter | KeyCode::Char('l')) => self.open_selected(effects),
             (Screen::Containers, KeyCode::Char('a')) => self.show_stopped = !self.show_stopped,
-            (Screen::Images, KeyCode::Char('p')) => {
-                if !self.refuse_pull(now_ns) {
-                    self.mode = Mode::PullPrompt(String::new());
-                }
+            // A refusal leaves its message and falls through to doing nothing.
+            (Screen::Images, KeyCode::Char('p')) if !self.refuse_pull(now_ns) => {
+                self.mode = Mode::PullPrompt(String::new());
             }
             _ => {}
         }
