@@ -11,6 +11,7 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Limit the size of container logs with `--log-opt max-size` and `max-file` (10 MB × 5 by default).
 - Isolate each container with its own processes, filesystem and network.
 - Limit a container's memory, CPU and number of processes.
+- Block risky system calls with Docker's default seccomp profile (`--security-opt seccomp=unconfined` turns it off).
 - Mount host folders into a container.
 - Give containers internet access and publish their ports on the host.
 - Keep containers running while the tug daemon restarts.
