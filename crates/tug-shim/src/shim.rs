@@ -43,7 +43,7 @@ fn seccomp_filter(mode: SeccompMode) -> Result<Option<&'static [libc::sock_filte
         return Ok(Some(filter));
     }
     let program =
-        mode.program().map_err(|e| RuntimeError::Setup(SetupError::msg("load seccomp filter", e.to_string())))?;
+        mode.program().map_err(|e| RuntimeError::Setup(SetupError::msg("compile seccomp profile", e.to_string())))?;
     Ok(program.map(|p| DEFAULT.get_or_init(|| p).as_slice()))
 }
 
@@ -859,6 +859,9 @@ mod tests {
     #[test]
     fn seccomp_filter_is_compiled_once() {
         assert!(seccomp_filter(SeccompMode::Unconfined).unwrap().is_none());
+        if !tug_runtime::seccomp::supported_arch() {
+            return;
+        }
         let first = seccomp_filter(SeccompMode::Default).unwrap().unwrap();
         let second = seccomp_filter(SeccompMode::Default).unwrap().unwrap();
         assert!(std::ptr::eq(first, second));

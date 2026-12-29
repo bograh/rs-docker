@@ -70,7 +70,7 @@ pub fn exec_in(container: BorrowedFd<'_>, spec: &RuntimeSpec, exec: &ExecSpec) -
 }
 
 fn program(spec: &RuntimeSpec) -> Result<Option<Vec<libc::sock_filter>>, RuntimeError> {
-    spec.seccomp.program().map_err(|e| RuntimeError::Setup(SetupError::msg("load seccomp filter", e.to_string())))
+    spec.seccomp.program().map_err(|e| RuntimeError::Setup(SetupError::msg("compile seccomp profile", e.to_string())))
 }
 
 pub fn read_all(fd: Option<OwnedFd>) -> String {

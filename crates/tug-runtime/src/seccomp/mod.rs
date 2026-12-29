@@ -160,11 +160,17 @@ pub fn supported_arch() -> bool {
     Arch::native().is_some()
 }
 
-/// True if the kernel supports seccomp filter mode. Changes no state.
+/// True unless the kernel says it lacks seccomp filter mode. Changes no state.
+///
+/// Only `EINVAL` counts as "unsupported", because the daemon runs containers unconfined when
+/// this is false. Any other answer (an LSM or outer sandbox refusing the probe with `EPERM`,
+/// say) counts as supported, so a real problem makes container starts fail loudly instead of
+/// silently dropping the filter.
 pub fn kernel_supports_filters() -> bool {
+    let einval = || io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
     // SAFETY: prctl with integer arguments only.
-    if unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } == -1 {
-        // EINVAL: the kernel is built without CONFIG_SECCOMP.
+    if unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } == -1 && einval() {
+        // The kernel is built without CONFIG_SECCOMP.
         return false;
     }
     // libseccomp's probe: a null program fails with EFAULT when filters are supported and
@@ -173,7 +179,7 @@ pub fn kernel_supports_filters() -> bool {
     let r = unsafe {
         libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, 0 as libc::c_ulong, 0, 0)
     };
-    r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT)
+    !(r == -1 && einval())
 }
 
 /// The running kernel's `major.minor`, from `uname`.
