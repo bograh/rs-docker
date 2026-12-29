@@ -1,7 +1,10 @@
-//! Reading `container.log`: record scanning, `tail`, timestamps and following a live log.
+//! Reading a container's log: record scanning, `tail`, timestamps and following a live log.
+//! The log may be rotated into several files (see [`segments`]); every offset here is logical.
+pub mod segments;
+
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +12,7 @@ use tokio::sync::watch;
 use tug_runtime::logfmt::{self, Record, Stream};
 
 use crate::sys::Inotify;
+use segments::Part;
 
 /// Query options of `GET /v1/containers/{id}/logs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +23,7 @@ pub struct LogOptions {
     pub timestamps: bool,
     pub stdout: bool,
     pub stderr: bool,
-    /// Start reading at this byte offset instead of the beginning.
+    /// Start reading at this logical offset instead of the beginning.
     pub from_offset: Option<u64>,
 }
 
@@ -67,12 +71,14 @@ pub fn read_records(buf: &[u8]) -> (Vec<Record>, usize) {
     (records, used)
 }
 
-/// Reads the log from an offset up to its length at open, one [`READ_CHUNK`] at a time, so
+/// Reads the log from an offset up to its end at open, one [`READ_CHUNK`] at a time, so
 /// memory use does not depend on the size of the log.
 #[derive(Debug)]
 pub struct SnapshotReader {
-    /// `None` once the snapshot is exhausted (or there is no log).
+    /// The segment being read; `None` once the snapshot is exhausted (or there is no log).
     file: Option<io::Take<File>>,
+    /// The segments after it.
+    rest: std::vec::IntoIter<Part>,
     /// Bytes read but not yet decoded (a partial record).
     buf: Vec<u8>,
     /// The offset just after the last complete record returned.
@@ -80,26 +86,41 @@ pub struct SnapshotReader {
 }
 
 impl SnapshotReader {
-    /// A missing file is an empty log; an offset past the end is clamped to it.
+    /// `path` is that of `container.log`. A missing log is empty; an offset past the end is
+    /// clamped to it, and one before the oldest kept segment starts there.
     pub fn open(path: &Path, offset: u64) -> io::Result<Self> {
-        let mut file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self { file: None, buf: Vec::new(), end: offset });
-            }
-            Err(e) => return Err(e),
-        };
-        let len = file.metadata()?.len();
-        let start = offset.min(len);
-        file.seek(SeekFrom::Start(start))?;
-        Ok(Self { file: Some(file.take(len - start)), buf: Vec::new(), end: start })
+        let parts = segments::parts(log_dir(path))?;
+        let end = parts.last().map_or(offset, |last| offset.min(last.end()));
+        let mut reader = Self { file: None, rest: parts.into_iter(), buf: Vec::new(), end };
+        reader.advance()?;
+        Ok(reader)
     }
 
-    /// The next complete records; `None` at the end, at a partial record or after a
-    /// corrupt header.
+    /// Open the next segment with something at or after `end`, skipping those rotated away
+    /// since they were listed.
+    fn advance(&mut self) -> io::Result<()> {
+        self.file = None;
+        self.buf.clear();
+        for part in self.rest.by_ref() {
+            if part.end() <= self.end {
+                continue;
+            }
+            let (start, len) = (part.start, part.len);
+            let skip = self.end.saturating_sub(start);
+            if let Some(file) = part.open(skip)? {
+                self.end = start + skip;
+                self.file = Some(file.take(len - skip));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next complete records; `None` at the end. A partial record or a corrupt header
+    /// ends its segment, so ends the log if that is the newest one.
     pub fn next_batch(&mut self) -> io::Result<Option<Vec<Record>>> {
-        let Some(file) = self.file.as_mut() else { return Ok(None) };
         loop {
+            let Some(file) = self.file.as_mut() else { return Ok(None) };
             let n = Read::by_ref(file).take(READ_CHUNK).read_to_end(&mut self.buf)?;
             let (records, used, err) = parse_records(&self.buf);
             self.buf.drain(..used);
@@ -108,8 +129,7 @@ impl SnapshotReader {
                 if let Some(e) = err {
                     tracing::warn!("container log is corrupt after byte {}: {e}", self.end);
                 }
-                self.file = None;
-                return Ok((!records.is_empty()).then_some(records));
+                self.advance()?;
             }
             // A record larger than one chunk needs more reads.
             if !records.is_empty() {
@@ -121,6 +141,11 @@ impl SnapshotReader {
     pub fn end(&self) -> u64 {
         self.end
     }
+}
+
+/// The directory holding the log whose current file is `path`.
+fn log_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
 }
 
 /// A record held by [`TailWindow`].
@@ -202,35 +227,35 @@ fn next_record(r: &mut impl Read) -> io::Result<Option<Record>> {
     Ok(Some(Record { stream, ts_nanos, data }))
 }
 
-/// The last `n` lines of the wanted records in the log at `path`, counted as one sequence
-/// across streams, and the offset just after the last complete record. Memory use depends
-/// on the size of those lines, not of the file. A missing file is an empty log.
+/// The last `n` lines of the wanted records in the log whose current file is `path`, counted
+/// as one sequence across streams and segments, and the offset just after the last complete
+/// record. Memory use depends on the size of those lines, not of the log. A missing log is
+/// empty.
 pub fn read_tail(path: &Path, n: usize, wants: impl Fn(Stream) -> bool) -> io::Result<(Vec<Record>, u64)> {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
-        Err(e) => return Err(e),
-    };
-    // Stop at today's end: a fast writer must not keep the read going for ever.
-    let len = file.metadata()?.len();
-    let mut reader = BufReader::new(file.take(len));
     let mut window = TailWindow::new(n);
     let mut end = 0;
-    loop {
-        match next_record(&mut reader) {
-            Ok(Some(rec)) => {
-                end += (logfmt::HEADER_LEN + rec.data.len()) as u64;
-                if wants(rec.stream) {
-                    window.push(rec);
+    for part in segments::parts(log_dir(path))? {
+        // Stop at today's end: a fast writer must not keep the read going for ever.
+        let (start, len) = (part.start, part.len);
+        let Some(file) = part.open(0)? else { continue };
+        let mut reader = BufReader::new(file.take(len));
+        end = start;
+        loop {
+            match next_record(&mut reader) {
+                Ok(Some(rec)) => {
+                    end += (logfmt::HEADER_LEN + rec.data.len()) as u64;
+                    if wants(rec.stream) {
+                        window.push(rec);
+                    }
                 }
+                Ok(None) => break,
+                // `decode_header` rejected the record.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!("container log is corrupt after byte {end}: {e}");
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-            Ok(None) => break,
-            // `decode_header` rejected the record.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!("container log is corrupt after byte {end}: {e}");
-                break;
-            }
-            Err(e) => return Err(e),
         }
     }
     Ok((window.finish(), end))
@@ -301,12 +326,14 @@ const FOLLOW_TICK: Duration = Duration::from_secs(1);
 /// thread (or allocates) in one go.
 const READ_CHUNK: u64 = 64 * 1024;
 
-/// Follows a growing `container.log` from a byte offset.
+/// Follows a growing log from a logical offset, across rotations.
 #[derive(Debug)]
 pub struct LogFollower {
+    /// `container.log`.
     path: PathBuf,
-    /// `None` until the file exists.
+    /// The segment being read; `None` until there is one.
     file: Option<File>,
+    /// The logical offset just after the bytes read.
     offset: u64,
     /// Bytes read but not yet decoded (a partial record).
     buf: Vec<u8>,
@@ -317,7 +344,7 @@ pub struct LogFollower {
 }
 
 impl LogFollower {
-    /// Follow `log` (inside `dir`, which is watched) starting at byte `offset`. A missing
+    /// Follow `log` (inside `dir`, which is watched) starting at logical `offset`. A missing
     /// log file is fine: it is opened once it appears.
     pub fn open(dir: &Path, log: &Path, offset: u64) -> io::Result<Self> {
         let inotify = match Inotify::watch_dir(dir) {
@@ -328,53 +355,77 @@ impl LogFollower {
             }
         };
         let mut f = Self { path: log.to_path_buf(), file: None, offset, buf: Vec::new(), inotify, exit_closed: false };
-        f.ensure_open()?;
+        f.switch()?;
         Ok(f)
     }
 
-    /// Continue from byte `offset` instead.
+    /// Continue from logical `offset` instead.
     pub fn seek_to(&mut self, offset: u64) -> io::Result<()> {
         self.offset = offset;
         self.buf.clear();
-        if let Some(file) = self.file.as_mut() {
-            file.seek(SeekFrom::Start(offset))?;
-        }
+        self.file = None;
+        self.switch()?;
         Ok(())
     }
 
-    fn ensure_open(&mut self) -> io::Result<bool> {
-        if self.file.is_none() {
-            match File::open(&self.path) {
-                Ok(mut file) => {
-                    file.seek(SeekFrom::Start(self.offset))?;
-                    self.file = Some(file);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(e),
+    /// Open the segment holding `offset`, or if that was rotated away the oldest one after
+    /// it. `false` if there is none other than the open one.
+    fn switch(&mut self) -> io::Result<bool> {
+        loop {
+            let parts = segments::parts(log_dir(&self.path))?;
+            let Some(part) = parts.into_iter().find(|p| p.current || p.end() > self.offset) else {
+                return Ok(false);
+            };
+            let start = part.start;
+            // Deleted since it was listed: list again.
+            let Some(file) = part.open(self.offset.saturating_sub(start))? else { continue };
+            if let Some(open) = &self.file
+                && segments::identity(&open.metadata()?) == segments::identity(&file.metadata()?)
+            {
+                return Ok(false);
             }
+            self.offset = self.offset.max(start);
+            self.buf.clear();
+            self.file = Some(file);
+            return Ok(true);
         }
-        Ok(true)
     }
 
     /// Read whatever was appended since the last call and decode the complete records.
     fn read_new(&mut self) -> io::Result<Vec<Record>> {
-        if !self.ensure_open()? {
-            return Ok(Vec::new());
-        }
-        let Some(file) = self.file.as_mut() else { return Ok(Vec::new()) };
-        let (records, used, err) = loop {
-            let n = Read::by_ref(file).take(READ_CHUNK).read_to_end(&mut self.buf)?;
-            self.offset += n as u64;
-            let parsed = parse_records(&self.buf);
-            // Keep reading only while a record larger than one chunk is still incomplete.
-            if !parsed.0.is_empty() || parsed.2.is_some() || (n as u64) < READ_CHUNK {
-                break parsed;
+        loop {
+            if self.file.is_none() && !self.switch()? {
+                return Ok(Vec::new());
             }
-        };
-        self.buf.drain(..used);
-        match err {
-            Some(e) if records.is_empty() => Err(e),
-            _ => Ok(records),
+            let Some(file) = self.file.as_mut() else { return Ok(Vec::new()) };
+            // Looked at before reading: a file renamed by then gets nothing more, so reading
+            // to its end takes all of it.
+            let rotated = segments::identity_at(&self.path)? != Some(segments::identity(&file.metadata()?));
+            let (records, used, err) = loop {
+                let n = Read::by_ref(file).take(READ_CHUNK).read_to_end(&mut self.buf)?;
+                self.offset += n as u64;
+                let parsed = parse_records(&self.buf);
+                // Keep reading only while a record larger than one chunk is still incomplete.
+                if !parsed.0.is_empty() || parsed.2.is_some() || (n as u64) < READ_CHUNK {
+                    break parsed;
+                }
+            };
+            self.buf.drain(..used);
+            if !records.is_empty() {
+                return Ok(records);
+            }
+            if let Some(e) = err {
+                if !rotated {
+                    return Err(e);
+                }
+                // As the snapshot does: give up on this segment, go on with the next.
+                tracing::warn!("container log is corrupt before byte {}: {e}", self.offset);
+                self.offset += io::copy(file, &mut io::sink())?;
+                self.buf.clear();
+            }
+            if !rotated || !self.switch()? {
+                return Ok(Vec::new());
+            }
         }
     }
 
@@ -416,9 +467,11 @@ impl LogFollower {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tug_runtime::logseg::segment_name;
 
     fn rec(stream: Stream, data: &str) -> Record {
         Record { stream, ts_nanos: 0, data: data.as_bytes().to_vec() }
@@ -672,5 +725,249 @@ mod tests {
             assert!(held <= 11 * data.len(), "{held} bytes held after record {ts_nanos}");
         }
         assert_eq!(window.finish().len(), 10);
+    }
+
+    /// Write `log`, whose first byte is at logical offset `first`, as old segments cut at
+    /// the record boundaries `cuts`, with the rest in `container.log`. Returns the start of
+    /// every file.
+    fn write_segments(dir: &Path, first: usize, log: &[u8], cuts: &[usize]) -> Vec<u64> {
+        let mut from = 0;
+        let mut starts = Vec::new();
+        for &cut in cuts {
+            starts.push((first + from) as u64);
+            fs::write(dir.join(segment_name((first + from) as u64)), &log[from..cut]).unwrap();
+            from = cut;
+        }
+        fs::write(dir.join("container.log"), &log[from..]).unwrap();
+        starts.push((first + from) as u64);
+        starts
+    }
+
+    /// Record boundaries of `log`, including 0 and its length.
+    fn boundaries(log: &[u8]) -> Vec<usize> {
+        let mut out = vec![0];
+        for rec in read_records(log).0 {
+            out.push(out.last().unwrap() + logfmt::HEADER_LEN + rec.data.len());
+        }
+        out
+    }
+
+    fn snapshot(path: &Path, offset: u64) -> (Vec<Record>, u64) {
+        let mut reader = SnapshotReader::open(path, offset).unwrap();
+        let mut records = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            records.extend(batch);
+        }
+        (records, reader.end())
+    }
+
+    fn numbered(range: std::ops::Range<u32>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for i in range {
+            logfmt::encode(Stream::Stdout, u64::from(i), format!("line {i}\n").as_bytes(), &mut buf);
+        }
+        buf
+    }
+
+    #[test]
+    fn snapshot_across_segments_matches_concatenation() {
+        let tmp = tempfile::tempdir().unwrap();
+        // More than one read chunk, so a segment takes several reads.
+        let mut log = numbered(0..40);
+        logfmt::encode(Stream::Stderr, 40, &vec![b'x'; 100_000], &mut log);
+        log.extend(numbered(41..80));
+        let at = boundaries(&log);
+        let path = tmp.path().join("container.log");
+        // The first 5 records were rotated away.
+        let oldest = at[5];
+        let cuts = [at[12] - oldest, at[13] - oldest, at[50] - oldest];
+        write_segments(tmp.path(), oldest, &log[oldest..], &cuts);
+
+        let records = read_records(&log).0;
+        for offset in [0, at[1], at[5], at[6], at[12], at[13], at[30], at[50], at[79], log.len(), log.len() + 100] {
+            let first = at.iter().position(|&b| b == offset.clamp(oldest, log.len())).unwrap();
+            let got = snapshot(&path, offset as u64);
+            assert_eq!(got, (records[first..].to_vec(), log.len() as u64), "from {offset}");
+        }
+    }
+
+    #[test]
+    fn snapshot_skips_a_segment_deleted_after_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = numbered(0..9);
+        let at = boundaries(&log);
+        let starts = write_segments(tmp.path(), 0, &log, &[at[3], at[6]]);
+        let mut reader = SnapshotReader::open(&tmp.path().join("container.log"), 0).unwrap();
+        fs::remove_file(tmp.path().join(segment_name(starts[1]))).unwrap();
+        let mut got = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            got.extend(batch);
+        }
+        let records = read_records(&log).0;
+        assert_eq!(got, [&records[..3], &records[6..]].concat());
+        assert_eq!(reader.end(), log.len() as u64);
+    }
+
+    #[test]
+    fn tail_across_segments_matches_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..500 {
+            let tmp = tempfile::tempdir().unwrap();
+            let buf = random_log(&mut rng);
+            let (records, used) = read_records(&buf);
+            let at = boundaries(&buf);
+            let mut cuts: Vec<usize> = at[1..].iter().copied().filter(|_| rng.below(3) == 0).collect();
+            cuts.dedup();
+            write_segments(tmp.path(), 0, &buf, &cuts);
+            let path = tmp.path().join("container.log");
+            let bytes: usize = records.iter().map(|r| r.data.len()).sum();
+            for n in 0..=bytes + 1 {
+                let got = read_tail(&path, n, |_| true).unwrap();
+                assert_eq!(got, (tail_lines(&records, n), used as u64), "case {case}, cuts {cuts:?}, n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn torn_old_segment_does_not_end_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("container.log");
+        let first = numbered(0..2);
+        let mut torn = first.clone();
+        torn.extend_from_slice(&numbered(2..3)[..7]);
+        let rest = numbered(3..5);
+        fs::write(tmp.path().join(segment_name(0)), &torn).unwrap();
+        fs::write(&path, &rest).unwrap();
+        let want = [read_records(&first).0, read_records(&rest).0].concat();
+        let end = (torn.len() + rest.len()) as u64;
+        assert_eq!(snapshot(&path, 0), (want.clone(), end));
+        assert_eq!(read_tail(&path, 100, |_| true).unwrap(), (want, end));
+    }
+
+    /// What a follower yields next, while `change` happens to the log a little later.
+    async fn follow(follower: &mut LogFollower, change: impl FnOnce()) -> Vec<Record> {
+        let (_tx, mut exited) = watch::channel(0u64);
+        let (chunk, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), follower.next_chunk(&mut exited, || false)),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                change();
+            }
+        );
+        chunk.expect("follower stalled").unwrap().unwrap()
+    }
+
+    fn append(path: &Path, data: &[u8]) {
+        fs::OpenOptions::new().append(true).create(true).open(path).unwrap().write_all(data).unwrap();
+    }
+
+    /// As the shim does it.
+    fn rotate(dir: &Path, base: &mut u64) {
+        let current = dir.join("container.log");
+        let len = fs::metadata(&current).unwrap().len();
+        fs::rename(&current, dir.join(segment_name(*base))).unwrap();
+        *base += len;
+        File::create(&current).unwrap();
+    }
+
+    #[tokio::test]
+    async fn follower_survives_rotation() {
+        for (polling, delete_middle) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let path = dir.join("container.log");
+            let mut base = 0;
+            let mut follower = LogFollower::open(dir, &path, 0).unwrap();
+            if polling {
+                follower.inotify = None;
+            }
+            let records = |range| read_records(&numbered(range)).0;
+
+            let got = follow(&mut follower, || append(&path, &numbered(0..3))).await;
+            assert_eq!(got, records(0..3));
+
+            // Unread data stays behind in the renamed file.
+            let got = follow(&mut follower, || {
+                append(&path, &numbered(3..4));
+                rotate(dir, &mut base);
+                append(&path, &numbered(4..6));
+            })
+            .await;
+            assert_eq!(got, records(3..4));
+            assert_eq!(follow(&mut follower, || {}).await, records(4..6));
+            assert_eq!(follower.offset, numbered(0..6).len() as u64);
+
+            // Several rotations before the follower looks. (The newest old segment is never
+            // deleted, so three are needed to lose one in the middle.)
+            let mut got = follow(&mut follower, || {
+                append(&path, &numbered(6..7));
+                rotate(dir, &mut base);
+                let middle = base;
+                append(&path, &numbered(7..9));
+                rotate(dir, &mut base);
+                append(&path, &numbered(9..11));
+                rotate(dir, &mut base);
+                append(&path, &numbered(11..12));
+                if delete_middle {
+                    fs::remove_file(dir.join(segment_name(middle))).unwrap();
+                }
+            })
+            .await;
+            let want = if delete_middle { [records(6..7), records(9..12)].concat() } else { records(6..12) };
+            while got.len() < want.len() {
+                got.extend(follow(&mut follower, || {}).await);
+            }
+            assert_eq!(got, want, "polling {polling}, delete_middle {delete_middle}");
+            assert_eq!(follower.offset, numbered(0..12).len() as u64);
+            assert_eq!(follower.read_new().unwrap(), []);
+        }
+    }
+
+    #[test]
+    fn follower_seeks_to_logical_offsets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("container.log");
+        let log = numbered(0..9);
+        let at = boundaries(&log);
+        write_segments(tmp.path(), 0, &log, &[at[3], at[6]]);
+        let records = read_records(&log).0;
+        // `open` needs a runtime for inotify.
+        let mut follower =
+            LogFollower { path, file: None, offset: 0, buf: Vec::new(), inotify: None, exit_closed: false };
+        for first in [0, 2, 3, 5, 6, 8, 9] {
+            follower.seek_to(at[first] as u64).unwrap();
+            let mut got = Vec::new();
+            loop {
+                let batch = follower.read_new().unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                got.extend(batch);
+            }
+            assert_eq!(got, records[first..], "from record {first}");
+            assert_eq!(follower.offset, log.len() as u64);
+        }
+    }
+
+    #[test]
+    fn follower_stays_on_a_renamed_file_still_being_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("container.log");
+        fs::write(&path, numbered(0..2)).unwrap();
+        let mut follower = LogFollower {
+            path: path.clone(),
+            file: None,
+            offset: 0,
+            buf: Vec::new(),
+            inotify: None,
+            exit_closed: false,
+        };
+        assert_eq!(follower.read_new().unwrap().len(), 2);
+        // Rotation failed half way: the shim keeps appending to the renamed file.
+        let renamed = tmp.path().join(segment_name(0));
+        fs::rename(&path, &renamed).unwrap();
+        assert_eq!(follower.read_new().unwrap(), []);
+        append(&renamed, &numbered(2..3));
+        assert_eq!(follower.read_new().unwrap(), read_records(&numbered(2..3)).0);
     }
 }

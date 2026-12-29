@@ -6,7 +6,7 @@
 //! running → exited/dead transition.
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -794,31 +794,32 @@ pub fn render_resolv_conf(host_resolv: &str) -> String {
     out
 }
 
-/// The end of the last complete record in `container.log` at or after byte `from`, a record
-/// boundary (0 if the file does not exist, `from` clamped to its length). Scanned from 0 it
-/// is where the next run's output will start.
+/// The logical end of the log whose current file is `path`: just after its last complete
+/// record at or after offset `from`, a record boundary (`from` itself if there is no log, and
+/// clamped to the log's end). Scanned from 0 it is where the next run's output will start.
 pub fn log_resume_offset(path: &Path, from: u64) -> io::Result<u64> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(from),
-        Err(e) => return Err(e),
-    };
-    let len = file.metadata()?.len();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let Some(last) = crate::logs::segments::parts(dir)?.pop() else { return Ok(from) };
+    // No `container.log`: the log ends with the newest old segment.
+    if !last.current {
+        return Ok(last.end());
+    }
+    let (base, len) = (last.start, last.len);
+    let mut pos = from.saturating_sub(base).min(len);
+    let Some(file) = last.open(pos)? else { return Ok(base) };
     let mut r = BufReader::with_capacity(64 * 1024, file);
-    let mut pos = from.min(len);
-    r.seek(SeekFrom::Start(pos))?;
     let mut header = [0u8; logfmt::HEADER_LEN];
     loop {
         if len - pos < logfmt::HEADER_LEN as u64 {
-            return Ok(pos);
+            return Ok(base + pos);
         }
         r.read_exact(&mut header)?;
         let Ok((_, _, data_len)) = logfmt::decode_header(&header) else {
-            return Ok(pos);
+            return Ok(base + pos);
         };
         let end = pos + (logfmt::HEADER_LEN + data_len) as u64;
         if end > len {
-            return Ok(pos);
+            return Ok(base + pos);
         }
         r.seek_relative(data_len as i64)?;
         pos = end;
@@ -924,6 +925,30 @@ mod tests {
 
         fs::write(&path, b"").unwrap();
         assert_eq!(log_resume_offset(&path, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn resume_offset_is_logical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("container.log");
+        let mut old = Vec::new();
+        logfmt::encode(Stream::Stdout, 1, b"old\n", &mut old);
+        let mut current = Vec::new();
+        logfmt::encode(Stream::Stdout, 2, b"current\n", &mut current);
+        let (base, end) = (100 + old.len() as u64, 100 + (old.len() + current.len()) as u64);
+        fs::write(dir.path().join(tug_runtime::logseg::segment_name(100)), &old).unwrap();
+
+        // No current file: the end of the newest old segment.
+        for from in [0, 100, base, base + 50] {
+            assert_eq!(log_resume_offset(&path, from).unwrap(), base, "from {from}");
+        }
+        current.extend_from_slice(&[1, 0, 0]);
+        fs::write(&path, &current).unwrap();
+        for from in [0, 100, base, end, end + 50] {
+            // Past the end is clamped to the file, torn tail included, as without segments.
+            let want = if from > end { base + current.len() as u64 } else { end };
+            assert_eq!(log_resume_offset(&path, from).unwrap(), want, "from {from}");
+        }
     }
 
     #[tokio::test]
