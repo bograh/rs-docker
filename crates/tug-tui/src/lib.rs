@@ -246,10 +246,12 @@ impl Ui {
             ShellEnd::Signal(signal) => return Ok(Some(128 + signal)),
             ShellEnd::Done(error) => error,
         };
-        term::enter()?;
         // A new one draws everything again. `Terminal::clear` would ask the terminal for the
-        // cursor position, and wait for an answer.
-        self.terminal = new_terminal()?;
+        // cursor position, and wait for an answer. The old one is dropped before `enter`,
+        // because dropping it shows the cursor that `enter` hides.
+        let fresh = new_terminal()?;
+        drop(std::mem::replace(&mut self.terminal, fresh));
+        term::enter()?;
         self.input.resume();
         // No effect of these two can be another shell or quitting.
         self.apply(Message::ShellEnded { error });
