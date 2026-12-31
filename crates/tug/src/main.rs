@@ -196,7 +196,8 @@ pub struct CreateFlags {
     /// Set an environment variable (`KEY=VALUE`, or `KEY` to copy it from this shell).
     #[arg(short = 'e', long = "env")]
     pub env: Vec<String>,
-    /// Mount a volume or bind a host path (`[name|path:]container[:ro|:rw]`).
+    /// Mount a volume or bind a host path
+    /// (`container`, `name:container[:ro|:rw]` or `path:container[:ro|:rw]`).
     #[arg(short = 'v', long = "volume")]
     pub volume: Vec<String>,
     /// Container name.
@@ -364,7 +365,9 @@ fn parse_volume(
     cwd: impl Fn() -> Result<PathBuf, String>,
     home: Option<&Path>,
 ) -> Result<MountSpec, String> {
-    let bad = |why: &str| format!("invalid volume {spec:?}: {why} (use [name|path:]container[:ro|:rw])");
+    let bad = |why: &str| {
+        format!("invalid volume {spec:?}: {why} (use container, name:container[:ro|:rw] or path:container[:ro|:rw])")
+    };
     let parts: Vec<&str> = spec.split(':').collect();
     let (source, dest, readonly) = match parts.as_slice() {
         [d] => (None, *d, false),

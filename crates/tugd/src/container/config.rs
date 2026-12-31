@@ -2,7 +2,7 @@
 //! semantics), and the persisted `config.json` / `state.json` records.
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -317,9 +317,9 @@ fn validate_mount(m: &MountSpec) -> Result<(), ApiError> {
             m.destination
         )));
     }
-    if m.destination == "/"
-        || Path::new(&m.destination).components().any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    // Normalised (`/.`, `//` and the like are `/` too).
+    let is_root = Path::new(&m.destination).components().all(|c| matches!(c, Component::RootDir | Component::CurDir));
+    if is_root || Path::new(&m.destination).components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(ApiError::invalid(format!(
             "invalid volume destination {:?}: must not be / or contain ..",
             m.destination
@@ -509,6 +509,20 @@ mod tests {
             assert_eq!((e.code, e.message), (ErrorCode::Invalid, format!("duplicate mount point: {b}")));
         }
         r.mounts = vec![mount("v1", "/data"), mount("", "/data/sub")];
+        merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
+    }
+
+    #[test]
+    fn root_destinations_are_invalid() {
+        let image_cfg = cfg(ContainerConfig { cmd: Some(strs(&["sh"])), ..Default::default() });
+        let mut r = req();
+        for d in ["/", "/.", "//", "/./", "///.//.", "/./."] {
+            r.mounts = vec![mount("v1", d)];
+            let e = merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Invalid, "{d}");
+            assert!(e.message.contains("must not be /"), "{d}: {}", e.message);
+        }
+        r.mounts = vec![mount("v1", "/./data")];
         merge(ID, "n", &r, &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
     }
 

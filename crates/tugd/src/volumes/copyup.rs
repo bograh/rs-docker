@@ -14,13 +14,19 @@
 //!   `mkdirat` / `symlinkat` (all fail on an existing name), then the whole directory is
 //!   renamed over the empty `_data`. An error removes the temporary directory, so a volume is
 //!   never left half copied.
+//!
+//! Nor can the image make the copy much bigger than its own content: hard-linked files are
+//! linked again in the copy (`linkat` inside the temporary tree, which is ours and holds no
+//! symlink on the way), only the data regions of sparse files are written, and the bytes
+//! written are bounded by the free space of the volumes filesystem, minus a reserve.
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -32,6 +38,10 @@ use super::VolumeStore;
 pub const MAX_DEPTH: usize = 128;
 /// The temporary directory, inside the volume's own directory, next to `_data`.
 const TEMP_NAME: &str = ".copyup.tmp";
+/// Least space a copy-up leaves free on the volumes filesystem: this, or 5% of it if more.
+const MIN_RESERVE: u64 = 256 << 20;
+/// Buffer for copying file data.
+const CHUNK: usize = 128 << 10;
 
 /// Serializes `populate`, so two containers starting with the same new volume don't both
 /// copy into it.
@@ -54,6 +64,10 @@ pub enum Outcome {
 /// Copy-up for volume `name` mounted at `destination` of the mounted rootfs `rootfs`, unless
 /// already done in the volume's life; then record that it was done.
 pub fn populate(store: &VolumeStore, name: &str, rootfs: &Path, destination: &str) -> Result<(), ApiError> {
+    // The usual case, without waiting on another volume's copy.
+    if store.get(name)?.populated {
+        return Ok(());
+    }
     let _lock = POPULATE.lock().unwrap_or_else(PoisonError::into_inner);
     if store.get(name)?.populated {
         return Ok(());
@@ -66,7 +80,12 @@ pub fn populate(store: &VolumeStore, name: &str, rootfs: &Path, destination: &st
 
 /// Copy the directory at `destination` inside `rootfs` into the empty directory `data`.
 pub fn copy_up(rootfs: &Path, destination: &str, data: &Path) -> io::Result<Outcome> {
-    if fs::read_dir(data)?.next().is_some() {
+    copy_up_limited(rootfs, destination, data, None)
+}
+
+/// `copy_up`, with `limit` (in tests) replacing the budget taken from the free space.
+fn copy_up_limited(rootfs: &Path, destination: &str, data: &Path, limit: Option<u64>) -> io::Result<Outcome> {
+    if fs::read_dir(data)?.next().transpose()?.is_some() {
         return Ok(Outcome::NotEmpty);
     }
     let root = open_trusted_dir(rootfs)?;
@@ -86,8 +105,14 @@ pub fn copy_up(rootfs: &Path, destination: &str, data: &Path) -> io::Result<Outc
 
     let result = (|| {
         let dst = open_trusted_dir(&tmp)?;
-        let copier = Copier { chown: is_root() };
-        copier.copy_dir(src.as_fd(), dst.as_fd(), Path::new(destination), 0)?;
+        let budget = match limit {
+            Some(limit) => Budget { limit, free: limit, reserve: 0 },
+            None => {
+                Budget::of(dst.as_fd()).map_err(|e| context(&format!("checking free space on {}", tmp.display()), e))?
+            }
+        };
+        let mut copier = Copier { chown: is_root(), root: dst.as_fd(), budget, written: 0, links: HashMap::new() };
+        copier.copy_dir(src.as_fd(), dst.as_fd(), Path::new(destination), Path::new(""), 0)?;
         copier.apply(dst.as_fd(), &top).map_err(|e| context(destination, e))?;
         // The data reaches the disk before the volume is marked populated.
         // SAFETY: `dst` is an open fd for the duration of the call.
@@ -166,6 +191,12 @@ fn open_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<OwnedFd> {
             return Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) });
         }
         let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the kernel has no openat2: Linux 5.6 or newer is needed for volume copy-up",
+            ));
+        }
         if !matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
             return Err(e);
         }
@@ -271,12 +302,109 @@ fn file_type(st: &libc::stat) -> libc::mode_t {
     st.st_mode & libc::S_IFMT
 }
 
-struct Copier {
-    /// Keep uid/gid (only possible as root).
-    chown: bool,
+/// How many bytes of file data a copy-up may write.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    limit: u64,
+    /// Free space at the start (for messages).
+    free: u64,
+    /// Space the copy must leave free (for messages).
+    reserve: u64,
 }
 
-impl Copier {
+impl Budget {
+    /// The free space on the filesystem of `fd`, less a reserve of 5% of it or
+    /// `MIN_RESERVE`, whichever is larger.
+    fn of(fd: BorrowedFd<'_>) -> io::Result<Budget> {
+        // SAFETY: statvfs is plain data; all-zero is a valid value.
+        let mut st: libc::statvfs = unsafe { mem::zeroed() };
+        // SAFETY: `fd` is open and `st` writable for the duration of the call.
+        cvt(unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut st) })?;
+        let block = st.f_frsize as u64;
+        let free = (st.f_bavail as u64).saturating_mul(block);
+        let reserve = ((st.f_blocks as u64).saturating_mul(block) / 20).max(MIN_RESERVE);
+        Ok(Budget { limit: free.saturating_sub(reserve), free, reserve })
+    }
+}
+
+struct Copier<'a> {
+    /// Keep uid/gid (only possible as root).
+    chown: bool,
+    /// The temporary directory the copy is made in.
+    root: BorrowedFd<'a>,
+    budget: Budget,
+    /// File data written so far.
+    written: u64,
+    /// Regular files with more than one link already copied: `(st_dev, st_ino)` to the path
+    /// of the copy, relative to `root`.
+    links: HashMap<(libc::dev_t, libc::ino_t), CString>,
+}
+
+impl Copier<'_> {
+    /// Count `n` more bytes about to be written, failing if over the budget.
+    fn charge(&mut self, n: u64) -> io::Result<()> {
+        let written = self.written.saturating_add(n);
+        if written > self.budget.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "not enough space on the volumes filesystem: the image content is over {} bytes, which would \
+                     leave less than {} bytes free ({} bytes were free)",
+                    self.budget.limit, self.budget.reserve, self.budget.free
+                ),
+            ));
+        }
+        self.written = written;
+        Ok(())
+    }
+
+    /// Copy the first `size` bytes of `from` into the empty `to`: only the data regions,
+    /// so holes stay holes, then extend `to` to `size`.
+    fn copy_data(&mut self, from: &File, to: &File, size: u64) -> io::Result<()> {
+        let mut buf = vec![0u8; CHUNK];
+        let mut pos = 0u64;
+        while pos < size {
+            // SAFETY: `from` is an open fd for the duration of the call.
+            let start = unsafe { libc::lseek(from.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
+            let (start, end) = if start < 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    // No data past `pos`.
+                    Some(libc::ENXIO) => break,
+                    // No SEEK_DATA on this filesystem: copy the rest.
+                    Some(libc::EINVAL) => (pos, size),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            } else {
+                // SAFETY: as above.
+                let end = unsafe { libc::lseek(from.as_raw_fd(), start, libc::SEEK_HOLE) };
+                if end < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                (start as u64, (end as u64).min(size))
+            };
+            if start >= size {
+                break;
+            }
+            let mut off = start;
+            while off < end {
+                let want = ((end - off) as usize).min(buf.len());
+                let n = from.read_at(&mut buf[..want], off)?;
+                if n == 0 {
+                    // Shrunk since the fstat.
+                    break;
+                }
+                self.charge(n as u64)?;
+                to.write_all_at(&buf[..n], off)?;
+                off += n as u64;
+            }
+            if off < end {
+                break;
+            }
+            pos = end.max(pos + 1);
+        }
+        to.set_len(size)
+    }
+
     /// Owner, then mode (chown clears set-id bits), then times, of the open `fd`.
     fn apply(&self, fd: BorrowedFd<'_>, st: &libc::stat) -> io::Result<()> {
         if self.chown {
@@ -291,21 +419,33 @@ impl Copier {
         Ok(())
     }
 
-    /// Copy the entries of `src` into the empty `dst`. `rel` names `src` in messages only.
-    fn copy_dir(&self, src: BorrowedFd<'_>, dst: BorrowedFd<'_>, rel: &Path, depth: usize) -> io::Result<()> {
+    /// Copy the entries of `src` into the empty `dst`. `rel` names `src` in messages only;
+    /// `dst_rel` is the path of `dst` relative to `root`.
+    fn copy_dir(
+        &mut self,
+        src: BorrowedFd<'_>,
+        dst: BorrowedFd<'_>,
+        rel: &Path,
+        dst_rel: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
         for name in entries(src).map_err(|e| context(&format!("reading {}", rel.display()), e))? {
-            let path = rel.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
-            self.copy_entry(src, dst, &name, &path, depth).map_err(|e| context(&path.display().to_string(), e))?;
+            let name_os = std::ffi::OsStr::from_bytes(name.as_bytes());
+            let path = rel.join(name_os);
+            let dst_path = dst_rel.join(name_os);
+            self.copy_entry(src, dst, &name, &path, &dst_path, depth)
+                .map_err(|e| context(&path.display().to_string(), e))?;
         }
         Ok(())
     }
 
     fn copy_entry(
-        &self,
+        &mut self,
         src: BorrowedFd<'_>,
         dst: BorrowedFd<'_>,
         name: &CStr,
         path: &Path,
+        dst_path: &Path,
         depth: usize,
     ) -> io::Result<()> {
         let st = lstat_at(src, name)?;
@@ -321,7 +461,7 @@ impl Copier {
                 // existing name.
                 cvt(unsafe { libc::mkdirat(dst.as_raw_fd(), name.as_ptr(), 0o700) })?;
                 let d = open_at(dst, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-                self.copy_dir(s.as_fd(), d.as_fd(), path, depth + 1)?;
+                self.copy_dir(s.as_fd(), d.as_fd(), path, dst_path, depth + 1)?;
                 // Last: the mode may forbid writing, and the copy changed the mtime.
                 self.apply(d.as_fd(), &st)
             }
@@ -332,11 +472,30 @@ impl Copier {
                 if file_type(&st) != libc::S_IFREG {
                     return Err(io::Error::other("changed type during the copy"));
                 }
+                let key = (st.st_dev, st.st_ino);
+                if st.st_nlink > 1
+                    && let Some(first) = self.links.get(&key)
+                {
+                    // Another name of a file already copied: link to the copy. Relative to
+                    // our own temporary tree (no symlink on the way), the link itself not
+                    // followed (no AT_SYMLINK_FOLLOW); fails on an existing name.
+                    // SAFETY: both fds are open and both names NUL-terminated for the call.
+                    cvt(unsafe {
+                        libc::linkat(self.root.as_raw_fd(), first.as_ptr(), dst.as_raw_fd(), name.as_ptr(), 0)
+                    })?;
+                    return Ok(());
+                }
                 let d = open_at(dst, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
-                let mut from = File::from(s);
-                let mut to = File::from(d);
-                io::copy(&mut from, &mut to)?;
-                self.apply(to.as_fd(), &st)
+                let from = File::from(s);
+                let to = File::from(d);
+                self.copy_data(&from, &to, st.st_size as u64)?;
+                self.apply(to.as_fd(), &st)?;
+                if st.st_nlink > 1 {
+                    let first = CString::new(dst_path.as_os_str().as_bytes())
+                        .map_err(|_| io::Error::other("path contains NUL"))?;
+                    self.links.insert(key, first);
+                }
+                Ok(())
             }
             libc::S_IFLNK => {
                 let target = read_link_at(src, name)?;
@@ -511,6 +670,82 @@ mod tests {
         assert!(e.to_string().contains("nested more than"), "{e}");
         assert_eq!(fs::read_dir(&f.data).unwrap().count(), 0);
         assert!(!leftovers(&f));
+    }
+
+    #[test]
+    fn hard_links_stay_links() {
+        let f = fixture();
+        let src = f.rootfs.join("d");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a"), b"shared").unwrap();
+        fs::hard_link(src.join("a"), src.join("sub/b")).unwrap();
+        fs::hard_link(src.join("a"), src.join("c")).unwrap();
+        fs::write(src.join("single"), b"one").unwrap();
+        assert_eq!(copy_up(&f.rootfs, "/d", &f.data).unwrap(), Outcome::Copied);
+        let meta = |p: &str| fs::symlink_metadata(f.data.join(p)).unwrap();
+        let (a, b, c) = (meta("a"), meta("sub/b"), meta("c"));
+        assert_eq!((a.ino(), a.nlink()), (b.ino(), 3));
+        assert_eq!(c.ino(), a.ino());
+        assert_eq!(fs::read(f.data.join("sub/b")).unwrap(), b"shared");
+        assert_eq!(meta("single").nlink(), 1);
+        assert!(!leftovers(&f));
+    }
+
+    #[test]
+    fn sparse_files_keep_their_holes() {
+        const SIZE: u64 = 64 << 20;
+        let f = fixture();
+        fs::create_dir_all(f.rootfs.join("d")).unwrap();
+        let path = f.rootfs.join("d/sparse");
+        let file = File::create(&path).unwrap();
+        file.set_len(SIZE).unwrap();
+        file.write_all_at(b"head", 0).unwrap();
+        file.write_all_at(b"middle", SIZE / 2).unwrap();
+        drop(file);
+        // Holes are not counted: 64 MiB fits a 1 MiB budget.
+        assert_eq!(copy_up_limited(&f.rootfs, "/d", &f.data, Some(1 << 20)).unwrap(), Outcome::Copied);
+        let copy = f.data.join("sparse");
+        let data = fs::read(&copy).unwrap();
+        assert_eq!(data.len() as u64, SIZE);
+        assert_eq!(&data[..4], b"head");
+        assert_eq!(&data[SIZE as usize / 2..SIZE as usize / 2 + 6], b"middle");
+        assert!(data[4..SIZE as usize / 2].iter().all(|&b| b == 0));
+        assert!(data[SIZE as usize / 2 + 6..].iter().all(|&b| b == 0));
+        let (s, c) = (fs::metadata(&path).unwrap(), fs::metadata(&copy).unwrap());
+        if s.blocks() * 512 < 1 << 20 {
+            // The filesystem keeps holes: so does the copy.
+            assert!(c.blocks() * 512 < 1 << 20, "{} blocks", c.blocks());
+        }
+    }
+
+    #[test]
+    fn the_copy_is_bounded_by_the_budget() {
+        let f = fixture();
+        fs::create_dir_all(f.rootfs.join("d/sub")).unwrap();
+        fs::write(f.rootfs.join("d/sub/big"), vec![7u8; 100]).unwrap();
+        let e = copy_up_limited(&f.rootfs, "/d", &f.data, Some(99)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(e.to_string().contains("not enough space on the volumes filesystem"), "{e}");
+        assert_eq!(fs::read_dir(&f.data).unwrap().count(), 0);
+        assert!(!leftovers(&f));
+        assert_eq!(copy_up_limited(&f.rootfs, "/d", &f.data, Some(100)).unwrap(), Outcome::Copied);
+        assert_eq!(fs::read(f.data.join("sub/big")).unwrap(), vec![7u8; 100]);
+    }
+
+    #[test]
+    fn a_populated_volume_skips_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VolumeStore::open(dir.path()).unwrap();
+        store.create(Some("vol"), false).unwrap();
+        store.mark_populated("vol").unwrap();
+        let rootfs = dir.path().join("merged");
+        // Another copy-up in progress holds the lock; this start doesn't wait for it.
+        let _held = POPULATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = std::sync::Arc::new(store);
+        let s = store.clone();
+        std::thread::spawn(move || tx.send(populate(&s, "vol", &rootfs, "/data").is_ok()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[test]

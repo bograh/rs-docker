@@ -124,10 +124,17 @@ fn prune_prompt(all: bool) -> String {
     )
 }
 
-/// Whether the next line of `input` says yes. No input (or an unreadable one) means no.
+/// Whether the next line of `input` says yes. No input (or an unreadable one) means no; then
+/// a newline is printed, so the shell prompt doesn't follow `[y/N]` on its line.
 fn confirmed(input: &mut impl BufRead) -> bool {
     let mut answer = String::new();
-    input.read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
+    match input.read_line(&mut answer) {
+        Ok(n) if n > 0 => matches!(answer.trim(), "y" | "Y" | "yes"),
+        _ => {
+            outln!();
+            false
+        }
+    }
 }
 
 fn prune_output(done: &VolumePruneResponse) -> String {
@@ -232,6 +239,17 @@ mod tests {
         assert_eq!((code, seen), (0, vec![r#"POST /v1/volumes/prune {"all":false}"#.to_string()]));
         let (_, seen) = send(&["tug", "volume", "prune", "-af"], 1, "200 OK", empty).await;
         assert_eq!(seen, [r#"POST /v1/volumes/prune {"all":true}"#]);
+    }
+
+    #[tokio::test]
+    async fn attached_run_rm_removes_anonymous_volumes() {
+        // Every reply is the create response, so `start` fails to decode it: the attached
+        // `--rm` path then removes the container, with its anonymous volumes.
+        let created = r#"{"id":"abc","name":"x"}"#;
+        let (code, seen) = send(&["tug", "run", "--rm", "-v", "/data", "img"], 3, "200 OK", created).await;
+        assert_ne!(code, 0);
+        assert!(seen[0].starts_with("POST /v1/containers {"), "{seen:?}");
+        assert_eq!(seen[1..], ["POST /v1/containers/abc/start", "DELETE /v1/containers/abc?force=true&volumes=true"]);
     }
 
     #[tokio::test]
