@@ -2677,10 +2677,12 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tug-api",
+ "tug-dockerfile",
 ]
 
 [[package]]

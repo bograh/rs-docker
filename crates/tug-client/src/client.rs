@@ -2,12 +2,14 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, HeaderMap, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
@@ -115,7 +117,31 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<BoxStream<'static, Result<Bytes, ClientError>>, ClientError> {
         let resp = self.send(method, path_q, body, false).await?;
-        Ok(resp.into_body().into_data_stream().map_err(|e| ClientError::Http(format!("reading response: {e}"))).boxed())
+        Ok(chunks(resp))
+    }
+
+    /// `POST /v1<path_q>` with a streamed body; the response body chunk by chunk, as `stream_lines`.
+    /// If `body` fails, its error is the one reported.
+    pub async fn post_stream(
+        &self,
+        path_q: &str,
+        content_type: &str,
+        body: BoxStream<'static, Result<Bytes, io::Error>>,
+    ) -> Result<BoxStream<'static, Result<Bytes, ClientError>>, ClientError> {
+        // hyper reports a failed body as a broken request, without the cause, so it is kept here.
+        let failure = Arc::new(OnceLock::new());
+        let seen = failure.clone();
+        let frames = body.map_ok(Frame::data).inspect_err(move |e| {
+            let _ = seen.set(e.to_string());
+        });
+        let body = StreamBody::new(frames).boxed_unsync();
+        match self.send_body(Method::POST, path_q, Some(content_type), body, false).await {
+            Ok(resp) => Ok(chunks(resp)),
+            Err(e) => Err(match failure.get() {
+                Some(cause) => ClientError::Http(cause.clone()),
+                None => e,
+            }),
+        }
     }
 
     /// `POST /v1<path_q>` asking to upgrade to the `tug-stream` protocol; returns the
@@ -134,13 +160,27 @@ impl Client {
         Ok((headers, TokioIo::new(upgraded)))
     }
 
-    /// Send one request on a fresh connection. A non-2xx (and, for upgrades, non-101)
-    /// status becomes an error.
+    /// `send_body` with an optional JSON body.
     async fn send(
         &self,
         method: Method,
         path_q: &str,
         body: Option<Vec<u8>>,
+        upgrade: bool,
+    ) -> Result<Response<Incoming>, ClientError> {
+        let content_type = body.is_some().then_some("application/json");
+        let body = Full::new(Bytes::from(body.unwrap_or_default())).map_err(|never| match never {}).boxed_unsync();
+        self.send_body(method, path_q, content_type, body, upgrade).await
+    }
+
+    /// Send one request on a fresh connection. A non-2xx (and, for upgrades, non-101)
+    /// status becomes an error.
+    async fn send_body(
+        &self,
+        method: Method,
+        path_q: &str,
+        content_type: Option<&str>,
+        body: UnsyncBoxBody<Bytes, io::Error>,
         upgrade: bool,
     ) -> Result<Response<Incoming>, ClientError> {
         let stream = UnixStream::connect(&self.path).await.map_err(|e| ClientError::Connect(self.path.clone(), e))?;
@@ -159,15 +199,13 @@ impl Client {
 
         let mut req =
             Request::builder().method(method).uri(format!("/{}{path_q}", tug_api::API_VERSION)).header(HOST, "tug");
-        if body.is_some() {
-            req = req.header(CONTENT_TYPE, "application/json");
+        if let Some(content_type) = content_type {
+            req = req.header(CONTENT_TYPE, content_type);
         }
         if upgrade {
             req = req.header(CONNECTION, "Upgrade").header(UPGRADE, tug_api::stream::UPGRADE_PROTO);
         }
-        let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| ClientError::Http(format!("building request: {e}")))?;
+        let req = req.body(body).map_err(|e| ClientError::Http(format!("building request: {e}")))?;
         let resp = sender.send_request(req).await.map_err(|e| ClientError::Http(format!("request failed: {e}")))?;
 
         let status = resp.status();
@@ -180,6 +218,10 @@ impl Client {
             Err(_) => ClientError::Http(format!("{status}: {}", String::from_utf8_lossy(&bytes).trim())),
         })
     }
+}
+
+fn chunks(resp: Response<Incoming>) -> BoxStream<'static, Result<Bytes, ClientError>> {
+    resp.into_body().into_data_stream().map_err(|e| ClientError::Http(format!("reading response: {e}"))).boxed()
 }
 
 fn to_json<B: Serialize>(body: &B) -> Result<Vec<u8>, ClientError> {
@@ -352,6 +394,29 @@ mod tests {
         let body = client.stream_lines(Method::GET, "/lines", None).await.unwrap();
         let values: Vec<serde_json::Value> = ndjson(body).map(Result::unwrap).collect().await;
         assert_eq!(values, vec![serde_json::json!({"a":1}), serde_json::json!({"a":2}), serde_json::json!({"a":3})]);
+    }
+
+    #[tokio::test]
+    async fn post_stream_sends_the_whole_body() {
+        let router = Router::new().route(
+            "/v1/echo",
+            post(|req: axum::extract::Request| async move {
+                let content_type = req.headers()["content-type"].to_str().unwrap().to_string();
+                let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
+                let sum: u64 = body.iter().map(|&b| u64::from(b)).sum();
+                format!("\n{{\"type\":\"{content_type}\",\"len\":{},\"sum\":{sum}}}\n\n", body.len())
+            }),
+        );
+        let (_dir, client) = serve(router).await;
+
+        let body = stream::iter((0..64).map(|_| Ok(Bytes::from(vec![1u8; 100_000])))).boxed();
+        let reply = client.post_stream("/echo", "application/x-test", body).await.unwrap();
+        let raw: Vec<u8> = reply.map(Result::unwrap).collect::<Vec<_>>().await.concat();
+        assert_eq!(raw, b"\n{\"type\":\"application/x-test\",\"len\":6400000,\"sum\":6400000}\n\n");
+
+        let body = stream::iter([Ok(Bytes::from_static(b"a")), Err(io::Error::other("disk on fire"))]).boxed();
+        let err = client.post_stream("/echo", "application/x-test", body).await.err().unwrap();
+        assert_eq!(err.to_string(), "disk on fire");
     }
 
     #[tokio::test]
