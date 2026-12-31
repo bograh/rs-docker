@@ -469,8 +469,9 @@ async fn named_volume_outlives_its_container() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn new_volume_gets_the_image_content() {
+    // Copy-up fills a new volume from the image's content at the mount's own destination.
     let d = Daemon::start();
-    let r = req_volumes(&["sh", "-c", "cat /etc2/passwd.d/real /etc2/group"], &[("etc", "/etc2")]);
+    let r = req_volumes(&["sh", "-c", "cat /etc/passwd.d/real /etc/group"], &[("etc", "/etc")]);
     let (out, _, code) = run_capture(&d, r).await;
     assert_eq!(code, 0);
     let want = format!("{}{}", tug_runtime::testing::PASSWD, tug_runtime::testing::GROUP);
@@ -480,7 +481,7 @@ async fn new_volume_gets_the_image_content() {
     assert_eq!(std::fs::read_link(data.join("passwd")).unwrap(), std::path::Path::new("/etc/passwd.d/real"));
 
     // Only once: what the first container removed stays removed.
-    let r = req_volumes(&["sh", "-c", "cat /etc2/group"], &[("etc", "/etc2")]);
+    let r = req_volumes(&["sh", "-c", "cat /etc/group"], &[("etc", "/etc")]);
     std::fs::remove_file(data.join("group")).unwrap();
     let (_, _, code) = run_capture(&d, r).await;
     assert_ne!(code, 0);

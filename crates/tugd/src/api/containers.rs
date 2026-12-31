@@ -572,10 +572,11 @@ pub(crate) mod tests {
         let (status, _) = call(state.clone(), Method::POST, "/v1/containers/b/kill", None).await;
         assert_eq!(status, StatusCode::CONFLICT);
 
-        // rm -f removes it.
+        // rm -f removes it. (By id: "c" alone also matches any id starting with c.)
+        let c_id = state.containers.resolve("c").unwrap().id().to_string();
         let (status, body) = call(state.clone(), Method::DELETE, "/v1/containers/c?force=true", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
-        assert!(state.containers.resolve("c").is_err());
+        assert!(state.containers.resolve(&c_id).is_err());
     }
 
     fn volume_names(state: &AppState) -> Vec<String> {
