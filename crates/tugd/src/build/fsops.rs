@@ -228,7 +228,7 @@ pub fn stat_in_root(root: BorrowedFd<'_>, path: &str, follow: bool) -> io::Resul
 /// Open the regular file `path` of `root` for reading, following symlinks inside `root`.
 /// Anything else is refused before it is opened for reading, so a FIFO can't block and a
 /// device is never opened. `None` if it doesn't exist.
-fn open_regular_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<Option<File>> {
+pub fn open_regular_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<Option<File>> {
     let path = join(&parts(path));
     let probe = match open_in_root_with(root, &path, libc::O_PATH) {
         Ok(fd) => fd,

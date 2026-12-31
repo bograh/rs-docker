@@ -17,6 +17,7 @@ use crate::daemon::{AppState, Daemon};
 use crate::sys;
 
 pub mod context;
+pub mod copy;
 pub mod driver;
 pub mod fsops;
 pub mod leases;

@@ -13,6 +13,7 @@ use tug_dockerfile::{CmdLine, Dockerfile, Instruction, Kind, expand};
 use tug_image::{BuiltImage, Digest, ImageError, Platform, Reference};
 
 use super::BuildDir;
+use super::copy::{self, CopyKind};
 use super::run::{self, RunError, RunStep};
 use super::state::{EvalCtx, StageState};
 use super::stepfs::StepFs;
@@ -140,7 +141,7 @@ pub(crate) async fn build(
         state.name = stage.name.clone();
         for i in &stage.instructions {
             b.begin(i).await?;
-            b.instruction(&mut state, i).await?;
+            b.instruction(&mut state, i, &built).await?;
             b.status(format!(" ---> {}\n", state.id.short())).await;
         }
         built.push(state);
@@ -287,99 +288,27 @@ impl Builder<'_> {
         Ok(state)
     }
 
-    /// The image `name`, pulled if the store doesn't have it, with its layers leased to the
-    /// build. Holds the image gate (shared) from the lookup until the lease is taken.
     async fn base_image(&self, name: &str) -> Result<StageState, RunError> {
-        let gate = self.d.image_gate.clone().read_owned().await;
-        let (gate, found) = self.lookup(gate, name).await?;
-        let found = match found {
-            Some(found) => found,
-            None => {
-                let reference = Reference::parse(name).map_err(|e| RunError::new(e.to_string()))?;
-                self.pull(&reference).await?;
-                let (_gate, found) = self.lookup(gate, &reference.to_string()).await?;
-                found.ok_or_else(|| RunError::new(format!("no such image: {name}")))?
-            }
-        };
-        let (id, raw, chain_ids) = found;
-        StageState::from_image(id.clone(), raw, chain_ids)
-            .map_err(|e| RunError::new(format!("image {id} has an invalid config: {e}")))
-    }
-
-    /// Look `name` up in the store and, if it is there, read its config and lease its layers.
-    /// Blocking work, with the gate moved in and handed back.
-    async fn lookup(
-        &self,
-        gate: OwnedRwLockReadGuard<()>,
-        name: &str,
-    ) -> Result<(OwnedRwLockReadGuard<()>, Found), RunError> {
-        let (d, build, name) = (self.d.clone(), self.dir.id.clone(), name.to_string());
-        let (gate, found) = tokio::task::spawn_blocking(move || {
-            let found = (|| {
-                let image = match d.store.get_image(&name) {
-                    Ok(image) => image,
-                    Err(ImageError::NotFound(_)) => return Ok(None),
-                    Err(e) => return Err(ApiError::from(e)),
-                };
-                let raw = d.store.get_blob(&image.id).map_err(ApiError::from)?;
-                d.build_leases.hold(&gate, &build, image.chain_ids.iter().cloned());
-                Ok(Some((image.id, raw, image.chain_ids)))
-            })();
-            (gate, found)
-        })
-        .await
-        .map_err(|e| RunError::new(format!("looking up the base image: {e}")))?;
-        Ok((gate, found?))
-    }
-
-    /// Pull `reference`, its progress as `Status` lines in `tug pull`'s shape. The caller holds
-    /// the image gate.
-    async fn pull(&self, reference: &Reference) -> Result<(), RunError> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let out = self.out.clone();
-        let familiar = reference.familiar();
-        let forward = tokio::spawn(async move {
-            let (mut manifest, mut downloaded) = (None, false);
-            while let Some(p) = rx.recv().await {
-                let text = match p {
-                    PullProgress::Resolved { reference, manifest_digest, .. } => {
-                        manifest = Some(manifest_digest);
-                        format!("Pulling from {reference}")
-                    }
-                    PullProgress::LayerExists { digest } => format!("{}: Already exists", short_hex(&digest)),
-                    PullProgress::LayerDownloading { .. } | PullProgress::Error { .. } => continue,
-                    PullProgress::LayerDone { digest } => {
-                        downloaded = true;
-                        format!("{}: Pull complete", short_hex(&digest))
-                    }
-                    PullProgress::Done { image_id } => {
-                        let digest = manifest.take().unwrap_or(image_id);
-                        let status = if downloaded { "Downloaded newer image for" } else { "Image is up to date for" };
-                        format!("Digest: {digest}\nStatus: {status} {familiar}")
-                    }
-                };
-                let _ = out.send(BuildEvent::Status { text: text + "\n" }).await;
-            }
-        });
-        let pulled = self.d.puller.pull(reference, &tx).await;
-        drop(tx);
-        let _ = forward.await;
-        let rec = pulled.map_err(|e| RunError::new(e.to_string()))?;
-        self.d.events.emit(
-            EventType::Image,
-            "pull",
-            &rec.config_digest.to_string(),
-            BTreeMap::from([("name".to_string(), reference.familiar())]),
-        );
-        Ok(())
+        resolve_image(self.d, &self.dir.id, self.out, name).await
     }
 
     /// One instruction of a stage, after its FROM: a new state, one history entry more.
-    async fn instruction(&mut self, state: &mut StageState, i: &Instruction) -> Result<(), RunError> {
+    async fn instruction(
+        &mut self,
+        state: &mut StageState,
+        i: &Instruction,
+        built: &[StageState],
+    ) -> Result<(), RunError> {
         match &i.kind {
             Kind::Run(cmd) => return self.run(state, i, cmd).await,
-            // Task 10c: `copy_step`.
-            Kind::Copy(_) | Kind::Add(_) => return Err(RunError::new(NOT_IMPLEMENTED)),
+            Kind::Copy(args) => {
+                return copy::copy_step(self.d, self.dir, state, args, CopyKind::Copy, built, self.escape, self.out)
+                    .await;
+            }
+            Kind::Add(args) => {
+                return copy::copy_step(self.d, self.dir, state, args, CopyKind::Add, built, self.escape, self.out)
+                    .await;
+            }
             Kind::From { .. } => return Err(RunError::new(format!("{} is not a stage instruction", i.text))),
             _ => {}
         }
@@ -393,8 +322,9 @@ impl Builder<'_> {
         }
         let created_by = created_by?;
         if let Kind::Workdir(_) = i.kind {
-            // Task 10c: `workdir_step` makes the directory, and records the step.
-            return Err(RunError::new(NOT_IMPLEMENTED));
+            // The directory, as its own layer (none if it was there already).
+            let empty = copy::workdir_step(self.d, self.dir, state).await?;
+            return finish(state, created_by, empty);
         }
         finish(state, created_by, true)
     }
@@ -433,15 +363,105 @@ impl Builder<'_> {
     }
 }
 
-/// What `Builder::lookup` finds: the image ID, its config blob and its chain IDs.
-type Found = Option<(Digest, Vec<u8>, Vec<Digest>)>;
+/// The image `name`, pulled if the store doesn't have it, with its layers leased to the
+/// build `build`. Holds the image gate (shared) from the lookup until the lease is taken.
+pub(super) async fn resolve_image(
+    d: &AppState,
+    build: &str,
+    out: &mpsc::Sender<BuildEvent>,
+    name: &str,
+) -> Result<StageState, RunError> {
+    let gate = d.image_gate.clone().read_owned().await;
+    let (gate, found) = lookup(d, build, gate, name).await?;
+    let found = match found {
+        Some(found) => found,
+        None => {
+            let reference = Reference::parse(name).map_err(|e| RunError::new(e.to_string()))?;
+            pull(d, out, &reference).await?;
+            let (_gate, found) = lookup(d, build, gate, &reference.to_string()).await?;
+            found.ok_or_else(|| RunError::new(format!("no such image: {name}")))?
+        }
+    };
+    let (id, raw, chain_ids) = found;
+    StageState::from_image(id.clone(), raw, chain_ids)
+        .map_err(|e| RunError::new(format!("image {id} has an invalid config: {e}")))
+}
 
-/// The error of the filesystem steps that Task 10c adds.
-const NOT_IMPLEMENTED: &str = "not implemented";
+/// Look `name` up in the store and, if it is there, read its config and lease its layers.
+/// Blocking work, with the gate moved in and handed back.
+async fn lookup(
+    d: &AppState,
+    build: &str,
+    gate: OwnedRwLockReadGuard<()>,
+    name: &str,
+) -> Result<(OwnedRwLockReadGuard<()>, Found), RunError> {
+    let (d, build, name) = (d.clone(), build.to_string(), name.to_string());
+    let (gate, found) = tokio::task::spawn_blocking(move || {
+        let found = (|| {
+            let image = match d.store.get_image(&name) {
+                Ok(image) => image,
+                Err(ImageError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(ApiError::from(e)),
+            };
+            let raw = d.store.get_blob(&image.id).map_err(ApiError::from)?;
+            d.build_leases.hold(&gate, &build, image.chain_ids.iter().cloned());
+            Ok(Some((image.id, raw, image.chain_ids)))
+        })();
+        (gate, found)
+    })
+    .await
+    .map_err(|e| RunError::new(format!("looking up the base image: {e}")))?;
+    Ok((gate, found?))
+}
+
+/// Pull `reference`, its progress as `Status` lines in `tug pull`'s shape. The caller holds
+/// the image gate.
+async fn pull(d: &AppState, out: &mpsc::Sender<BuildEvent>, reference: &Reference) -> Result<(), RunError> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let out = out.clone();
+    let familiar = reference.familiar();
+    let forward = tokio::spawn(async move {
+        let (mut manifest, mut downloaded) = (None, false);
+        while let Some(p) = rx.recv().await {
+            let text = match p {
+                PullProgress::Resolved { reference, manifest_digest, .. } => {
+                    manifest = Some(manifest_digest);
+                    format!("Pulling from {reference}")
+                }
+                PullProgress::LayerExists { digest } => format!("{}: Already exists", short_hex(&digest)),
+                PullProgress::LayerDownloading { .. } | PullProgress::Error { .. } => continue,
+                PullProgress::LayerDone { digest } => {
+                    downloaded = true;
+                    format!("{}: Pull complete", short_hex(&digest))
+                }
+                PullProgress::Done { image_id } => {
+                    let digest = manifest.take().unwrap_or(image_id);
+                    let status = if downloaded { "Downloaded newer image for" } else { "Image is up to date for" };
+                    format!("Digest: {digest}\nStatus: {status} {familiar}")
+                }
+            };
+            let _ = out.send(BuildEvent::Status { text: text + "\n" }).await;
+        }
+    });
+    let pulled = d.puller.pull(reference, &tx).await;
+    drop(tx);
+    let _ = forward.await;
+    let rec = pulled.map_err(|e| RunError::new(e.to_string()))?;
+    d.events.emit(
+        EventType::Image,
+        "pull",
+        &rec.config_digest.to_string(),
+        BTreeMap::from([("name".to_string(), reference.familiar())]),
+    );
+    Ok(())
+}
+
+/// What `lookup` finds: the image ID, its config blob and its chain IDs.
+type Found = Option<(Digest, Vec<u8>, Vec<Digest>)>;
 
 /// The end of every step: its history entry, then the new config, bytes and ID, all with the
 /// same `created`.
-fn finish(state: &mut StageState, created_by: String, empty_layer: bool) -> Result<(), RunError> {
+pub(super) fn finish(state: &mut StageState, created_by: String, empty_layer: bool) -> Result<(), RunError> {
     let created = logs::rfc3339_nanos(now_ns());
     state.push_history(&created, created_by, empty_layer);
     state.finish_step(&created).map_err(|e| RunError::new(format!("serializing the image config: {e}")))?;

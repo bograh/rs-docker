@@ -414,7 +414,16 @@ MAINTAINER me
         let built = run_build(&d, req("FROM scratch\nEXPOSE x\n")).await;
         assert_eq!(built.result.unwrap_err(), RunError::new("invalid containerPort: x"));
         let built = run_build(&d, req("FROM scratch\nCOPY a /\n")).await;
-        assert_eq!(built.result.unwrap_err(), RunError::new("not implemented"));
+        assert_eq!(
+            built.result.unwrap_err(),
+            RunError::new(
+                "COPY failed: file not found in build context or excluded by .dockerignore: stat a: file does not exist"
+            )
+        );
+        let built = run_build(&d, req("FROM scratch\nCOPY --chmod=u+x a /\n")).await;
+        assert_eq!(built.result.unwrap_err(), RunError::new("invalid --chmod value"));
+        let built = run_build(&d, req("FROM scratch\nADD https://x/y /\n")).await;
+        assert_eq!(built.result.unwrap_err(), RunError::new("ADD from a URL is not supported yet"));
         let built = run_build(&d, req("ARG B\nFROM $B\n")).await;
         assert_eq!(built.result.unwrap_err(), RunError::new("base name ($B) should not be blank"));
         let built = run_build(&d, req("FROM --platform=linux/s390x scratch\n")).await;
@@ -422,6 +431,27 @@ MAINTAINER me
             built.result.unwrap_err().message.starts_with("FROM --platform=linux/s390x: tug builds only for linux/")
         );
         assert!(d.store.list_images().unwrap().is_empty(), "nothing is recorded");
+    }
+
+    /// Steps that write nothing need no mount: a COPY whose sources are all wildcards that match
+    /// nothing (not even the destination is made), and `WORKDIR /`.
+    #[tokio::test]
+    async fn empty_copies_and_workdir_root_make_no_layer() {
+        let root = tempfile::tempdir().unwrap();
+        let d = Daemon::for_tests(root.path());
+        let r = BuildRequest { tags: vec!["x:1".into()], ..req("FROM scratch\nCOPY a* b?/c* /dst/\nWORKDIR /\n") };
+        let built = run_build(&d, r).await;
+        let id = built.result.unwrap();
+        let config = config_of(&d, &id);
+        assert!(config.rootfs.diff_ids.is_empty());
+        let by: Vec<(&str, Option<bool>)> =
+            config.history.iter().map(|h| (h.created_by.as_deref().unwrap(), h.empty_layer)).collect();
+        assert_eq!(
+            by,
+            [("/bin/sh -c #(nop) COPY a* b?/c* in /dst/ ", Some(true)), ("/bin/sh -c #(nop)  WORKDIR /", Some(true))]
+        );
+        assert_eq!(config.created, config.history[1].created);
+        assert!(d.store.get_image("x:1").unwrap().chain_ids.is_empty());
     }
 
     #[tokio::test]

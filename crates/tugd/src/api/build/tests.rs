@@ -193,7 +193,7 @@ async fn the_last_line_is_the_result_and_comes_after_cleanup() {
     fs::write(ctx.path().join("hello.txt"), "hi\n").unwrap();
     symlink("hello.txt", ctx.path().join("link")).unwrap();
     let packed = tug_client::build::walk(ctx.path(), &Default::default()).unwrap();
-    let (stream, _) = tug_client::build::body(&req("FROM scratch\nCOPY hello.txt /\n"), packed);
+    let (stream, _) = tug_client::build::body(&req("FROM scratch\nCOPY hello.txt missing.txt /\n"), packed);
 
     let request = Request::builder()
         .method("POST")
@@ -214,7 +214,10 @@ async fn the_last_line_is_the_result_and_comes_after_cleanup() {
     let text = String::from_utf8(text).unwrap();
     let last = text.lines().rfind(|l| !l.is_empty()).unwrap();
     let event: BuildEvent = serde_json::from_str(last).unwrap();
-    assert_eq!(event, BuildEvent::Error { message: "not implemented".into(), code: None });
+    // The context arrived (hello.txt matched); the missing source fails the build before any mount.
+    let message = "COPY failed: file not found in build context or excluded by .dockerignore: stat missing.txt: file \
+                   does not exist";
+    assert_eq!(event, BuildEvent::Error { message: message.into(), code: None });
 }
 
 #[tokio::test(start_paused = true)]
