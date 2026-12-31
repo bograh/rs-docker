@@ -685,6 +685,14 @@ mod tests {
     }
 
     #[test]
+    fn init_is_kept_as_given() {
+        for init in [None, Some(true), Some(false)] {
+            let r = ContainerCreate { init, ..req() };
+            assert_eq!(merged(&r, NetworkSetting::None).unwrap().request.init, init);
+        }
+    }
+
+    #[test]
     fn security_options_select_the_seccomp_mode() {
         use SeccompMode::{Default, Unconfined};
         for (opts, mode) in [

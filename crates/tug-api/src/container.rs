@@ -60,6 +60,10 @@ pub struct ContainerCreate {
     /// Overrides the image `HEALTHCHECK` field by field. The daemon stores the effective one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<HealthConfig>,
+    /// Run an init as PID 1 that forwards signals and reaps zombies (`--init`). `None` takes
+    /// the daemon's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<bool>,
 }
 
 /// A healthcheck as configured (Docker's `HealthConfig`). Durations are nanoseconds. A zero
@@ -746,6 +750,18 @@ mod tests {
         let c = ContainerCreate { security_opt: vec!["seccomp=unconfined".into()], ..old };
         let json = serde_json::to_string(&c).unwrap();
         assert!(json.contains(r#""security_opt":["seccomp=unconfined"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn init_round_trips_and_old_json_parses() {
+        let old: ContainerCreate = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+        assert_eq!(old.init, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"init\""));
+
+        let c = ContainerCreate { init: Some(true), ..old };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"init\":true"), "{json}");
         assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), c);
     }
 

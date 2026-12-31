@@ -303,6 +303,7 @@ pub fn req(cmd: &[&str]) -> ContainerCreate {
         security_opt: Vec::new(),
         restart_policy: None,
         healthcheck: None,
+        init: None,
     }
 }
 

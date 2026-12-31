@@ -37,11 +37,18 @@ pub struct Config {
     /// Whether seccomp filters can be installed here (probed once, in `main`). When they
     /// can't, every container runs unconfined, as with Docker.
     pub seccomp_supported: bool,
+    /// Whether containers that don't say run under an init (`--init`).
+    pub init_default: bool,
 }
 
 impl Config {
     pub fn containers_dir(&self) -> PathBuf {
         self.root.join("containers")
+    }
+
+    /// Whether a container created with `requested` runs under an init.
+    pub fn init_for(&self, requested: Option<bool>) -> bool {
+        requested.unwrap_or(self.init_default)
     }
 
     /// The seccomp mode of a container created with `security_opt`.
@@ -158,6 +165,7 @@ impl Daemon {
             net: NetConfig::new(root.join("network")),
             log_defaults: LogConfig { max_size: 10 << 20, max_files: 5 },
             seccomp_supported: true,
+            init_default: false,
         };
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
@@ -170,6 +178,18 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_default_applies_only_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Daemon::for_tests(dir.path()).config.clone();
+        for default in [false, true] {
+            config.init_default = default;
+            assert_eq!(config.init_for(None), default);
+            assert!(config.init_for(Some(true)));
+            assert!(!config.init_for(Some(false)));
+        }
+    }
 
     #[test]
     fn seccomp_mode_is_unconfined_without_kernel_support() {

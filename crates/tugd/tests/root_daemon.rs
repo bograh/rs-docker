@@ -624,3 +624,54 @@ async fn health_survives_daemon_restart() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(d.inspect(&id).await.state.health, stopped);
 }
+
+fn req_init(cmd: &[&str]) -> ContainerCreate {
+    ContainerCreate { init: Some(true), ..req(cmd) }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_is_pid_1() {
+    let d = Daemon::start();
+    let id = d.create(&req_init(&["sh", "-c", "cat /proc/1/comm; echo $$"])).await;
+    d.start_container(&id).await;
+    let (out, _, code) = d.attach_capture(&id, None).await;
+    assert_eq!(String::from_utf8_lossy(&out), "tug-init\n2\n");
+    assert_eq!(code, 0);
+    assert_eq!(d.inspect(&id).await.config.init, Some(true));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_passes_exit_codes_through() {
+    let d = Daemon::start();
+    for (script, want) in [("exit 3", 3), ("kill -TERM $$", 143)] {
+        let (_, _, code) = run_capture(&d, req_init(&["sh", "-c", script])).await;
+        assert_eq!(code, want, "{script}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_with_init_is_quick() {
+    let d = Daemon::start();
+    let id = d.create(&req_init(&["sleep", "100"])).await;
+    d.start_container(&id).await;
+    let t = Instant::now();
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=10"), None).await.expect("stop");
+    assert!(t.elapsed() < Duration::from_secs(5), "stop took {:?}", t.elapsed());
+    assert_eq!(d.inspect(&id).await.state.exit_code, Some(143));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_reaps_orphans() {
+    let d = Daemon::start();
+    let id = d.create(&req_init(&["sh", "-c", "(sleep 0.2 &); exec sleep 100"])).await;
+    d.start_container(&id).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let script = r#"for f in /proc/[0-9]*/stat; do cat "$f"; echo; done"#;
+    let (out, _, _, _) = d.exec_capture(&id, &["sh", "-c", script]).await;
+    let out = String::from_utf8_lossy(&out);
+    // The state follows the parenthesised command name.
+    let states: Vec<&str> = out.lines().filter_map(|l| l.rsplit_once(") ")?.1.split_whitespace().next()).collect();
+    assert!(!states.is_empty(), "no processes listed: {out:?}");
+    assert!(!states.contains(&"Z"), "zombie left: {out}");
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
+}

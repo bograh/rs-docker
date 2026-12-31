@@ -61,6 +61,9 @@ struct Flags {
     /// Default number of log files kept per container.
     #[arg(long, env = "TUGD_LOG_MAX_FILES", default_value_t = 5)]
     log_max_files: u32,
+    /// Run an init as PID 1 in containers that don't say otherwise.
+    #[arg(long, env = "TUGD_INIT")]
+    init: bool,
 }
 
 impl Flags {
@@ -90,6 +93,7 @@ impl Flags {
             log_defaults,
             // `run` probes the kernel; until then, ask for the filter rather than drop it.
             seccomp_supported: true,
+            init_default: self.init,
         })
     }
 }

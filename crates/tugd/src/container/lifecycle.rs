@@ -395,7 +395,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
         cleanup: Cleanup::default(),
         log: c.config.log_limits(),
         seccomp: d.config.seccomp_mode(&c.config.request.security_opt)?,
-        init: false,
+        init: d.config.init_for(c.config.request.init),
     };
     spec.validate().map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok((spec, net.ip))

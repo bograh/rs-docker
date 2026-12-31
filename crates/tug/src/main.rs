@@ -265,6 +265,9 @@ pub struct CreateFlags {
     /// Turn off the image's healthcheck.
     #[arg(long)]
     pub no_healthcheck: bool,
+    /// Run an init as PID 1 that forwards signals and reaps zombies (`--init=false` overrides the daemon default).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub init: Option<bool>,
     /// Keep stdin open.
     #[arg(short = 'i', long)]
     pub interactive: bool,
@@ -415,6 +418,7 @@ impl CreateFlags {
             security_opt: self.security_opt.clone(),
             restart_policy: self.restart_policy()?,
             healthcheck: self.healthcheck()?,
+            init: self.init,
         })
     }
 }
@@ -1270,6 +1274,24 @@ mod tests {
             Command::Run(a) => assert_eq!(a.create.flags.security_opt, ["seccomp=default"]),
             other => panic!("expected run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn init_flag_builds_the_request() {
+        let init = |argv: &[&str]| request(argv).unwrap().init;
+        assert_eq!(init(&["tug", "create", "alpine"]), None);
+        assert_eq!(init(&["tug", "create", "--init", "alpine"]), Some(true));
+        assert_eq!(init(&["tug", "create", "--init=false", "alpine"]), Some(false));
+        // The bare flag must not take the image as its value.
+        match Cli::try_parse_from(["tug", "run", "--init", "alpine", "sh"]).unwrap().command {
+            Command::Run(a) => {
+                assert_eq!(a.create.flags.init, Some(true));
+                assert_eq!(a.create.image, "alpine");
+                assert_eq!(a.create.cmd, ["sh"]);
+            }
+            other => panic!("expected run, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["tug", "create", "--init=maybe", "alpine"]).is_err());
     }
 
     #[test]
