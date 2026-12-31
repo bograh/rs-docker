@@ -125,6 +125,11 @@ pub(crate) fn open_dir(path: &Path) -> Result<File> {
 /// right before `execve`: `Some` for `Default`, `None` for `Unconfined`. Anything else is
 /// refused, so a `Default` container never runs unfiltered.
 ///
+/// With `spec.init`, the child forks right before `execve`, under the filter: it stays PID 1
+/// as a minimal init that forwards signals to the command and reaps orphans, and exits with
+/// the command's code (128 + signal if it was killed). The returned `Process` is then the
+/// init, so a command killed by a signal is reported as an exit code with `signal: None`.
+///
 /// The caller must be single-threaded (tug-shim is); the cgroup and rootfs must be prepared.
 pub fn spawn(spec: &RuntimeSpec, seccomp: Option<&[libc::sock_filter]>) -> Result<Process> {
     spec.validate()?;

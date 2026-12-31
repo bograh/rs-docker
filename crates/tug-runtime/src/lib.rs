@@ -5,6 +5,7 @@ pub mod caps;
 pub mod cgroup;
 pub mod environ;
 pub mod error;
+mod init;
 pub mod logfmt;
 pub mod logseg;
 pub mod overlay;

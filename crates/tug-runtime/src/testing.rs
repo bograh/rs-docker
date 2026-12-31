@@ -197,6 +197,7 @@ pub fn prepare_with_layers(
         cleanup: Cleanup::default(),
         log: Default::default(),
         seccomp: Default::default(),
+        init: false,
     })
 }
 

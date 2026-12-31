@@ -18,6 +18,7 @@ use std::ptr;
 use crate::caps;
 use crate::environ;
 use crate::error::SetupError;
+use crate::init;
 use crate::process::ChildStdio;
 use crate::seccomp;
 use crate::spec::{BindMount, ExecSpec, NetworkMode, RuntimeSpec};
@@ -156,7 +157,8 @@ fn init_container(
     step("create working directory", fs::create_dir_all(&spec.process.cwd))?;
     drop_privileges(&user)?;
     keep_after_parent()?;
-    exec_process(&spec.process.args, &env, &spec.process.cwd, filter)
+    let init = spec.init.then_some(init::Options { tty: spec.process.tty });
+    exec_process(&spec.process.args, &env, &spec.process.cwd, filter, init)
 }
 
 /// Entry point of an exec child (already in the container's PID namespace and cgroup).
@@ -216,7 +218,9 @@ fn init_exec(
     let cwd = exec.cwd.as_deref().unwrap_or(&spec.process.cwd);
     drop_privileges(&user)?;
     keep_after_parent()?;
-    exec_process(&exec.args, &env, cwd, filter)
+    // Exec processes are children of the shim; the container's init (if any) reaps
+    // whatever they orphan.
+    exec_process(&exec.args, &env, cwd, filter, None)
 }
 
 /// Docker's defaults for container processes, instead of whatever the shim inherited from
@@ -495,12 +499,15 @@ pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
 }
 
 /// chdir, resolve the command in the process's PATH, load the seccomp filter and execve.
-/// Returns only on failure.
+/// With `init`, fork first under the filter: this process stays behind as the container's
+/// init (`init::start`, which never returns there) and the child goes on to execve.
+/// Returns only on failure, in the process that failed.
 pub(crate) fn exec_process(
     args: &[String],
     env: &[String],
     cwd: &str,
     filter: Option<&[libc::sock_filter]>,
+    init: Option<init::Options>,
 ) -> Result<Infallible, SetupError> {
     step(&format!("chdir {cwd}"), std::env::set_current_dir(cwd))?;
     let arg0 = args.first().ok_or_else(|| SetupError::msg("exec", "empty command"))?;
@@ -514,10 +521,14 @@ pub(crate) fn exec_process(
     // Everything above stderr becomes close-on-exec; that includes the sync pipe, so a
     // successful execve shows up in the parent as EOF.
     step("mark descriptors close-on-exec", sys::cloexec_from(3))?;
-    // Last, so the filter does not have to allow anything setup needs. Only execve, or
-    // reporting its failure and _exit, happens under it.
+    // Last, so the filter does not have to allow anything setup needs. Only the init's fork,
+    // the command's process-group setup and signal reset, and execve (or reporting a failure
+    // and _exit) happen under it; the init itself runs filtered too.
     if let Some(filter) = filter {
         step("load seccomp filter", seccomp::install(filter))?;
+    }
+    if let Some(opts) = init {
+        init::start(opts)?; // returns only in the command process
     }
     // SAFETY: path, argv and envp are NUL-terminated (arrays of) C strings that outlive the call.
     unsafe { libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };

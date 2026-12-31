@@ -845,6 +845,7 @@ mod tests {
             cleanup: Cleanup { unmount_rootfs: false, remove_cgroup: false },
             log: Default::default(),
             seccomp: Default::default(),
+            init: false,
         };
         let listener = os::bind_private(&spec.socket_path()).unwrap();
         let log = LogFile::open(&spec.log_path(), spec.log).unwrap();

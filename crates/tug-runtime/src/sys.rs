@@ -222,6 +222,21 @@ pub unsafe fn clone3(args: &mut libc::clone_args) -> io::Result<libc::pid_t> {
     if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r as libc::pid_t) }
 }
 
+/// A plain `fork` through the raw `clone` syscall (`SIGCHLD`, every other argument 0), so
+/// glibc's atfork handlers do not run; aarch64 has no `fork` syscall, and with all-zero
+/// arguments the architectures' different `clone` argument orders do not matter.
+/// Returns the child's PID in the parent and 0 in the child.
+///
+/// # Safety
+/// The caller must be single-threaded. The child returns into a full copy of the caller's
+/// stack, so both sides must keep to code that is correct when run twice: typically one of
+/// them ends in `execve` or `_exit` and never unwinds into frames that own shared resources.
+pub unsafe fn fork_raw() -> io::Result<libc::pid_t> {
+    // SAFETY: clone without CLONE_VM or a new stack behaves like fork; the caller upholds the rest.
+    let r = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD as libc::c_ulong, 0, 0, 0, 0) };
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r as libc::pid_t) }
+}
+
 /// Whether this process has exactly one thread.
 pub fn is_single_threaded() -> bool {
     fs::read_dir("/proc/self/task").map(|d| d.count() == 1).unwrap_or(false)

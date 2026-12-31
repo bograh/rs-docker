@@ -43,6 +43,10 @@ pub struct RuntimeSpec {
     /// the default profile.
     #[serde(default)]
     pub seccomp: SeccompMode,
+    /// Run a minimal init as PID 1 that forwards signals to `process` and reaps orphans
+    /// (`--init`). Absent in older specs: no init, `process` is PID 1.
+    #[serde(default)]
+    pub init: bool,
 }
 
 /// Which system calls container processes may make.
@@ -313,6 +317,7 @@ mod tests {
             cleanup: Cleanup::default(),
             log: LogLimits { max_size: 1 << 20, max_files: 3 },
             seccomp: SeccompMode::Unconfined,
+            init: true,
         }
     }
 
@@ -351,6 +356,7 @@ mod tests {
         assert!(s.mounts.is_empty() && s.process.env.is_empty() && !s.process.tty && !s.process.stdin);
         assert_eq!(s.log, LogLimits { max_size: 0, max_files: 0 }, "no limit");
         assert_eq!(s.seccomp, SeccompMode::Default, "an old spec gets the default profile");
+        assert!(!s.init, "an old spec runs without an init");
         s.validate().unwrap();
     }
 
