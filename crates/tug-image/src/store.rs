@@ -4,9 +4,9 @@
 //!
 //! One process owns a store at a time: `open` takes an exclusive `flock` on `<root>/lock`.
 //! Within that process the image index is guarded by a mutex held across every
-//! load→modify→save. Callers still must never commit the same chain ID concurrently
-//! (`Puller` single-flights layers) and must keep `gc` from racing pulls whose layers are
-//! committed but whose image is not recorded yet.
+//! load→modify→save, and layer commits by another, so pulls and builds may commit the same
+//! chain ID at the same time (the second is a no-op). Callers must keep `gc` from racing
+//! pulls and builds whose layers are committed but whose image is not recorded yet.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -43,13 +43,26 @@ pub struct ImageRecord {
     pub created: Option<String>,
 }
 
+/// What a build produces: an image with no manifest. Input to `Store::put_built_image`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltImage {
+    /// The image ID.
+    pub config_digest: Digest,
+    /// Layer chain IDs, bottom to top.
+    pub chain_ids: Vec<Digest>,
+    pub size: u64,
+    pub created: Option<String>,
+}
+
 /// An image in the store, keyed by its ID (the config digest).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub id: Digest,
     /// Canonical references pointing at this image, sorted. Empty means dangling.
     pub repo_tags: Vec<String>,
-    pub manifest_digest: Digest,
+    /// The pulled manifest; `None` for a built image (it has none until a push).
+    #[serde(default)]
+    pub manifest_digest: Option<Digest>,
     /// Layer chain IDs, bottom to top.
     pub chain_ids: Vec<Digest>,
     pub size: u64,
@@ -76,6 +89,8 @@ pub struct Store {
     root: PathBuf,
     /// Held across every index load→modify→save.
     index_lock: Mutex<()>,
+    /// Held across a layer's has_layer check, rename and meta write.
+    commit_lock: Mutex<()>,
     /// Holds the exclusive `flock` on `<root>/lock` for the store's lifetime.
     _lock_file: fs::File,
 }
@@ -84,7 +99,9 @@ const INDEX_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct IndexEntry {
-    manifest_digest: Digest,
+    /// `None` for a built image. Indexes written before built images always have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_digest: Option<Digest>,
     config_digest: Digest,
     chain_ids: Vec<Digest>,
     size: u64,
@@ -114,7 +131,7 @@ impl Index {
         self.images.insert(
             key,
             IndexEntry {
-                manifest_digest: rec.manifest_digest,
+                manifest_digest: Some(rec.manifest_digest),
                 config_digest: rec.config_digest,
                 chain_ids: rec.chain_ids,
                 size: rec.size,
@@ -204,7 +221,7 @@ impl Store {
                 }
             }
         }
-        Ok(Self { root, index_lock: Mutex::new(()), _lock_file: lock_file })
+        Ok(Self { root, index_lock: Mutex::new(()), commit_lock: Mutex::new(()), _lock_file: lock_file })
     }
 
     pub fn root(&self) -> &Path {
@@ -260,7 +277,19 @@ impl Store {
     }
 
     /// Move a fully unpacked directory into the store under `meta.chain_id`.
+    ///
+    /// Safe to call concurrently for the same chain ID: the first commit wins and the others
+    /// return `Ok` without touching the store, leaving their `staged` dir to the caller.
     pub fn commit_layer(&self, staged: &Path, meta: &LayerMeta) -> Result<()> {
+        if self.has_layer(&meta.chain_id) {
+            return Ok(());
+        }
+        // meta.json marks the layer as complete, so the unpacked contents must be on disk
+        // before it is. syncfs flushes the whole filesystem in one call; it runs outside the
+        // lock because it can be slow.
+        nix::unistd::syncfs(fs::File::open(staged)?).map_err(io::Error::from)?;
+
+        let _g = self.commit_lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.has_layer(&meta.chain_id) {
             return Ok(());
         }
@@ -270,11 +299,9 @@ impl Store {
             fs::remove_dir_all(&layer_root)?;
         }
         fs::create_dir_all(&layer_root)?;
-        let diff = layer_root.join("diff");
-        fs::rename(staged, &diff)?;
-        // meta.json marks the layer as complete, so the unpacked contents and the rename must
-        // be on disk before it is. syncfs flushes the whole tree in one call.
-        nix::unistd::syncfs(fs::File::open(&diff)?).map_err(io::Error::from)?;
+        fs::File::open(self.root.join("layers"))?.sync_all()?;
+        fs::rename(staged, layer_root.join("diff"))?;
+        // Make the rename durable before meta.json names the layer complete.
         fs::File::open(&layer_root)?.sync_all()?;
         write_atomic(&self.layer_meta_path(&meta.chain_id), &serde_json::to_vec_pretty(meta)?)?;
         Ok(())
@@ -304,6 +331,27 @@ impl Store {
         let _g = self.lock_index();
         let mut idx = self.load_index()?;
         idx.insert(rec);
+        self.save_index(&idx)
+    }
+
+    /// Record a built image and point each of `tags` (canonical references) at it. An
+    /// existing entry for the same ID is left as it is, so its manifest digest is kept. With
+    /// no tags the image is dangling from the start; an image that loses its last tag to
+    /// this image becomes dangling.
+    pub fn put_built_image(&self, img: BuiltImage, tags: &[String]) -> Result<()> {
+        let _g = self.lock_index();
+        let mut idx = self.load_index()?;
+        let key = img.config_digest.hex().to_string();
+        idx.images.entry(key.clone()).or_insert_with(|| IndexEntry {
+            manifest_digest: None,
+            config_digest: img.config_digest,
+            chain_ids: img.chain_ids,
+            size: img.size,
+            created: img.created,
+        });
+        for t in tags {
+            idx.tags.insert(t.clone(), key.clone());
+        }
         self.save_index(&idx)
     }
 
@@ -380,7 +428,7 @@ impl Store {
         let mut keep_blobs = HashSet::new();
         for r in idx.images.values() {
             keep_layers.extend(r.chain_ids.iter().cloned());
-            keep_blobs.insert(r.manifest_digest.clone());
+            keep_blobs.extend(r.manifest_digest.iter().cloned());
             keep_blobs.insert(r.config_digest.clone());
         }
 
@@ -731,6 +779,134 @@ mod tests {
             let mode = fs::metadata(s.root().join(d)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{d:?} has mode {mode:o}");
         }
+    }
+
+    fn built(config: Digest, chains: Vec<Digest>) -> BuiltImage {
+        BuiltImage { config_digest: config, chain_ids: chains, size: 7, created: Some("2026-12-31T00:00:00Z".into()) }
+    }
+
+    #[test]
+    fn index_from_before_built_images_loads_with_manifest_digests() {
+        let (d, s) = store();
+        let (cfg, man) = (hexd('c'), hexd('d'));
+        let old = format!(
+            r#"{{"version":2,
+                "images":{{"{c}":{{"manifest_digest":"{man}","config_digest":"{cfg}",
+                                   "chain_ids":["{l}"],"size":5,"created":null}}}},
+                "tags":{{"docker.io/library/a:1":"{c}"}}}}"#,
+            c = cfg.hex(),
+            l = hexd('1'),
+        );
+        fs::write(d.path().join("images/index.json"), old).unwrap();
+        let img = s.get_image("a:1").unwrap();
+        assert_eq!(img.manifest_digest, Some(man.clone()));
+        assert_eq!(img.chain_ids, vec![hexd('1')]);
+
+        // A save keeps the digest on disk.
+        s.put_built_image(built(hexd('e'), vec![]), &[]).unwrap();
+        assert_eq!(s.get_image("a:1").unwrap().manifest_digest, Some(man));
+    }
+
+    #[test]
+    fn built_image_without_tags_is_dangling_and_prunable() {
+        let (_d, s) = store();
+        let id = Digest::of(b"built");
+        s.put_built_image(built(id.clone(), vec![hexd('1')]), &[]).unwrap();
+        let img = s.get_image(id.hex()).unwrap();
+        assert!(img.repo_tags.is_empty());
+        assert_eq!(img.manifest_digest, None);
+        assert_eq!((img.size, img.created.as_deref()), (7, Some("2026-12-31T00:00:00Z")));
+        let inspect = serde_json::to_value(&img).unwrap();
+        assert!(inspect["manifest_digest"].is_null());
+        assert_eq!(s.prune_dangling().unwrap(), vec![id]);
+        assert!(s.list_images().unwrap().is_empty());
+    }
+
+    #[test]
+    fn built_image_takes_tags_from_previous_holder() {
+        let (_d, s) = store();
+        let old = Digest::of(b"old");
+        s.put_image(record("docker.io/library/app:1", old.clone(), vec![])).unwrap();
+        let id = Digest::of(b"built");
+        let tags = ["docker.io/library/app:1".to_string(), "docker.io/library/app:2".to_string()];
+        s.put_built_image(built(id.clone(), vec![]), &tags).unwrap();
+
+        assert_eq!(s.get_image(id.hex()).unwrap().repo_tags, tags.to_vec());
+        assert!(s.get_image(old.hex()).unwrap().repo_tags.is_empty());
+        assert_eq!(s.prune_dangling().unwrap(), vec![old]);
+    }
+
+    #[test]
+    fn built_image_on_existing_id_adds_tags_and_keeps_manifest() {
+        let (_d, s) = store();
+        let cfg = Digest::of(b"base");
+        let rec = record("docker.io/library/base:1", cfg.clone(), vec![hexd('1')]);
+        let man = rec.manifest_digest.clone();
+        s.put_image(rec).unwrap();
+        s.put_built_image(built(cfg.clone(), vec![hexd('2')]), &["docker.io/library/mine:latest".into()]).unwrap();
+
+        let img = s.get_image("mine").unwrap();
+        assert_eq!(img.id, cfg);
+        assert_eq!(img.manifest_digest, Some(man));
+        assert_eq!(img.chain_ids, vec![hexd('1')]);
+        assert_eq!(img.size, 10);
+        assert_eq!(img.repo_tags.len(), 2);
+    }
+
+    #[test]
+    fn gc_keeps_a_built_images_config_blob() {
+        let (_d, s) = store();
+        let layer = hexd('1');
+        add_layer(&s, &layer, 1);
+        let cfg = s.put_blob(b"built config").unwrap();
+        let stray = s.put_blob(b"stray").unwrap();
+        s.put_built_image(built(cfg.clone(), vec![layer.clone()]), &["docker.io/library/b:1".into()]).unwrap();
+
+        let report = s.gc(&HashSet::new()).unwrap();
+        assert_eq!(report.blobs_removed, vec![stray]);
+        assert!(report.layers_removed.is_empty());
+        assert!(s.get_blob(&cfg).is_ok() && s.has_layer(&layer));
+    }
+
+    #[test]
+    fn concurrent_commits_of_one_chain_both_succeed() {
+        let (_d, s) = store();
+        let chain = hexd('9');
+        let meta = LayerMeta { chain_id: chain.clone(), diff_id: chain.clone(), parent: None, size: 1 };
+        let tmps: Vec<_> = (0..2).map(|_| s.temp_dir().unwrap()).collect();
+        let staged: Vec<PathBuf> = tmps
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let p = t.path().join("diff");
+                fs::create_dir(&p).unwrap();
+                fs::write(p.join("who"), i.to_string()).unwrap();
+                p
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = staged
+                .iter()
+                .map(|p| {
+                    let (s, meta, barrier) = (&s, &meta, &barrier);
+                    sc.spawn(move || {
+                        barrier.wait();
+                        s.commit_layer(p, meta)
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        assert!(s.has_layer(&chain));
+        let winner = fs::read_to_string(s.layer_dir(&chain).join("who")).unwrap();
+        assert!(winner == "0" || winner == "1");
+        // Exactly one staged dir was moved; the other is still there for its owner to drop.
+        assert_eq!(staged.iter().filter(|p| p.exists()).count(), 1);
+        drop(tmps);
+        assert_eq!(fs::read_dir(s.root().join("tmp")).unwrap().count(), 0);
     }
 
     #[test]

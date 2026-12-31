@@ -349,7 +349,7 @@ mod tests {
         Image {
             id: Digest::of(b"config"),
             repo_tags: vec!["docker.io/library/x:1".into()],
-            manifest_digest: Digest::of(b"manifest"),
+            manifest_digest: Some(Digest::of(b"manifest")),
             chain_ids: vec![Digest::of(b"l1"), Digest::of(b"l2")],
             size: 1,
             created: None,
@@ -363,6 +363,7 @@ mod tests {
             created: None,
             config,
             rootfs: RootFs { kind: "layers".into(), diff_ids: vec![] },
+            ..Default::default()
         }
     }
 

@@ -54,15 +54,39 @@ pub struct ImageManifest {
 }
 
 /// The image config blob (its digest is the image ID).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Keys tug does not model (`container_config`, `docker_version`, `variant`, …) are kept in
+/// `extra` and written back, so a config derived from a pulled one loses nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImageConfigFile {
     pub architecture: String,
     pub os: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(default)]
     pub config: ContainerConfig,
     pub rootfs: RootFs,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<History>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// One entry of an image config's `history`, bottom to top.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_layer: Option<bool>,
 }
 
 /// Runtime defaults baked into the image (Docker's PascalCase keys).
@@ -87,6 +111,15 @@ pub struct ContainerConfig {
     pub labels: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<ImageHealthcheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_build: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<Vec<String>>,
+    /// Keys tug does not model (`ArgsEscaped`, `Hostname`, …), kept as they were.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// An image's `HEALTHCHECK`. Durations are nanoseconds; zero means "unset".
@@ -121,6 +154,12 @@ pub struct RootFs {
     #[serde(rename = "type")]
     pub kind: String,
     pub diff_ids: Vec<Digest>,
+}
+
+impl Default for RootFs {
+    fn default() -> Self {
+        Self { kind: "layers".to_string(), diff_ids: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,6 +244,87 @@ mod tests {
         assert!(cfg.config.entrypoint.is_none());
         assert!(cfg.config.exposed_ports.unwrap().contains_key("80/tcp"));
         assert_eq!(cfg.rootfs.diff_ids.len(), 1);
+    }
+
+    /// A trimmed Docker Hub `alpine` config (classic builder output).
+    const ALPINE_CONFIG: &str = r##"{
+        "architecture": "amd64",
+        "config": {
+            "Hostname": "",
+            "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+            "Cmd": ["/bin/sh"],
+            "Image": "sha256:5b8658701c96acefe1cd3a21b2a80220badf9124891ad440d95a7fa500d48765",
+            "Volumes": null,
+            "WorkingDir": "",
+            "Entrypoint": null,
+            "OnBuild": ["RUN echo hi"],
+            "Labels": null,
+            "ArgsEscaped": true
+        },
+        "container": "4ad3f57821a165b2174de22a9710123f0d35e5884dca772295c6ebe85f74fe57",
+        "container_config": {
+            "Hostname": "4ad3f57821a1",
+            "Cmd": ["/bin/sh", "-c", "#(nop) ", "CMD [\"/bin/sh\"]"]
+        },
+        "created": "2024-01-27T00:30:56.150825642Z",
+        "docker_version": "20.10.23",
+        "author": "someone",
+        "history": [
+            {"created": "2024-01-27T00:30:56.034436167Z",
+             "created_by": "/bin/sh -c #(nop) ADD file:37a76ec18f9887751cd8473744917d08b7431fc4085097bb6a09d81b41775473 in / "},
+            {"created": "2024-01-27T00:30:56.150825642Z",
+             "created_by": "/bin/sh -c #(nop)  CMD [\"/bin/sh\"]",
+             "empty_layer": true}
+        ],
+        "os": "linux",
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": ["sha256:d4fc045c9e3a848011de66f34b81f052d4f2c15a17bb196d637e526349601820"]
+        }
+    }"##;
+
+    #[test]
+    fn config_round_trip_keeps_unknown_keys_and_types_history() {
+        let cfg: ImageConfigFile = serde_json::from_str(ALPINE_CONFIG).unwrap();
+        assert_eq!(cfg.author.as_deref(), Some("someone"));
+        assert_eq!(cfg.history.len(), 2);
+        assert!(cfg.history[0].created_by.as_deref().unwrap().contains("#(nop) ADD file:"));
+        assert_eq!(cfg.history[0].empty_layer, None);
+        assert_eq!(cfg.history[1].empty_layer, Some(true));
+        assert_eq!(cfg.config.on_build.as_deref(), Some(&["RUN echo hi".to_string()][..]));
+        assert!(cfg.config.volumes.is_none());
+        assert_eq!(cfg.config.extra["ArgsEscaped"], serde_json::json!(true));
+        for key in ["container", "container_config", "docker_version"] {
+            assert!(cfg.extra.contains_key(key), "{key} not kept");
+        }
+        assert!(!cfg.extra.contains_key("history") && !cfg.extra.contains_key("author"));
+
+        let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(ALPINE_CONFIG).unwrap();
+        for key in orig.as_object().unwrap().keys() {
+            assert!(out.get(key).is_some(), "top-level {key} dropped");
+        }
+        for key in ["Hostname", "Env", "Cmd", "Image", "WorkingDir", "OnBuild", "ArgsEscaped"] {
+            assert_eq!(out["config"][key], orig["config"][key], "config.{key}");
+        }
+        assert_eq!(out["container_config"], orig["container_config"]);
+        assert_eq!(out["history"], orig["history"]);
+        // Parsing what was written gives the same config.
+        assert_eq!(serde_json::from_value::<ImageConfigFile>(out).unwrap(), cfg);
+    }
+
+    #[test]
+    fn minimal_config_serializes_without_new_keys() {
+        let cfg = ImageConfigFile {
+            architecture: "amd64".into(),
+            os: "linux".into(),
+            config: ContainerConfig { cmd: Some(vec!["sh".into()]), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&cfg).unwrap(),
+            r#"{"architecture":"amd64","os":"linux","config":{"Cmd":["sh"]},"rootfs":{"type":"layers","diff_ids":[]}}"#
+        );
     }
 
     #[test]

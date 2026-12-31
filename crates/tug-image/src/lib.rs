@@ -14,10 +14,11 @@ pub use auth::load_credentials;
 pub use chain::chain_ids;
 pub use digest::{Digest, Hasher, HashingReader};
 pub use error::{ImageError, Result};
+pub use oci::History;
 pub use platform::Platform;
 pub use reference::Reference;
 pub use registry::{Credentials, RegistryClient};
-pub use store::{GcReport, Image, ImageRecord, LayerMeta, RemoveOutcome, Store};
+pub use store::{BuiltImage, GcReport, Image, ImageRecord, LayerMeta, RemoveOutcome, Store};
 
 pub mod unpack;
 pub use unpack::{UnpackOptions, WhiteoutKind};

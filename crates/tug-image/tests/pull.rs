@@ -51,7 +51,7 @@ async fn pulls_multi_arch_image_with_token_auth() {
     let img = store.get_image(&fx.reference("v1")).unwrap();
     assert_eq!(img.id, rec.config_digest);
     assert_eq!(img.repo_tags, vec![rec.reference.clone()]);
-    assert_eq!(img.manifest_digest, rec.manifest_digest);
+    assert_eq!(img.manifest_digest, Some(rec.manifest_digest.clone()));
     assert_eq!(img.chain_ids, rec.chain_ids);
     assert_eq!(img.size, rec.size);
     assert!(matches!(events.first(), Some(PullProgress::Resolved { layers: 2, .. })));

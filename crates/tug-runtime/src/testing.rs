@@ -59,6 +59,7 @@ pub fn fixture_image(store: &Store, reference: &str) -> io::Result<ImageRecord> 
             ..ContainerConfig::default()
         },
         rootfs: RootFs { kind: "layers".to_string(), diff_ids: chain_ids.clone() },
+        ..ImageConfigFile::default()
     };
     let config_bytes = serde_json::to_vec(&config).map_err(io::Error::other)?;
     let config_digest = store.put_blob(&config_bytes).map_err(io::Error::other)?;
