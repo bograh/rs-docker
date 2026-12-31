@@ -68,10 +68,16 @@ pub struct ImageConfigFile {
     #[serde(default)]
     pub config: ContainerConfig,
     pub rootfs: RootFs,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "null_as_empty", skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<History>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// `"history": null` reads as no history: `#[serde(default)]` only covers a missing key, and
+/// such configs loaded before `history` was modelled.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<History>, D::Error> {
+    Ok(Option::<Vec<History>>::deserialize(d)?.unwrap_or_default())
 }
 
 /// One entry of an image config's `history`, bottom to top.
@@ -282,6 +288,15 @@ mod tests {
             "diff_ids": ["sha256:d4fc045c9e3a848011de66f34b81f052d4f2c15a17bb196d637e526349601820"]
         }
     }"##;
+
+    #[test]
+    fn null_history_reads_as_empty() {
+        let cfg: ImageConfigFile = serde_json::from_str(
+            r#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]},"history":null}"#,
+        )
+        .unwrap();
+        assert!(cfg.history.is_empty());
+    }
 
     #[test]
     fn config_round_trip_keeps_unknown_keys_and_types_history() {

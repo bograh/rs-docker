@@ -338,6 +338,9 @@ impl Store {
     /// existing entry for the same ID is left as it is, so its manifest digest is kept. With
     /// no tags the image is dangling from the start; an image that loses its last tag to
     /// this image becomes dangling.
+    ///
+    /// The caller must hold the daemon's image gate (shared) from storing the config blob
+    /// through this call, or a concurrent `gc` may delete the blob or unleased layers.
     pub fn put_built_image(&self, img: BuiltImage, tags: &[String]) -> Result<()> {
         let _g = self.lock_index();
         let mut idx = self.load_index()?;
