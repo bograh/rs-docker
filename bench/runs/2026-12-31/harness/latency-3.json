@@ -1,0 +1,83 @@
+[
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) p50",
+    "unit": "ms",
+    "values": {
+      "docker": 270.91483999999997,
+      "tug": 40.126681999999995
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) p95",
+    "unit": "ms",
+    "values": {
+      "docker": 312.06557899999996,
+      "tug": 54.193318999999995
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (bridge net) mean",
+    "unit": "ms",
+    "values": {
+      "docker": 270.991131,
+      "tug": 40.003173000000004
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) p50",
+    "unit": "ms",
+    "values": {
+      "docker": 168.156477,
+      "tug": 31.962852
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) p95",
+    "unit": "ms",
+    "values": {
+      "docker": 198.850374,
+      "tug": 44.778382
+    }
+  },
+  {
+    "scenario": "run",
+    "metric": "run --rm true (no net) mean",
+    "unit": "ms",
+    "values": {
+      "docker": 167.78041399999998,
+      "tug": 32.624953999999995
+    }
+  },
+  {
+    "scenario": "logs",
+    "metric": "logs read 64 MiB",
+    "unit": "MiB/s",
+    "values": {
+      "docker": 133.5206977385913,
+      "tug": 255.76780059215127
+    }
+  },
+  {
+    "scenario": "logs",
+    "metric": "bytes read",
+    "unit": "",
+    "values": {
+      "docker": 67174464.0,
+      "tug": 67174464.0
+    }
+  },
+  {
+    "scenario": "logs",
+    "metric": "logs read 100k lines p50",
+    "unit": "ms",
+    "values": {
+      "docker": 216.745316,
+      "tug": 16.079667999999998
+    }
+  }
+]

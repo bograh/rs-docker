@@ -1,0 +1,22 @@
+[13:09:05] suite start: env harness cpu final
+[13:09:05] env
+[13:09:15] harness latency+logs round 1 (tug first)
+[13:09:49] harness latency+logs round 2 (docker first)
+[13:10:22] harness latency+logs round 3 (tug first)
+[13:10:54] harness latency+logs round 4 (docker first)
+[13:11:32] harness latency+logs round 5 (tug first)
+[13:12:11] harness latency+logs round 6 (docker first)
+[13:12:52] harness latency+logs round 7 (tug first)
+[13:13:21] harness latency+logs round 8 (docker first)
+[13:13:51] harness latency+logs round 9 (tug first)
+[13:14:22] harness latency+logs round 10 (docker first)
+[13:14:51] harness memory round 1 (tug first)
+[13:15:23] harness memory round 2 (docker first)
+[13:15:56] harness memory round 3 (tug first)
+[13:16:27] harness memory round 4 (docker first)
+[13:17:02] harness memory round 5 (tug first)
+[13:17:36] cpu round 1
+[13:21:30] cpu round 2
+[13:25:22] cpu round 3
+[13:28:41] idle memory after the suite
+[13:28:57] suite done

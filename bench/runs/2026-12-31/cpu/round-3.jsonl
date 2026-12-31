@@ -1,0 +1,6 @@
+{"engine":"tug","net":"none","runs":100,"wallS":1.439541,"busyCpuS":0.93,"daemonCpuS":0.23}
+{"engine":"docker","net":"none","runs":100,"wallS":11.794019,"busyCpuS":11.75,"daemonCpuS":4.17}
+{"engine":"tug","net":"bridge","runs":100,"wallS":2.953494,"busyCpuS":3.37,"daemonCpuS":1.02}
+{"engine":"docker","net":"bridge","runs":100,"wallS":20.323123,"busyCpuS":16.03,"daemonCpuS":5.96}
+{"engine":"tug","idle50DaemonCpuS60":0}
+{"engine":"docker","idle50DaemonCpuS60":0.06}
