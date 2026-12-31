@@ -1,4 +1,5 @@
 //! The v1 HTTP API.
+pub mod build;
 pub mod containers;
 pub mod images;
 pub mod streams;
@@ -37,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/volumes/{name}", get(volumes::inspect).delete(volumes::remove))
         // Static routes win over the wildcard below in axum's matcher.
+        .route("/v1/build", post(build::build))
         .route("/v1/images/pull", post(images::pull))
         .route("/v1/images/prune", post(images::prune))
         .route("/v1/containers", get(containers::list).post(containers::create))

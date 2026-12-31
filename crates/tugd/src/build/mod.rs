@@ -16,6 +16,8 @@ use crate::container::lifecycle::kill_and_wait_blocking;
 use crate::daemon::{AppState, Daemon};
 use crate::sys;
 
+pub mod context;
+pub mod driver;
 pub mod fsops;
 pub mod leases;
 pub mod run;
