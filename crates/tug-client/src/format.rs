@@ -2,7 +2,7 @@
 //! parsing of size flags such as `--memory`.
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tug_api::container::{ContainerState, ContainerStatus, PortMapping};
+use tug_api::container::{ContainerState, ContainerStatus, HealthStatus, PortMapping};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -85,10 +85,17 @@ pub fn human_ago(ns: u64, now_ns: u64) -> String {
 pub fn status_text(s: &ContainerState, now_ns: u64) -> String {
     match s.status {
         ContainerStatus::Created => "Created".to_string(),
-        ContainerStatus::Running => match s.started_at {
-            Some(t) => format!("Up {}", human_duration(now_ns.saturating_sub(t))),
-            None => "Up".to_string(),
-        },
+        ContainerStatus::Running => {
+            let up = match s.started_at {
+                Some(t) => format!("Up {}", human_duration(now_ns.saturating_sub(t))),
+                None => "Up".to_string(),
+            };
+            match s.health.as_ref().map(|h| h.status) {
+                Some(HealthStatus::Starting) => format!("{up} (health: starting)"),
+                Some(health) => format!("{up} ({health})"),
+                None => up,
+            }
+        }
         ContainerStatus::Exited => ended_text("Exited", s, now_ns),
         ContainerStatus::Restarting => ended_text("Restarting", s, now_ns),
         ContainerStatus::Dead => "Dead".to_string(),
@@ -241,6 +248,7 @@ pub fn repo_and_tag(r: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tug_api::container::Health;
 
     const S: u64 = NANOS_PER_SEC;
 
@@ -318,6 +326,21 @@ mod tests {
         assert_eq!(status_text(&restarting, now), "Restarting (3) 2 seconds ago");
         let dead = ContainerState { status: ContainerStatus::Dead, ..base };
         assert_eq!(status_text(&dead, now), "Dead");
+
+        let with_health = |status, health| ContainerState {
+            status,
+            health: Some(Health { status: health, ..Health::starting() }),
+            ..running.clone()
+        };
+        for (health, want) in [
+            (HealthStatus::Starting, "Up 5 minutes (health: starting)"),
+            (HealthStatus::Healthy, "Up 5 minutes (healthy)"),
+            (HealthStatus::Unhealthy, "Up 5 minutes (unhealthy)"),
+        ] {
+            assert_eq!(status_text(&with_health(ContainerStatus::Running, health), now), want);
+        }
+        let stale = with_health(ContainerStatus::Exited, HealthStatus::Unhealthy);
+        assert_eq!(status_text(&stale, now), "Exited (0)");
     }
 
     #[test]

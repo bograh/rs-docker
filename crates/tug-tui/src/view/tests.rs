@@ -3,6 +3,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
+use tug_api::container::{Health, HealthStatus};
 use tug_api::stream::Frame;
 
 use super::draw;
@@ -72,6 +73,14 @@ fn containers_at_80x24() {
         &["", " enter open  l logs  e shell  s stop  r restart  d remove  / filter  ? help"],
     );
     assert_eq!(screen(&with_stats(80, 24)), expected);
+}
+
+#[test]
+fn health_suffix_is_not_cut_off() {
+    let mut state = loaded(120, 40);
+    state.containers[0].state.started_at = Some(NOW - 600 * S);
+    state.containers[0].state.health = Some(Health { status: HealthStatus::Unhealthy, ..Health::starting() });
+    assert!(screen(&state).join("\n").contains("Up 10 minutes (unhealthy)"));
 }
 
 #[test]

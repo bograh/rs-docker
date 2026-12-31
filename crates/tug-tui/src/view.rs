@@ -199,11 +199,13 @@ fn containers(state: &State, buf: &mut Buffer, body: Rect, now_ns: u64) {
         .collect();
 
     // Name, image and status share what the fixed columns leave.
+    // A health suffix must not be cut off.
+    let status_cap = if rows.iter().any(|c| running(c) && c.state.health.is_some()) { 40 } else { 24 };
     let column = |i: usize| cells.iter().map(move |row| row[i].as_str());
     let mut flexible = [
         natural("NAME", column(0), 20),
         if show_image { natural("IMAGE", column(1), 24) } else { 0 },
-        natural("STATUS", column(2), 24),
+        natural("STATUS", column(2), status_cap),
     ];
     let columns = 4 + usize::from(show_image) + usize::from(show_ports);
     let fixed = 1 + CPU_WIDTH + MEM_WIDTH + GAP * (columns - 1) + if show_ports { 12 } else { 0 };

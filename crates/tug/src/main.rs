@@ -8,9 +8,11 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use hyper::Method;
 use tug_api::container::{
-    ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, ImageDeleteResponse,
-    LogOptions, MountSpec, NetworkSetting, PortMapping, RestartPolicy, RestartPolicyName, StatsSample, WaitResponse,
+    ContainerCreate, ContainerInspect, ContainerSummary, CreateResponse, ExecCreate, ExecStarted, HealthConfig,
+    ImageDeleteResponse, LogOptions, MountSpec, NetworkSetting, PortMapping, RestartPolicy, RestartPolicyName,
+    StatsSample, WaitResponse,
 };
+use tug_api::duration::parse_duration;
 use tug_api::image::{ImageSummary, PullProgress, PullRequest};
 use tug_api::size::parse_log_size;
 use tug_api::stream::{Frame, FrameDecoder};
@@ -242,6 +244,27 @@ pub struct CreateFlags {
     /// Restart policy: `no`, `on-failure[:N]`, `always` or `unless-stopped`.
     #[arg(long, value_name = "POLICY")]
     pub restart: Option<String>,
+    /// Command to run to check health, by `/bin/sh -c`.
+    #[arg(long, value_name = "CMD")]
+    pub health_cmd: Option<String>,
+    /// Time between health checks (`30s`, `1m30s`, …).
+    #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+    pub health_interval: Option<String>,
+    /// Longest a health check may run.
+    #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+    pub health_timeout: Option<String>,
+    /// Startup time in which failed checks don't count.
+    #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+    pub health_start_period: Option<String>,
+    /// Time between health checks during the start period.
+    #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+    pub health_start_interval: Option<String>,
+    /// Consecutive failures that make the container unhealthy.
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    pub health_retries: Option<i64>,
+    /// Turn off the image's healthcheck.
+    #[arg(long)]
+    pub no_healthcheck: bool,
     /// Keep stdin open.
     #[arg(short = 'i', long)]
     pub interactive: bool,
@@ -302,6 +325,44 @@ impl CreateFlags {
         Ok(Some(RestartPolicy { name, maximum_retry_count }))
     }
 
+    /// The `--health-*` and `--no-healthcheck` flags, as Docker reads them: a flag counts when its
+    /// value is not empty or zero. `None` when nothing asks for a change to the image's healthcheck.
+    fn healthcheck(&self) -> Result<Option<HealthConfig>, String> {
+        let negative = |flag: &str| format!("--health-{flag} cannot be negative");
+        let duration = |flag: &str, value: &Option<String>| -> Result<u64, String> {
+            let Some(value) = value else { return Ok(0) };
+            if value.starts_with('-') {
+                return Err(negative(flag));
+            }
+            let parsed = parse_duration(value)
+                .map_err(|e| format!("invalid argument {value:?} for \"--health-{flag}\" flag: {e}"))?;
+            // `parse_duration` rejects anything over `i64::MAX` ns.
+            Ok(u64::try_from(parsed.as_nanos()).unwrap_or(u64::MAX))
+        };
+        let interval = duration("interval", &self.health_interval)?;
+        let timeout = duration("timeout", &self.health_timeout)?;
+        let start_period = duration("start-period", &self.health_start_period)?;
+        let start_interval = duration("start-interval", &self.health_start_interval)?;
+        let retries = self.health_retries.unwrap_or(0);
+        if retries < 0 {
+            return Err(negative("retries"));
+        }
+        let retries = u32::try_from(retries).unwrap_or(u32::MAX);
+        let test = match self.health_cmd.as_deref() {
+            Some(cmd) if !cmd.is_empty() => vec!["CMD-SHELL".to_string(), cmd.to_string()],
+            _ => Vec::new(),
+        };
+        let config = HealthConfig { test, interval, timeout, start_period, start_interval, retries };
+        let given = config != HealthConfig::default();
+        if self.no_healthcheck {
+            if given {
+                return Err("--no-healthcheck conflicts with --health-* options".to_string());
+            }
+            return Ok(Some(HealthConfig { test: vec!["NONE".to_string()], ..config }));
+        }
+        Ok(given.then_some(config))
+    }
+
     pub fn to_request(&self, image: String, cmd: Vec<String>) -> Result<ContainerCreate, String> {
         let mut env = Vec::with_capacity(self.env.len());
         for e in &self.env {
@@ -353,7 +414,7 @@ impl CreateFlags {
             log: self.log_options()?,
             security_opt: self.security_opt.clone(),
             restart_policy: self.restart_policy()?,
-            healthcheck: None,
+            healthcheck: self.healthcheck()?,
         })
     }
 }
@@ -701,11 +762,12 @@ fn line(out: &mut dyn Write, text: &str, inline: &mut bool) {
     *inline = false;
 }
 
-/// The create request, or the error message and exit code. A bad `--log-opt` or
-/// `--restart` exits 125.
+/// The create request, or the error message and exit code. A bad `--log-opt`, `--restart`
+/// or `--health-*` flag exits 125.
 fn create_request(args: &CreateArgs) -> Result<ContainerCreate, (String, i32)> {
     args.flags.log_options().map_err(|e| (e, 125))?;
     args.flags.restart_policy().map_err(|e| (e, 125))?;
+    args.flags.healthcheck().map_err(|e| (e, 125))?;
     args.flags.to_request(args.image.clone(), args.cmd.clone()).map_err(|e| (e, 1))
 }
 
@@ -1267,6 +1329,62 @@ mod tests {
             let args = create_args(&["tug", "create", "--restart", value, "alpine"]);
             let (e, code) = create_request(&args).unwrap_err();
             assert_eq!((e, code), (format!("invalid restart policy \"{value}\""), 125));
+        }
+    }
+
+    #[test]
+    fn health_flags_build_the_request() {
+        let health = |flags: &[&str]| {
+            let argv = [&["tug", "create"], flags, &["alpine"]].concat();
+            create_request(&create_args(&argv)).unwrap().healthcheck
+        };
+        let shell = |cmd: &str| vec!["CMD-SHELL".to_string(), cmd.to_string()];
+        let flags = ["--health-cmd", "test -f /tmp/ok", "--health-interval", "1s", "--health-retries", "2"];
+        let want =
+            HealthConfig { test: shell("test -f /tmp/ok"), interval: 1_000_000_000, retries: 2, ..Default::default() };
+        assert_eq!(health(&flags), Some(want.clone()));
+        let flags = [
+            "--health-interval=1m30s",
+            "--health-timeout=500ms",
+            "--health-start-period=2s",
+            "--health-start-interval=3ms",
+        ];
+        let want_durations = HealthConfig {
+            interval: 90_000_000_000,
+            timeout: 500_000_000,
+            start_period: 2_000_000_000,
+            start_interval: 3_000_000,
+            ..Default::default()
+        };
+        assert_eq!(health(&flags), Some(want_durations));
+        let none = HealthConfig { test: vec!["NONE".to_string()], ..Default::default() };
+        assert_eq!(health(&["--no-healthcheck"]), Some(none.clone()));
+        assert_eq!(health(&["--no-healthcheck", "--health-cmd", "", "--health-retries", "0"]), Some(none));
+        assert_eq!(health(&[]), None);
+        assert_eq!(health(&["--health-interval", "0s"]), None);
+
+        let argv = [&["tug", "run"], &["--health-cmd", "test -f /tmp/ok"][..], &["alpine"]].concat();
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(a) => assert_eq!(a.create.flags.healthcheck().unwrap().unwrap().test, want.test),
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_health_flags_exit_125() {
+        let cases: [(&[&str], &str); 4] = [
+            (&["--no-healthcheck", "--health-cmd", "x"], "--no-healthcheck conflicts with --health-* options"),
+            (&["--health-timeout", "-1s"], "--health-timeout cannot be negative"),
+            (&["--health-retries", "-1"], "--health-retries cannot be negative"),
+            (
+                &["--health-interval", "abc"],
+                r#"invalid argument "abc" for "--health-interval" flag: time: invalid duration "abc""#,
+            ),
+        ];
+        for (flags, message) in cases {
+            let argv = [&["tug", "create"], flags, &["alpine"]].concat();
+            let (e, code) = create_request(&create_args(&argv)).unwrap_err();
+            assert_eq!((e.as_str(), code), (message, 125));
         }
     }
 
