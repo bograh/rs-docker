@@ -250,6 +250,22 @@ async fn follow(run_dir: &Path, out: &mpsc::Sender<BuildEvent>) -> Result<i32, R
     let mut killed = false;
 
     while outcome.is_none() || (follower.is_some() && !killed) {
+        // Before waiting: a kill requested up front (the follower failed to open) or by the
+        // previous pass must not wait for the container to exit on its own.
+        if kill && !killed {
+            killed = true;
+            if outcome.is_none() {
+                let sock = sock.clone();
+                // Awaited: nothing blocking outlives `follow`.
+                if let Err(e) = tokio::task::spawn_blocking(move || kill_and_wait_blocking(&sock)).await {
+                    tracing::warn!("{}: killing the RUN container: {e}", run_dir.display());
+                }
+            }
+            if outcome.is_some() {
+                // Every branch below may now be disabled.
+                break;
+            }
+        }
         tokio::select! {
             o = &mut watch, if outcome.is_none() => {
                 outcome = Some(o);
@@ -280,16 +296,6 @@ async fn follow(run_dir: &Path, out: &mpsc::Sender<BuildEvent>) -> Result<i32, R
                 };
                 if !chunk.is_empty() && out.send(BuildEvent::Output { text: chunk }).await.is_err() {
                     kill = true;
-                }
-            }
-        }
-        if kill && !killed {
-            killed = true;
-            if outcome.is_none() {
-                let sock = sock.clone();
-                // Awaited: nothing blocking outlives `follow`.
-                if let Err(e) = tokio::task::spawn_blocking(move || kill_and_wait_blocking(&sock)).await {
-                    tracing::warn!("{}: killing the RUN container: {e}", run_dir.display());
                 }
             }
         }
