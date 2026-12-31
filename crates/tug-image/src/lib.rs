@@ -4,6 +4,7 @@ pub mod auth;
 mod chain;
 mod digest;
 mod error;
+pub mod layer;
 pub mod oci;
 mod platform;
 mod reference;

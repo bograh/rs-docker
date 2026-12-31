@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::error::{IoContext, Result, RuntimeError};
 use crate::sys;
@@ -16,9 +17,28 @@ use crate::sys;
 /// The kernel copies mount options into a single page.
 const MAX_OPTIONS: usize = 4095;
 
+/// Options for build-step overlays, set whatever the kernel's defaults are: the upper then holds
+/// only whiteouts, opaque markers and full copies, never redirects or metadata-only copy-ups.
+pub const BUILD_OPTIONS: &str = "redirect_dir=off,metacopy=off,index=off";
+
+/// How long `unmount_sync` retries EBUSY, and how often.
+const UNMOUNT_RETRY_FOR: Duration = Duration::from_secs(2);
+const UNMOUNT_RETRY_EVERY: Duration = Duration::from_millis(50);
+
 /// Mount an overlay at `target` (created if missing) from `lowers_top_first` (image layer
 /// dirs, topmost first) with `upper`/`work` (created if missing).
 pub fn mount_overlay(lowers_top_first: &[PathBuf], upper: &Path, work: &Path, target: &Path) -> Result<()> {
+    mount_overlay_with(lowers_top_first, upper, work, target, "")
+}
+
+/// `mount_overlay` with `extra` comma-separated options (such as `BUILD_OPTIONS`) appended.
+pub fn mount_overlay_with(
+    lowers_top_first: &[PathBuf],
+    upper: &Path,
+    work: &Path,
+    target: &Path,
+    extra: &str,
+) -> Result<()> {
     if lowers_top_first.is_empty() {
         return Err(RuntimeError::InvalidSpec("overlay needs at least one lower layer".into()));
     }
@@ -39,7 +59,7 @@ pub fn mount_overlay(lowers_top_first: &[PathBuf], upper: &Path, work: &Path, ta
         })
         .collect::<Result<Vec<File>>>()?;
     let fds: Vec<RawFd> = lowers.iter().map(|f| f.as_raw_fd()).collect();
-    let options = build_options(&fds, upper, work)?;
+    let options = build_options(&fds, upper, work, extra)?;
     // nodev: there is no device cgroup filter, so device nodes in an image (or created by
     // anyone) must not be usable from the rootfs.
     sys::mount(Some(Path::new("overlay")), target, Some("overlay"), libc::MS_NODEV, Some(&options))
@@ -55,15 +75,36 @@ pub fn unmount(target: &Path) -> Result<()> {
     }
 }
 
+/// Unmount `target` synchronously (`umount2` with no flags), so nothing can write through it
+/// afterwards. Not mounted (or missing) is not an error. EBUSY is retried every 50 ms for up
+/// to 2 s, then returned.
+pub fn unmount_sync(target: &Path) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        match sys::umount2(target, 0) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && start.elapsed() < UNMOUNT_RETRY_FOR => {
+                std::thread::sleep(UNMOUNT_RETRY_EVERY);
+            }
+            Err(e) => return Err(e).ctx(format!("unmount {}", target.display())),
+        }
+    }
+}
+
 /// Whether `target` is a mount point in this process's mount namespace.
 pub fn is_mounted(target: &Path) -> Result<bool> {
     let info = fs::read_to_string("/proc/self/mountinfo").ctx("read /proc/self/mountinfo")?;
     Ok(mountinfo_has(&info, target))
 }
 
-fn build_options(lower_fds: &[RawFd], upper: &Path, work: &Path) -> Result<String> {
+fn build_options(lower_fds: &[RawFd], upper: &Path, work: &Path, extra: &str) -> Result<String> {
     let lower: Vec<String> = lower_fds.iter().map(|fd| format!("/proc/self/fd/{fd}")).collect();
-    let options = format!("lowerdir={},upperdir={},workdir={}", lower.join(":"), upper.display(), work.display());
+    let mut options = format!("lowerdir={},upperdir={},workdir={}", lower.join(":"), upper.display(), work.display());
+    if !extra.is_empty() {
+        options.push(',');
+        options.push_str(extra);
+    }
     if options.len() > MAX_OPTIONS {
         return Err(RuntimeError::InvalidSpec(format!(
             "{} layers exceed the overlay mount option limit",
@@ -111,14 +152,33 @@ mod tests {
 
     #[test]
     fn options_use_fd_paths() {
-        let o = build_options(&[5, 6], Path::new("/c/upper"), Path::new("/c/work")).unwrap();
+        let o = build_options(&[5, 6], Path::new("/c/upper"), Path::new("/c/work"), "").unwrap();
         assert_eq!(o, "lowerdir=/proc/self/fd/5:/proc/self/fd/6,upperdir=/c/upper,workdir=/c/work");
     }
 
     #[test]
     fn too_many_layers_is_an_error() {
         let fds = vec![1000; 300];
-        assert!(matches!(build_options(&fds, Path::new("/u"), Path::new("/w")), Err(RuntimeError::InvalidSpec(_))));
+        assert!(matches!(build_options(&fds, Path::new("/u"), Path::new("/w"), ""), Err(RuntimeError::InvalidSpec(_))));
+    }
+
+    #[test]
+    fn options_append_extra() {
+        let o = build_options(&[5], Path::new("/c/upper"), Path::new("/c/work"), BUILD_OPTIONS).unwrap();
+        assert_eq!(
+            o,
+            "lowerdir=/proc/self/fd/5,upperdir=/c/upper,workdir=/c/work,redirect_dir=off,metacopy=off,index=off"
+        );
+        // The length check covers the extra options: fits without them, not with them.
+        let fds = vec![1000; 200];
+        let base = build_options(&fds, Path::new("/u"), Path::new("/w"), "").unwrap();
+        let extra = "x".repeat(MAX_OPTIONS - base.len());
+        assert!(matches!(
+            build_options(&fds, Path::new("/u"), Path::new("/w"), &extra),
+            Err(RuntimeError::InvalidSpec(_))
+        ));
+        let fits = "x".repeat(MAX_OPTIONS - base.len() - 1);
+        assert_eq!(build_options(&fds, Path::new("/u"), Path::new("/w"), &fits).unwrap().len(), MAX_OPTIONS);
     }
 
     #[test]
@@ -144,5 +204,35 @@ mod tests {
         assert!(mountinfo_has(info, Path::new("/tmp/a b/merged")));
         assert!(!mountinfo_has(info, Path::new("/tmp/a")));
         assert!(!is_mounted(Path::new("/definitely/not/mounted")).unwrap());
+    }
+}
+
+#[cfg(all(test, feature = "root-tests"))]
+mod root_tests {
+    use super::*;
+
+    /// Root only: umount2 refuses an unprivileged caller with EPERM before looking at the path.
+    #[test]
+    fn unmount_sync_of_an_unmounted_path_is_ok() {
+        let d = tempfile::tempdir().unwrap();
+        unmount_sync(d.path()).unwrap();
+        unmount_sync(&d.path().join("missing")).unwrap();
+    }
+
+    #[test]
+    fn build_options_mount_and_unmount_sync() {
+        let base = tempfile::tempdir().unwrap();
+        let lower = base.path().join("lower");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("f"), "lower").unwrap();
+        let (upper, work, merged) = (base.path().join("upper"), base.path().join("work"), base.path().join("merged"));
+        mount_overlay_with(std::slice::from_ref(&lower), &upper, &work, &merged, BUILD_OPTIONS).unwrap();
+        assert!(is_mounted(&merged).unwrap());
+        assert_eq!(fs::read_to_string(merged.join("f")).unwrap(), "lower");
+        fs::write(merged.join("new"), "x").unwrap();
+        unmount_sync(&merged).unwrap();
+        assert!(!is_mounted(&merged).unwrap());
+        assert_eq!(fs::read_to_string(upper.join("new")).unwrap(), "x");
+        unmount_sync(&merged).unwrap();
     }
 }

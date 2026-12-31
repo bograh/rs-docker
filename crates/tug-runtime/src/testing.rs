@@ -19,7 +19,7 @@ use crate::spec::{Cleanup, NetworkMode, ProcessSpec, RuntimeSpec};
 pub const TEST_CGROUP_PARENT: &str = "/sys/fs/cgroup/tug-test";
 pub const HOSTNAME: &str = "tug-test";
 /// Copied from the host into the image's `/bin` (with their libraries).
-pub const BINARIES: [&str; 9] = ["sh", "cat", "sleep", "id", "dd", "mknod", "nc", "true", "unshare"];
+pub const BINARIES: [&str; 11] = ["sh", "cat", "sleep", "id", "dd", "mknod", "nc", "true", "unshare", "mkdir", "rm"];
 /// The image's real passwd; `/etc/passwd` is an absolute symlink to it.
 pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
                           app:x:1000:1000:app:/home/app:/bin/sh\n\
@@ -33,7 +33,7 @@ pub fn unique_id(tag: &str) -> String {
     format!("{tag}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-const BIN_LAYER: &str = "tug-test-layer-bin-v4";
+const BIN_LAYER: &str = "tug-test-layer-bin-v5";
 const ETC_LAYER: &str = "tug-test-layer-etc-v1";
 
 /// Commit the fixture image's layers to `store` (idempotent); returns layer dirs top-first.
