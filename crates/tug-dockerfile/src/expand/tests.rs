@@ -45,8 +45,30 @@ fn variables() {
 
 #[test]
 fn literal_dollars() {
-    for raw in ["$", "a$", "$.", "$-x", "$ A", "$1", "$$", "a$/b"] {
+    for raw in ["$", "a$", "$.", "$ A", "a$/b", "$%", "$:"] {
         assert_eq!(w(raw), raw);
+    }
+}
+
+/// Positional and special parameters are names that are never set (BuildKit's `processName`).
+#[test]
+fn special_parameters() {
+    for (raw, out) in [
+        ("$1", ""),
+        ("$10x", "x"),
+        ("costs $5", "costs "),
+        ("a$$b", "ab"),
+        ("$-x", "x"),
+        ("$@$*$#$?$!$0.", "."),
+        ("$1A", "A"),
+        ("${1}", ""),
+        ("${10}x", "x"),
+        ("${1:-d}", "d"),
+        ("${@-d}", "d"),
+        ("${1:+x}", ""),
+        ("\"$1\"", ""),
+    ] {
+        assert_eq!(w(raw), out, "{raw:?}");
     }
 }
 
@@ -139,7 +161,10 @@ fn splitting() {
     assert_eq!(ws("\"$S\" 'a b' c\\ d"), [" x  y ", "a b", "c d"]);
     assert_eq!(ws("${U:-a b}"), ["a", "b"]);
     assert_eq!(ws("\"${U:-a b}\""), ["a b"]);
-    assert_eq!(ws("\"\" '' $E $U ${U}"), ["", ""]);
+    // Empty words are dropped, quoted or not.
+    assert_eq!(ws("\"\" '' $E $U ${U}"), Vec::<String>::new());
+    assert_eq!(ws("a \"\" b"), ["a", "b"]);
+    assert_eq!(ws("\"$E\"x"), ["x"]);
     assert_eq!(ws("x$E"), ["x"]);
     assert!(ws("").is_empty());
 }

@@ -85,6 +85,20 @@ fn continuations() {
 }
 
 #[test]
+fn a_doubled_escape_does_not_continue() {
+    // The Docker docs' Windows example.
+    let file = ok("FROM a\nCOPY testfile.txt c:\\\\\nRUN dir c:\\\n");
+    let ins = &file.stages[0].instructions;
+    assert_eq!(ins.len(), 2);
+    assert_eq!(ins[0].kind, Kind::Copy(copy(&["testfile.txt"], "c:\\\\")));
+    assert_eq!(ins[1].kind, Kind::Run(shell("dir c:")));
+    let file = ok("# escape=`\nFROM a\nRUN a``\nUSER u");
+    assert_eq!(file.stages[0].instructions[0].kind, Kind::Run(shell("a``")));
+    // A line of only the escape still continues.
+    assert_eq!(one("RUN a \\\n\\\n b"), Kind::Run(shell("a  b")));
+}
+
+#[test]
 fn empty_continuation_lines_warn_once() {
     let file = ok("FROM a\nRUN a \\\n\n  \n b\nRUN c \\\n\n d\n");
     assert_eq!(file.warnings, [EMPTY_CONTINUATION]);
@@ -199,6 +213,13 @@ fn copy_and_add() {
     };
     assert_eq!(one(r#"COPY --from=build --chown="u: g" --chmod=$M --link a b"#), Kind::Copy(flags.clone()));
     assert_eq!(one(r#"COPY --link=true --chmod=$M --chown="u: g" --from=build ["a", "b"]"#), Kind::Copy(flags));
+    // `--from` is dequoted, never expanded.
+    let from = |f: &str| CopyArgs { from: Some(f.into()), ..copy(&["a"], "b") };
+    assert_eq!(one(r#"COPY --from="build" a b"#), Kind::Copy(from("build")));
+    assert_eq!(one(r#"COPY --from='x y' a b"#), Kind::Copy(from("x y")));
+    for bad in ["COPY --from=$S a b", "COPY --from=${S:-x} a b", "COPY --from='$S' a b"] {
+        assert_eq!(err(bad), FROM_EXPANSION, "{bad}");
+    }
     assert_eq!(one(r#"COPY ["a b", "c d"]"#), Kind::Copy(copy(&["a b"], "c d")));
     assert_eq!(one("COPY ['a', 'b']"), Kind::Copy(copy(&["['a',"], "'b']")));
     assert_eq!(
@@ -332,7 +353,11 @@ fn heredocs_are_refused() {
     {
         assert_eq!(err(bad), "heredocs are not supported yet", "{bad}");
     }
-    for fine in ["echo $((1<<2))", "cat <<< x", "echo \"<<EOF\"", "a << b"] {
+    // BuildKit lets blanks follow a bare `<<`.
+    for bad in ["RUN a << b", "RUN cat << 'EOF' > /x", "RUN 3<< EOF", "COPY << X /a"] {
+        assert_eq!(err(bad), "heredocs are not supported yet", "{bad}");
+    }
+    for fine in ["echo $((1<<2))", "cat <<< x", "echo \"<<EOF\"", "a <<- b", "a <<", "a << <b"] {
         assert_eq!(one(&format!("RUN {fine}")), Kind::Run(shell(fine)));
     }
     assert_eq!(one(r#"RUN ["<<EOF"]"#), Kind::Run(exec(&["<<EOF"])));

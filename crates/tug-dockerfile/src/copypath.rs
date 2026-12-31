@@ -65,23 +65,22 @@ pub enum Target {
     Extract(String),
 }
 
-/// The error for a source that matches nothing; `from` is for `COPY --from`.
+/// The error for a source without wildcards that doesn't exist; `from` is for `COPY --from`. A wildcard source that
+/// matches nothing is not an error (BuildKit's `AllowEmptyWildcard`): it adds no match.
 pub fn not_found(src: &str, from: bool) -> String {
     let context = if from { "" } else { "file not found in build context or excluded by .dockerignore: " };
     format!("COPY failed: {context}stat {src}: file does not exist")
 }
 
 /// One target for each match, in order. `dest_exists_as_dir` tells whether a path is a directory in the image;
-/// `kind` is `COPY` or `ADD`.
+/// `kind` is `COPY` or `ADD`. No matches (every source a wildcard that matched nothing) is an empty plan: the step
+/// writes nothing, not even the destination.
 pub fn plan(
     matches: &[Match],
     dest: &Dest,
     dest_exists_as_dir: &dyn Fn(&str) -> bool,
     kind: &str,
 ) -> Result<Vec<Target>, String> {
-    if matches.is_empty() {
-        return Err("no source files were specified".into());
-    }
     if matches.len() > 1 && !dest.is_dir {
         return Err(format!(
             "When using {kind} with more than one source file, the destination must be a directory and end with a /"

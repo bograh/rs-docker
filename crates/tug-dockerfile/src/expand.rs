@@ -1,8 +1,16 @@
 //! Docker's shell-word processing (BuildKit's `shell.Lex`): quotes, escapes and `$` substitution.
 //!
-//! The words are the parser's raw ones. Which instructions expand is the caller's rule: FROM, COPY, ADD, ENV, ARG
-//! values, LABEL, EXPOSE, VOLUME, USER, WORKDIR, STOPSIGNAL and the flags of COPY and ADD go through here (flag
-//! values are raw too, so this also dequotes them); RUN, CMD, ENTRYPOINT, SHELL, HEALTHCHECK and ONBUILD don't.
+//! The words are the parser's raw ones. Which instructions expand is the caller's rule, BuildKit's:
+//! - FROM, COPY, ADD, EXPOSE, VOLUME, USER, WORKDIR and STOPSIGNAL go through here;
+//! - ENV and LABEL, keys and values both. All the pairs of one ENV are expanded against the env from before the
+//!   instruction, so `ENV A=1 B=$A` gives `B` the old `A`;
+//! - ARG defaults, but not ARG names;
+//! - the flags of COPY and ADD (flag values are raw too, so this also dequotes them), except COPY's `--from`, which
+//!   the parser dequotes and never expands;
+//! - not RUN, CMD, ENTRYPOINT, SHELL, HEALTHCHECK or ONBUILD.
+//!
+//! `$1`, `$10` and the special parameters `$@ $* $# $? $- $$ $! $0` are names that are never set, so they expand to
+//! nothing, also as `${1}`.
 
 use std::iter::Peekable;
 use std::mem;
@@ -19,8 +27,8 @@ pub fn word(raw: &str, escape: char, lookup: Lookup<'_>) -> Result<String, Strin
     Lex::new(raw, escape, lookup).run(false).map(|sink| sink.current)
 }
 
-/// Expands `raw` and splits it on unquoted whitespace, including what an unquoted expansion produced. `""` is an
-/// empty word; an unquoted expansion of nothing is no word.
+/// Expands `raw` and splits it on unquoted whitespace, including what an unquoted expansion produced. As in
+/// BuildKit, an empty word is dropped: `""` and an expansion of nothing give no word.
 pub fn words(raw: &str, escape: char, lookup: Lookup<'_>) -> Result<Vec<String>, String> {
     let mut sink = Lex::new(raw, escape, lookup).run(true)?;
     sink.end_word();
@@ -31,18 +39,16 @@ struct Sink {
     split: bool,
     done: Vec<String>,
     current: String,
-    in_word: bool,
 }
 
 impl Sink {
     fn new(split: bool) -> Self {
-        Sink { split, done: Vec::new(), current: String::new(), in_word: false }
+        Sink { split, done: Vec::new(), current: String::new() }
     }
 
     /// Text that was quoted or escaped: never split.
     fn quoted(&mut self, s: &str) {
         self.current.push_str(s);
-        self.in_word = true;
     }
 
     /// Unquoted text.
@@ -52,13 +58,12 @@ impl Sink {
                 self.end_word();
             } else {
                 self.current.push(c);
-                self.in_word = true;
             }
         }
     }
 
     fn end_word(&mut self) {
-        if mem::take(&mut self.in_word) {
+        if !self.current.is_empty() {
             self.done.push(mem::take(&mut self.current));
         }
     }
@@ -132,8 +137,27 @@ impl<'a> Lex<'a> {
         }
     }
 
-    fn name(&mut self) -> String {
+    /// A name after `$` or `${`, and its value. A leading digit run (`1`, `10`) or one of `@*#?-$!0` is a special
+    /// parameter, which is never set.
+    fn name(&mut self) -> (String, Option<String>) {
         let mut name = String::new();
+        let special = match self.chars.peek() {
+            Some(c) if c.is_ascii_digit() => {
+                while let Some(c) = self.chars.next_if(char::is_ascii_digit) {
+                    name.push(c);
+                }
+                true
+            }
+            Some(&c) if "@*#?-$!".contains(c) => {
+                name.push(c);
+                self.chars.next();
+                true
+            }
+            _ => false,
+        };
+        if special {
+            return (name, None);
+        }
         while let Some(&c) = self.chars.peek() {
             let fits = c == '_' || c.is_alphabetic() || (!name.is_empty() && c.is_numeric());
             if !fits {
@@ -142,21 +166,22 @@ impl<'a> Lex<'a> {
             name.push(c);
             self.chars.next();
         }
-        name
+        let value = if name.is_empty() { None } else { (self.lookup)(&name) };
+        (name, value)
     }
 
     /// What follows a `$`. A `$` that no name or `{` follows is literal.
     fn dollar(&mut self) -> Result<String, String> {
         if self.chars.next_if_eq(&'{').is_none() {
-            let name = self.name();
-            return Ok(if name.is_empty() { "$".into() } else { (self.lookup)(&name).unwrap_or_default() });
+            let (name, value) = self.name();
+            return Ok(if name.is_empty() { "$".into() } else { value.unwrap_or_default() });
         }
         match self.chars.peek() {
             None => return Err(MISSING_BRACE.into()),
             Some('{' | '}' | ':') => return Err("syntax error: bad substitution".into()),
             Some(_) => {}
         }
-        let name = self.name();
+        let (name, value) = self.name();
         if name.is_empty() {
             return Err("syntax error: bad substitution".into());
         }
@@ -168,10 +193,10 @@ impl<'a> Lex<'a> {
         }
         match op {
             None => Err(MISSING_BRACE.into()),
-            Some('}') if !colon => Ok((self.lookup)(&name).unwrap_or_default()),
+            Some('}') if !colon => Ok(value.unwrap_or_default()),
             Some(op @ ('-' | '+')) => {
                 let alternative = self.until_brace()?;
-                let value = (self.lookup)(&name).filter(|v| !(colon && v.is_empty()));
+                let value = value.filter(|v| !(colon && v.is_empty()));
                 Ok(match (op, value) {
                     ('-', Some(value)) => value,
                     ('-', None) | ('+', Some(_)) => alternative,

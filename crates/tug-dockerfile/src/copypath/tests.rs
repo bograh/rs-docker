@@ -104,7 +104,12 @@ fn several_matches_need_a_directory() {
 
 #[test]
 fn nothing_matched() {
-    assert!(run("COPY", &[], "/x/").is_err());
+    // Every source was a wildcard that matched nothing, as `COPY package.json yarn.lock* ./` would give if
+    // package.json were a wildcard too: a no-op.
+    assert_eq!(run("COPY", &[], "/x/"), Ok(vec![]));
+    assert_eq!(run("COPY", &[], "/x"), Ok(vec![]));
+    // `yarn.lock*` matched nothing and `package.json` exists: just the one file.
+    assert_eq!(run("COPY", &[file("package.json")], "./"), Ok(vec![to_file("/w/package.json")]));
     assert_eq!(
         not_found("*.none", false),
         "COPY failed: file not found in build context or excluded by .dockerignore: stat *.none: file does not exist"

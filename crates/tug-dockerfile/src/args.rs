@@ -1,9 +1,16 @@
-//! ARG scoping, as Docker does it.
+//! ARG scoping, as BuildKit does it.
 //!
 //! An ARG before the first FROM (a meta-ARG) is visible to FROM lines, and in a stage only after `ARG NAME`
-//! declares it again. In a stage, `--build-arg` beats the ARG's default, which beats the meta-ARG, and ENV beats
-//! them all. Defaults are expanded by the caller before they are declared: a meta-ARG's with
-//! [`BuildArgs::meta_lookup`], a stage's with [`lookup_env_then_args`].
+//! declares it again. In a stage, `--build-arg` beats the ARG's default, which beats the meta-ARG.
+//!
+//! A stage keeps one ordered *state env* ([`StageScope`]) that ENV and ARG both write to, so the last write wins:
+//! `ENV V=env` then `ARG V=arg` gives `arg`, and the other order gives `env`. Expansion in a stage and RUN's
+//! environment both read it. The image config's Env is separate: only ENV goes there. A stage FROM an image starts
+//! with the image's Env and no ARGs; a stage FROM an earlier stage starts with that stage's whole scope, its ARGs
+//! and their values included.
+//!
+//! Defaults and ENV values are expanded by the caller before they are written: a meta-ARG's with
+//! [`BuildArgs::meta_lookup`], a stage's with [`StageScope::lookup`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,10 +89,6 @@ impl BuildArgs {
         self.global.get(name).cloned()
     }
 
-    pub fn new_stage(&self) -> StageScope {
-        StageScope::default()
-    }
-
     /// The `--build-arg` names that no ARG declared, sorted. Proxy args are never listed.
     pub fn unconsumed(&self) -> Vec<String> {
         let unused = |name: &&String| !self.consumed.contains(*name) && !PROXY_ARGS.contains(&name.as_str());
@@ -93,42 +96,67 @@ impl BuildArgs {
     }
 }
 
-/// The ARGs a stage has declared, in order.
+/// A stage's state env and the ARGs it has declared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageScope {
-    declared: Vec<(String, Option<String>)>,
+    /// The base's Env, then what ENV and ARG wrote. A name written again keeps its place.
+    env: Vec<(String, String)>,
+    /// The declared ARG names, each once, in order.
+    declared: Vec<String>,
 }
 
 impl StageScope {
-    /// `ARG name[=default]` inside a stage. `default` is already expanded. Declaring a name again without any
-    /// value keeps the one it had.
-    pub fn declare(&mut self, args: &mut BuildArgs, name: &str, default: Option<String>) {
-        let value = args.consume(name).or(default).or_else(|| args.meta_lookup(name));
-        match self.declared.iter_mut().find(|(n, _)| n == name) {
-            Some((_, old)) => *old = value.or(old.take()),
-            None => self.declared.push((name.to_string(), value)),
+    /// A stage FROM an image, whose config Env (`K=V` entries) this takes; `&[]` for `scratch`.
+    pub fn from_image(env: &[String]) -> Self {
+        let mut scope = StageScope::default();
+        for entry in env {
+            let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
+            scope.set_env(name, value);
+        }
+        scope
+    }
+
+    /// A stage FROM an earlier stage: it inherits that stage's state env and ARGs, as BuildKit does.
+    pub fn from_stage(parent: &StageScope) -> Self {
+        parent.clone()
+    }
+
+    /// `ENV name=value`, with `value` already expanded. The caller also updates the image config's Env.
+    pub fn set_env(&mut self, name: &str, value: &str) {
+        match self.env.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => *old = value.to_string(),
+            None => self.env.push((name.to_string(), value.to_string())),
         }
     }
 
+    /// `ARG name[=default]` inside a stage, with `default` already expanded. The value (a `--build-arg`, else the
+    /// default, else the meta-ARG's) is written to the state env; with no value, the state env is left alone.
+    pub fn declare(&mut self, args: &mut BuildArgs, name: &str, default: Option<String>) {
+        if let Some(value) = args.consume(name).or(default).or_else(|| args.meta_lookup(name)) {
+            self.set_env(name, &value);
+        }
+        if !self.declared.iter().any(|n| n == name) {
+            self.declared.push(name.to_string());
+        }
+    }
+
+    /// A name's value in the state env.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.declared.iter().find(|(n, _)| n == name)?.1.as_deref()
+        self.env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
-    /// The declared ARGs that have a value and that `env` doesn't shadow.
-    fn visible<'a>(&'a self, env: &'a [String]) -> impl Iterator<Item = (&'a str, &'a str)> {
-        self.declared
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.as_deref()?)))
-            .filter(|(name, _)| env_value(env, name).is_none())
+    /// The scope a stage's instructions are expanded in, for [`crate::expand`].
+    pub fn lookup(&self, name: &str) -> Option<String> {
+        self.get(name).map(str::to_string)
     }
 
-    /// What RUN gets on top of `env`: the ARGs, and the proxy args given without an ARG.
-    pub fn run_env(&self, args: &BuildArgs, env: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = self.visible(env).map(|(name, value)| format!("{name}={value}")).collect();
+    /// RUN's whole environment, before `finalize_env`: the state env, then the proxy args given with
+    /// `--build-arg` that it doesn't hold.
+    pub fn run_env(&self, args: &BuildArgs) -> Vec<String> {
+        let mut out: Vec<String> = self.env.iter().map(|(name, value)| format!("{name}={value}")).collect();
         for name in PROXY_ARGS {
             if let Some(value) = args.given.get(name)
                 && self.get(name).is_none()
-                && env_value(env, name).is_none()
             {
                 out.push(format!("{name}={value}"));
             }
@@ -136,20 +164,16 @@ impl StageScope {
         out
     }
 
-    /// `|2 A=1 B=2`, which starts a RUN's history entry. Proxy args appear only if declared.
-    pub fn history_prefix(&self, env: &[String]) -> Option<String> {
-        let args: Vec<String> = self.visible(env).map(|(name, value)| format!("{name}={value}")).collect();
+    /// `|2 A=1 B=`, which starts a RUN's history entry (BuildKit's `runCommandString`): every declared ARG, sorted
+    /// by name, with its value in the state env (an ENV's if one wrote later) or empty. Undeclared proxy args are
+    /// left out.
+    pub fn history_prefix(&self) -> Option<String> {
+        let mut names: Vec<&String> = self.declared.iter().collect();
+        names.sort();
+        let args: Vec<String> =
+            names.iter().map(|name| format!("{name}={}", self.get(name).unwrap_or_default())).collect();
         (!args.is_empty()).then(|| format!("|{} {}", args.len(), args.join(" ")))
     }
-}
-
-fn env_value<'a>(env: &'a [String], name: &str) -> Option<&'a str> {
-    env.iter().find_map(|entry| entry.strip_prefix(name)?.strip_prefix('='))
-}
-
-/// The scope a stage's instructions are expanded in: ENV (as `K=V`), then ARG.
-pub fn lookup_env_then_args<'a>(env: &'a [String], scope: &'a StageScope) -> impl Fn(&str) -> Option<String> + 'a {
-    move |name| env_value(env, name).or_else(|| scope.get(name)).map(str::to_string)
 }
 
 #[cfg(test)]

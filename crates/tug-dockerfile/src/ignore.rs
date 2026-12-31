@@ -35,11 +35,9 @@ impl Ignore {
             }
             let cleaned = clean(raw);
             let pattern = cleaned.strip_prefix('/').unwrap_or(&cleaned);
-            let segments: Vec<String> = pattern.split('/').map(str::to_string).collect();
-            for p in std::iter::once(pattern).chain(segments.iter().map(String::as_str)) {
-                glob::matches(p, ".").map_err(|e| format!("{e}: {line}"))?;
-            }
-            patterns.push(Pattern { exception, segments });
+            // The whole pattern is checked, as Go's `filepath.Match` checks it, so `[a/b]` is valid.
+            glob::matches(pattern, ".").map_err(|e| format!("{e}: {line}"))?;
+            patterns.push(Pattern { exception, segments: segments(pattern) });
         }
         Ok(Ignore { patterns })
     }
@@ -98,6 +96,32 @@ impl Pattern {
         }
         reach.iter().skip(1).any(|&r| r)
     }
+}
+
+/// Splits a pattern on the `/`s that are outside a `[...]` class and not escaped.
+fn segments(pattern: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let current = out.last_mut().expect("never empty");
+        match c {
+            '/' if !in_class => {
+                out.push(String::new());
+                continue;
+            }
+            '\\' => {
+                current.push(c);
+                current.extend(chars.next());
+                continue;
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ => {}
+        }
+        current.push(c);
+    }
+    out
 }
 
 /// Go's `filepath.Clean`.

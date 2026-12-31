@@ -17,6 +17,10 @@ fn env(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+fn image() -> StageScope {
+    StageScope::from_image(&[])
+}
+
 #[test]
 fn meta_args_are_for_from_until_redeclared() {
     let mut args = build(&[]);
@@ -26,14 +30,14 @@ fn meta_args_are_for_from_until_redeclared() {
     assert_eq!(args.meta_lookup("EMPTY"), None);
     assert_eq!(word("alpine:${TAG}", '\\', &|n| args.meta_lookup(n)).unwrap(), "alpine:3.20");
 
-    let mut stage = args.new_stage();
+    let mut stage = image();
     assert_eq!(stage.get("TAG"), None);
-    assert!(stage.run_env(&args, &[]).is_empty());
+    assert!(stage.run_env(&args).is_empty());
     stage.declare(&mut args, "TAG", None);
     assert_eq!(stage.get("TAG"), Some("3.20"));
 
-    // A stage's own default beats the meta one, and scopes don't leak between stages.
-    let mut other = args.new_stage();
+    // A stage's own default beats the meta one, and scopes don't leak between stages FROM images.
+    let mut other = image();
     assert_eq!(other.get("TAG"), None);
     other.declare(&mut args, "TAG", some("edge"));
     assert_eq!(other.get("TAG"), Some("edge"));
@@ -50,7 +54,7 @@ fn build_args_beat_defaults() {
     args.declare_meta("M", some("default"));
     assert_eq!(args.meta_lookup("M"), some("given-m"));
 
-    let mut stage = args.new_stage();
+    let mut stage = image();
     assert_eq!(stage.get("S"), None);
     stage.declare(&mut args, "S", some("default"));
     stage.declare(&mut args, "E", some("default"));
@@ -64,48 +68,103 @@ fn build_args_beat_defaults() {
 #[test]
 fn redeclaring_keeps_the_value() {
     let mut args = build(&[]);
-    let mut stage = args.new_stage();
-    stage.declare(&mut args, "A", None);
+    let mut stage = image();
     stage.declare(&mut args, "B", some("2"));
+    stage.declare(&mut args, "A", None);
     assert_eq!(stage.get("A"), None);
+    // A valueless ARG is still listed, empty; the prefix is sorted by name.
+    assert_eq!(stage.history_prefix(), some("|2 A= B=2"));
     stage.declare(&mut args, "B", None);
     assert_eq!(stage.get("B"), Some("2"));
     stage.declare(&mut args, "A", some("1"));
-    assert_eq!(stage.history_prefix(&[]), some("|2 A=1 B=2"));
+    assert_eq!(stage.history_prefix(), some("|2 A=1 B=2"));
+    assert_eq!(stage.run_env(&args), ["B=2", "A=1"]);
+}
+
+/// ENV and ARG write the same state env, so the last write wins (BuildKit's dispatchArg).
+#[test]
+fn the_last_write_wins() {
+    let mut args = build(&[]);
+    // ENV V=env, then ARG V=arg: RUN echo $V gives `arg`.
+    let mut stage = image();
+    stage.set_env("V", "env");
+    stage.declare(&mut args, "V", some("arg"));
+    assert_eq!(word("$V", '\\', &|n| stage.lookup(n)).unwrap(), "arg");
+    assert_eq!(stage.run_env(&args), ["V=arg"]);
+    assert_eq!(stage.history_prefix(), some("|1 V=arg"));
+
+    // ARG then ENV: the ENV's value, also in the history prefix.
+    let mut stage = image();
+    stage.declare(&mut args, "V", some("arg"));
+    stage.set_env("V", "env");
+    assert_eq!(stage.lookup("V"), some("env"));
+    assert_eq!(stage.run_env(&args), ["V=env"]);
+    assert_eq!(stage.history_prefix(), some("|1 V=env"));
+
+    // An ARG without a value leaves an ENV alone.
+    let mut stage = image();
+    stage.set_env("V", "env");
+    stage.declare(&mut args, "V", None);
+    assert_eq!(stage.lookup("V"), some("env"));
+    assert_eq!(stage.history_prefix(), some("|1 V=env"));
 }
 
 #[test]
-fn env_beats_arg() {
+fn the_state_env_starts_with_the_image_env() {
     let mut args = build(&[("A", "arg")]);
-    let mut stage = args.new_stage();
+    let mut stage = StageScope::from_image(&env(&["PATH=/bin", "C=c=d", "A=img"]));
+    assert_eq!(stage.lookup("C"), some("c=d"));
+    assert_eq!(stage.lookup("A"), some("img"));
     stage.declare(&mut args, "A", None);
     stage.declare(&mut args, "AB", some("ab"));
-    let env = env(&["A=env", "C=c=d"]);
-    let lookup = lookup_env_then_args(&env, &stage);
-    assert_eq!(lookup("A"), some("env"));
-    assert_eq!(lookup("AB"), some("ab"));
-    assert_eq!(lookup("C"), some("c=d"));
-    assert_eq!(lookup("D"), None);
-    assert_eq!(word("${A} ${AB:-no} ${D:-no} \\$A", '\\', &lookup).unwrap(), "env ab no $A");
-    assert_eq!(stage.run_env(&args, &env), ["AB=ab"]);
-    assert_eq!(stage.history_prefix(&env), some("|1 AB=ab"));
+    stage.set_env("PATH", "/usr/bin");
+    assert_eq!(word("${A} ${AB:-no} ${D:-no} \\$A", '\\', &|n| stage.lookup(n)).unwrap(), "arg ab no $A");
+    assert_eq!(stage.run_env(&args), ["PATH=/usr/bin", "C=c=d", "A=arg", "AB=ab"]);
+    assert_eq!(stage.history_prefix(), some("|2 A=arg AB=ab"));
+}
+
+/// `FROM <earlier stage>` inherits that stage's ARGs and their values (BuildKit's convert.go).
+#[test]
+fn a_stage_from_a_stage_inherits_its_args() {
+    let mut args = build(&[("G", "given")]);
+    args.declare_meta("M", some("meta"));
+    let mut base = StageScope::from_image(&env(&["PATH=/bin"]));
+    base.declare(&mut args, "A", some("1"));
+    base.declare(&mut args, "G", None);
+    base.declare(&mut args, "N", None);
+    base.set_env("E", "e");
+
+    let mut child = StageScope::from_stage(&base);
+    assert_eq!(child.lookup("A"), some("1"));
+    assert_eq!(child.lookup("G"), some("given"));
+    assert_eq!(child.lookup("E"), some("e"));
+    assert_eq!(child.history_prefix(), some("|3 A=1 G=given N="));
+    // The meta-ARG still needs its own declaration, and the child's changes don't reach the parent.
+    assert_eq!(child.lookup("M"), None);
+    child.declare(&mut args, "M", None);
+    child.declare(&mut args, "A", some("2"));
+    assert_eq!(child.lookup("M"), some("meta"));
+    assert_eq!(base.lookup("A"), some("1"));
+    assert_eq!(base.lookup("M"), None);
+    // A stage FROM an image starts empty.
+    assert_eq!(image().history_prefix(), None);
 }
 
 #[test]
 fn proxy_args() {
     let mut args = build(&[("HTTP_PROXY", "http://p"), ("no_proxy", "local")]);
-    let mut stage = args.new_stage();
-    let lookup = lookup_env_then_args(&[], &stage);
-    assert_eq!(lookup("HTTP_PROXY"), None);
-    drop(lookup);
-    assert_eq!(stage.run_env(&args, &[]), ["HTTP_PROXY=http://p", "no_proxy=local"]);
-    assert_eq!(stage.history_prefix(&[]), None);
-    assert_eq!(stage.run_env(&args, &env(&["HTTP_PROXY=e"])), ["no_proxy=local"]);
+    let mut stage = image();
+    assert_eq!(stage.lookup("HTTP_PROXY"), None);
+    assert_eq!(stage.run_env(&args), ["HTTP_PROXY=http://p", "no_proxy=local"]);
+    assert_eq!(stage.history_prefix(), None);
+    let mut shadowed = image();
+    shadowed.set_env("HTTP_PROXY", "e");
+    assert_eq!(shadowed.run_env(&args), ["HTTP_PROXY=e", "no_proxy=local"]);
     assert!(args.unconsumed().is_empty());
 
     stage.declare(&mut args, "no_proxy", None);
-    assert_eq!(stage.run_env(&args, &[]), ["no_proxy=local", "HTTP_PROXY=http://p"]);
-    assert_eq!(stage.history_prefix(&[]), some("|1 no_proxy=local"));
+    assert_eq!(stage.run_env(&args), ["no_proxy=local", "HTTP_PROXY=http://p"]);
+    assert_eq!(stage.history_prefix(), some("|1 no_proxy=local"));
 }
 
 #[test]
@@ -113,14 +172,14 @@ fn platform_args() {
     let mut args = build(&[]);
     assert_eq!(args.meta_lookup("BUILDPLATFORM"), some("linux/amd64"));
     assert_eq!(args.meta_lookup("TARGETVARIANT"), some(""));
-    let mut stage = args.new_stage();
+    let mut stage = image();
     assert_eq!(stage.get("TARGETARCH"), None);
     for name in ["TARGETPLATFORM", "TARGETOS", "TARGETARCH", "BUILDARCH"] {
         stage.declare(&mut args, name, None);
     }
     assert_eq!(
-        stage.history_prefix(&[]).unwrap(),
-        "|4 TARGETPLATFORM=linux/amd64 TARGETOS=linux TARGETARCH=amd64 BUILDARCH=amd64"
+        stage.history_prefix().unwrap(),
+        "|4 BUILDARCH=amd64 TARGETARCH=amd64 TARGETOS=linux TARGETPLATFORM=linux/amd64"
     );
 
     let arm = PlatformArgs { os: "linux".into(), arch: "arm".into(), variant: some("v7") };

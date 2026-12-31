@@ -97,4 +97,14 @@ fn bad_patterns() {
     assert!(Ignore::parse("[").is_err());
     assert!(Ignore::parse("a/[b").is_err());
     assert!(Ignore::parse("a\\").is_err());
+    assert!(Ignore::parse("[a/").is_err());
+}
+
+/// The pattern is checked whole, as Go's `filepath.Match` does, so a `/` inside a class is fine; it can only stand
+/// for itself, which no path component contains.
+#[test]
+fn a_slash_inside_a_class() {
+    check("[a/b]", &[("a", true), ("b", true), ("a/b", true), ("c", false)]);
+    check("d/[x/y]/z", &[("d/x/z", true), ("d/y/z/w", true), ("d/z", false)]);
+    assert_eq!(segments("a/[b/c]/\\/d"), ["a", "[b/c]", "\\/d"]);
 }

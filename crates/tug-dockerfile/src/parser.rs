@@ -1,13 +1,15 @@
 //! Dockerfile text to instructions, following BuildKit's parser.
 //!
 //! Words stay raw: quotes, escapes and `$` are kept, because expansion happens at build time. The exceptions are
-//! the values that are never expanded (HEALTHCHECK's flags, `--link`), which are dequoted here, and the keyword of
-//! an ONBUILD trigger, which is uppercased.
+//! the values that are never expanded (HEALTHCHECK's flags, `--link`, COPY's `--from`), which are dequoted here,
+//! and the keyword of an ONBUILD trigger, which is uppercased.
 
 use std::fmt;
 
 const EMPTY_CONTINUATION: &str = "Empty continuation lines will become errors in a future release";
 const NO_STAGE: &str = "no build stage in current context";
+const FROM_EXPANSION: &str = "variable expansion is not supported for --from, define a new stage with FROM using ARG from \
+                              global scope as a workaround";
 
 const KEYWORDS: [&str; 18] = [
     "ADD",
@@ -74,6 +76,7 @@ pub enum CmdLine {
 pub struct CopyArgs {
     pub sources: Vec<String>,
     pub dest: String,
+    /// Dequoted, and never expanded (BuildKit's rule): a `$` in it is a parse error.
     pub from: Option<String>,
     pub chown: Option<String>,
     pub chmod: Option<String>,
@@ -195,10 +198,11 @@ fn directives(text: &str) -> Result<char, ParseError> {
 /// Joins continued lines. Returns each logical line with the number of its first line, and the warnings.
 fn logical_lines(text: &str, escape: char) -> (Vec<(usize, String)>, Vec<String>) {
     let is_comment = |l: &str| l.trim_start().starts_with('#');
-    // The line without its continuation character (which may be followed by blanks), and whether it had one.
+    // The line without its continuation character (which may be followed by blanks), and whether it had one. As in
+    // BuildKit, a doubled escape at the end (`c:\\`) does not continue the line.
     let split = |l: &str| match l.trim_end_matches([' ', '\t']).strip_suffix(escape) {
-        Some(head) => (head.to_string(), true),
-        None => (l.to_string(), false),
+        Some(head) if !head.ends_with(escape) => (head.to_string(), true),
+        _ => (l.to_string(), false),
     };
 
     let mut out = Vec::new();
@@ -370,12 +374,17 @@ fn list(args: &str) -> Result<Vec<String>, String> {
     })
 }
 
-/// Whether a word of `args` opens a heredoc, such as `<<EOF`, `<<-"X"` or `2<<EOF`.
+/// Whether a word of `args` opens a heredoc, such as `<<EOF`, `<<-"X"`, `2<<EOF` or `<< EOF`. BuildKit lets blanks
+/// follow a bare `<<` (not `<<-`), so `<<` and the next word make one marker.
 fn has_heredoc(args: &str, escape: char) -> bool {
-    words(args, escape).iter().any(|word| {
+    let all = words(args, escape);
+    let is_name = |name: &str| !name.contains('<') && !dequote(name, escape).is_empty();
+    all.iter().enumerate().any(|(i, word)| {
         word.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix("<<").is_some_and(|name| {
-            let name = name.strip_prefix('-').unwrap_or(name);
-            !name.contains('<') && !dequote(name, escape).is_empty()
+            if name.is_empty() {
+                return all.get(i + 1).is_some_and(|next| is_name(next));
+            }
+            is_name(name.strip_prefix('-').unwrap_or(name))
         })
     })
 }
@@ -527,6 +536,13 @@ fn copy_args(word: &str, flags: &[Flag<'_>], args: &str, escape: char) -> Result
         }
     }
     out.link = link.unwrap_or(false);
+    // BuildKit doesn't expand `--from`: it is dequoted here, and a `$` in it is an error.
+    if let Some(from) = &mut out.from {
+        if from.contains('$') {
+            return Err(FROM_EXPANSION.into());
+        }
+        *from = dequote(from, escape);
+    }
     out.sources = list(args)?;
     match out.sources.pop() {
         Some(dest) if !out.sources.is_empty() => out.dest = dest,
