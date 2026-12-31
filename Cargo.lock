@@ -2684,6 +2684,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tug-dockerfile"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "tug-image"
 version = "0.1.0"
 dependencies = [

@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 tug-api = { path = "crates/tug-api" }
+tug-dockerfile = { path = "crates/tug-dockerfile" }
 tug-image = { path = "crates/tug-image" }
 tug-runtime = { path = "crates/tug-runtime" }
 tug-net = { path = "crates/tug-net" }
