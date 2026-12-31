@@ -106,7 +106,7 @@ fn run(child: libc::pid_t, set: &libc::sigset_t) -> ! {
     let mut code = None;
     loop {
         // Reap everything that has exited; remember the command's status.
-        loop {
+        let no_children = loop {
             let mut status = 0;
             // SAFETY: waitpid writes into the status we own.
             let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
@@ -117,12 +117,17 @@ fn run(child: libc::pid_t, set: &libc::sigset_t) -> ! {
             } else if r == -1 && errno() == libc::EINTR {
                 continue;
             } else {
-                break; // 0: none ready; ECHILD: none left
+                break r == -1 && errno() == libc::ECHILD; // else 0: none ready
             }
-        }
+        };
         if let Some(c) = code {
             // SAFETY: _exit ends the init; the kernel kills whatever is left in the namespace.
             unsafe { libc::_exit(c) };
+        }
+        if no_children {
+            // The command is gone without a status: no SIGCHLD will ever wake us.
+            // SAFETY: _exit with an integer argument.
+            unsafe { libc::_exit(125) };
         }
         // SAFETY: siginfo_t is plain old data; all-zero is valid.
         let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
@@ -221,7 +226,12 @@ mod tests {
         while !String::from_utf8_lossy(&out).contains(needle) {
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as libc::c_int;
             let mut pfd = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-            assert!(left > 0 && sys::poll(&mut pfd, left).unwrap() > 0, "no {needle:?} in {out:?}");
+            assert!(left > 0, "no {needle:?} in {out:?}");
+            match sys::poll(&mut pfd, left) {
+                Ok(ready) => assert!(ready > 0, "no {needle:?} in {out:?}"),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("poll: {e}"),
+            }
             let n = sys::read(fd.as_fd(), &mut buf).unwrap();
             assert!(n > 0, "EOF before {needle:?}: {:?}", String::from_utf8_lossy(&out));
             out.extend_from_slice(&buf[..n]);
@@ -304,9 +314,8 @@ mod tests {
     #[test]
     fn command_gets_its_own_group_and_a_clean_mask() {
         let (r, w) = sys::pipe().unwrap();
-        // `exec cat /proc/self/status` reads the command's own mask (same PID): dash blocks
-        // every signal while it waits for a child, so `cat /proc/$$/status` would race.
-        let t = run_init(&["/bin/sh", "-c", "cat /proc/$$/stat; exec cat /proc/self/status"], Some(w));
+        // No shell, which would change the mask and dispositions: cat is the command itself.
+        let t = run_init(&["/bin/cat", "/proc/self/stat", "/proc/self/status"], Some(w));
         assert_eq!(wait_exit(t, Duration::from_secs(10)), 0);
         let out = drain(&r);
         let stat = out.lines().next().unwrap();
@@ -317,5 +326,8 @@ mod tests {
         assert!(out.contains(&format!("\nPid:\t{pid}\n")), "status is the command's: {out}");
         let blocked = out.lines().find_map(|l| l.strip_prefix("SigBlk:")).unwrap().trim();
         assert!(blocked.bytes().all(|b| b == b'0'), "SigBlk: {blocked}");
+        // The test harness ignores SIGPIPE, so this shows the dispositions were reset.
+        let ignored = out.lines().find_map(|l| l.strip_prefix("SigIgn:")).unwrap().trim();
+        assert!(ignored.bytes().all(|b| b == b'0'), "SigIgn: {ignored}");
     }
 }

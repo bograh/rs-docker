@@ -94,6 +94,12 @@ fn exit_codes_propagate() {
         Outcome::Setup(e) => assert_eq!(e.exit_code(), 127, "{e:?}"),
         other => panic!("expected a setup error: {other:?}"),
     }
+    // A path skips the PATH search, so this fails in execve, after the init has forked.
+    c.spec.process.args = vec!["/no-such-command".into()];
+    match run(&c.spec) {
+        Outcome::Setup(e) => assert_eq!(e.exit_code(), 127, "{e:?}"),
+        other => panic!("expected a setup error: {other:?}"),
+    }
 }
 
 /// Spawn `spec`, SIGTERM it after 200 ms and report `(exit code, elapsed ms)`, or

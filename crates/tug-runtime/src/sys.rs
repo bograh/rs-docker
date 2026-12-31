@@ -233,7 +233,16 @@ pub unsafe fn clone3(args: &mut libc::clone_args) -> io::Result<libc::pid_t> {
 /// them ends in `execve` or `_exit` and never unwinds into frames that own shared resources.
 pub unsafe fn fork_raw() -> io::Result<libc::pid_t> {
     // SAFETY: clone without CLONE_VM or a new stack behaves like fork; the caller upholds the rest.
-    let r = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD as libc::c_ulong, 0, 0, 0, 0) };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            libc::SIGCHLD as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r as libc::pid_t) }
 }
 
