@@ -309,7 +309,7 @@ fn record_start_failure(c: &Container, status: ContainerStatus, code: i32, error
 }
 
 /// SIGKILL through the shim and wait for it to report the exit (best effort).
-fn kill_and_wait_blocking(sock: &Path) {
+pub(crate) fn kill_and_wait_blocking(sock: &Path) {
     let res = (|| {
         let mut client = ShimClient::connect(sock)?;
         client.set_timeout(Some(SHIM_TIMEOUT))?;
@@ -426,7 +426,7 @@ fn read_or_empty(path: &str) -> Result<String, ApiError> {
 }
 
 /// Write `hostname`, `hosts` and `resolv.conf` into `dir`; returns their bind mounts.
-fn write_files(dir: &Path, hostname: &str, net: &PreparedNetwork) -> Result<Vec<BindMount>, ApiError> {
+pub(crate) fn write_files(dir: &Path, hostname: &str, net: &PreparedNetwork) -> Result<Vec<BindMount>, ApiError> {
     let hosts = if net.use_host_files {
         read_or_empty(HOST_HOSTS)?
     } else if let Some(ip) = net.ip {
@@ -457,7 +457,7 @@ fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Move the shim into `shim_cgroup` so it outlives tugd's own cgroup (e.g. its systemd
 /// unit). Failure is only a warning.
-fn move_shim(shim_cgroup: &Path, shim_pid: i32) {
+pub(crate) fn move_shim(shim_cgroup: &Path, shim_pid: i32) {
     let res = match DirBuilder::new().mode(0o755).create(shim_cgroup) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
         _ => fs::write(shim_cgroup.join("cgroup.procs"), shim_pid.to_string()),
@@ -472,7 +472,7 @@ fn move_shim(shim_cgroup: &Path, shim_pid: i32) {
 
 /// How a container's run ended, as seen by the monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// `Wait` answered: the shim has already cleaned up.
     Exited(ExitStatus),
     /// The shim is gone but left `exit.json`; it may not have finished cleanup.
@@ -569,7 +569,7 @@ async fn record_failed_start(c: &Arc<Container>, e: ApiError) {
     }
 }
 
-async fn watch_shim(dir: &Path) -> Outcome {
+pub(crate) async fn watch_shim(dir: &Path) -> Outcome {
     let sock = spec::socket_path(dir);
     loop {
         if let Some(exit) = wait_on_shim(&sock).await {

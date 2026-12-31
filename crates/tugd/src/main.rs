@@ -20,7 +20,7 @@ use tugd::container::{ContainerStore, lifecycle};
 use tugd::daemon::{Config, Daemon};
 use tugd::network::BridgeNetwork;
 use tugd::volumes::VolumeStore;
-use tugd::{api, sys};
+use tugd::{api, build, sys};
 
 /// How long open connections (event streams, follows) get to finish after SIGTERM.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -146,6 +146,8 @@ fn run(flags: Flags) -> Result<(), String> {
     config.net.dir = config.root.join("network");
     let containers = config.containers_dir();
     sys::private_dir(&containers).map_err(|e| format!("{}: {e}", containers.display()))?;
+    let builds = build::builds_dir(&config.root);
+    sys::private_dir(&builds).map_err(|e| format!("{}: {e}", builds.display()))?;
     let store = match Store::open(&config.root) {
         Ok(s) => Arc::new(s),
         Err(ImageError::StoreLocked(_)) => {
@@ -200,7 +202,9 @@ async fn serve(config: Config, store: Arc<Store>, client: RegistryClient) -> Res
             .map_err(|e| format!("network setup: {e}"))?,
     );
     let daemon = Daemon::new(config, store, client, containers, volumes, network);
-    // Before serving: reattach to live shims, record exits that happened while we were down.
+    // Before serving: remove what interrupted builds left (killing their RUNs), then reattach
+    // to live shims and record exits that happened while we were down.
+    build::recover(&daemon).await;
     lifecycle::recover(&daemon).await;
 
     let (stop_tx, mut stop_rx) = watch::channel(false);

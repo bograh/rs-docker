@@ -10,6 +10,7 @@ use tug_image::{Digest, PullOptions, Puller, RegistryClient, Store};
 use tug_net::NetConfig;
 use tug_runtime::SeccompMode;
 
+use crate::build;
 use crate::container::{ContainerStore, config};
 use crate::events::Events;
 use crate::network::Network;
@@ -80,6 +81,8 @@ pub struct Daemon {
     pub containers: ContainerStore,
     /// Container networking.
     pub network: Arc<dyn Network>,
+    /// Layers running builds use or have committed, kept by `gc` (see `in_use_chains`).
+    pub build_leases: build::Leases,
 }
 
 pub type AppState = Arc<Daemon>;
@@ -114,6 +117,7 @@ impl Daemon {
             volume_gate: Arc::new(RwLock::new(())),
             containers,
             network,
+            build_leases: build::Leases::default(),
         })
     }
 
@@ -144,10 +148,13 @@ impl Daemon {
         ids
     }
 
-    /// Complete layer chains needed by existing containers, for `Store::gc`: the union of
-    /// every container's `chain_ids`.
+    /// Complete layer chains needed by existing containers and running builds, for `Store::gc`:
+    /// the union of every container's `chain_ids` and the builds' leases.
     pub fn in_use_chains(&self) -> HashSet<Digest> {
-        self.containers.list().iter().flat_map(|c| c.config.chain_ids.iter().cloned()).collect()
+        let mut chains: HashSet<Digest> =
+            self.containers.list().iter().flat_map(|c| c.config.chain_ids.iter().cloned()).collect();
+        chains.extend(self.build_leases.chains());
+        chains
     }
 
     /// A daemon on a temp root, without root/kernel checks or credentials.
@@ -174,6 +181,7 @@ impl Daemon {
         };
         let store = Arc::new(Store::open(root).unwrap());
         crate::sys::private_dir(&config.containers_dir()).unwrap();
+        crate::sys::private_dir(&crate::build::builds_dir(root)).unwrap();
         let containers = ContainerStore::load(&config.containers_dir()).unwrap();
         let volumes = VolumeStore::open(root).unwrap();
         Self::new(config, store, RegistryClient::new().unwrap(), containers, volumes, network)
