@@ -47,7 +47,8 @@ macro_rules! outln {
     ($($arg:tt)*) => { emit(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
-// After the macros, which it uses.
+// After the macros, which `volume` uses.
+mod build;
 mod volume;
 
 /// No request body, for `Client::post`.
@@ -62,6 +63,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Build an image from a Dockerfile.
+    Build(build::BuildArgs),
     /// Pull an image from a registry.
     Pull { image: String },
     /// List images.
@@ -570,6 +573,7 @@ fn fail(e: &ClientError, engine: bool) -> i32 {
 
 async fn run_command(client: &Client, command: Command) -> i32 {
     match command {
+        Command::Build(args) => build::run(client, args).await,
         Command::Pull { image } => {
             let mut out = io::stdout();
             let tty = out.is_terminal();
