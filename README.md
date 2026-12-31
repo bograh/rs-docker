@@ -12,11 +12,13 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Isolate each container with its own processes, filesystem and network.
 - Limit a container's memory, CPU and number of processes.
 - Block risky system calls with Docker's default seccomp profile (`--security-opt seccomp=unconfined` turns it off).
+- Run a small init as PID 1 with `--init`, so signals reach the command and orphaned processes are reaped.
 - Mount host folders into a container.
 - Keep data in named volumes that outlive containers (`tug volume`, `-v name:/path`).
 - Give containers internet access and publish their ports on the host.
 - Keep containers running while the tug daemon restarts.
 - Restart containers automatically with `--restart on-failure`, `always` or `unless-stopped`.
+- Check container health with `--health-cmd` or the image's `HEALTHCHECK`; `tug ps` shows `(healthy)` or `(unhealthy)`.
 - Run on the same machine as Docker.
 - Manage containers and images in a full-screen terminal interface with `tug tui`.
 

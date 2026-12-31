@@ -464,3 +464,28 @@ The tests:
 - Image healthchecks of an unknown type are ignored with a warning; Docker also only warns.
 - The TUI shows the health text but doesn't colour unhealthy containers differently.
 - The website's `cli.json` needs refreshing.
+
+---
+
+## Execution notes (2026-12-31)
+
+**Status:** Tasks 1–4 are done and reviewed. The three root tests compile but haven't run.
+
+**Commits:**
+- 2862956 (types, durations, merging)
+- 587aa5c (CLI and display)
+- d775dab (monitor)
+- 720fae0 (root tests)
+- 63cfb82 (TUI column widths)
+- 816d614 (review fix)
+
+**Deviations:**
+- `start_blocking` also bumps `health_run` under the state lock, so a check left over from the previous run can't record into the new one.
+- A failed check is held for up to 500 ms, then the shim's state is checked. A check killed because the container exited, or refused because the container was draining, is dropped rather than recorded as a failure. Successes are recorded at once. The hold is at most one interval, so checks under 500 ms still run close to their interval, though a failure each still waits one interval before it is recorded.
+- The TUI widens STATUS to 40 when a running container has health, and lets name and image shrink first. At 80 columns with published ports shown, the suffix can still be cut.
+- `["NONE", ...]` with arguments is rejected with `healthcheck NONE takes no arguments`.
+- A non-numeric `--health-retries` exits 2 (clap) rather than Docker's 125, consistent with tug's other numeric flags.
+
+**Also open:**
+- `KillExec` signals only the check's own process. Children of a `CMD-SHELL` pipeline are left behind, as in Docker.
+- Each check writes `state.json` (atomic, fsynced), as Docker checkpoints on every probe.
