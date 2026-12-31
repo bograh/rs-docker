@@ -3,7 +3,7 @@ import BarPair from '../../components/BarPair.astro';
 import Command from '../../components/Command.astro';
 import ResultTable from '../../components/ResultTable.astro';
 import Docs from '../../layouts/Docs.astro';
-import { benchmarks, formatRatio, formatValue, metric } from '../../lib/format';
+import { benchmarks, formatRatio, formatValue, metric, rerunMetric, reruns } from '../../lib/format';
 import { REPO } from '../../lib/site';
 
 const { meta, conditions, metrics } = benchmarks;
@@ -22,7 +22,22 @@ const range = (m: typeof start, engine: 'tug' | 'docker') =>
   `${formatValue(m[engine].min, m.unit)} to ${formatValue(m[engine].max, m.unit)}`;
 
 const raw = `${REPO}/tree/main/bench/runs/${meta.runId}`;
-const date = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(meta.date));
+const longDate = (iso: string) => new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(iso));
+const date = longDate(meta.date);
+
+// The partial re-run that checked the log memory and nft fixes.
+const rerun = reruns.find((r) => r.meta.runId === '2026-12-31');
+if (!rerun) throw new Error('the benchmarks page describes the 2026-12-31 re-run, and reruns.json lacks it');
+const re = (id: string) => rerunMetric(rerun.meta.runId, id);
+const reUsed = re('idle-rss-used');
+const reStart = re('start-bridge-p50');
+const reDaemonCpu = re('cpu-daemon-cpu-per-run-rm-bridge-network');
+const rerunDate = longDate(rerun.meta.date);
+const rerunRaw = `${REPO}/tree/main/bench/runs/${rerun.meta.runId}`;
+const rerunRows = [
+  'start-bridge-p50', 'start-none-p50', 'idle-rss-used', 'idle-rss', 'container-rss',
+  'cpu-daemon-cpu-per-run-rm-bridge-network', 'cpu-bridge',
+].map(re);
 const phaseNames: Record<string, string> = {
   latency: 'Startup and logs', memory: 'Memory', pull: 'Pulls', lifecycle: 'Commands', burst: 'Many containers',
   'run-images': 'Startup by image', stream: 'Streaming', workload: 'Inside the container', cpu: 'CPU', network: 'Network',
@@ -41,6 +56,7 @@ const sections = [
   { id: 'inside', title: 'Inside the container' },
   { id: 'pulls', title: 'Images' },
   { id: 'daemon', title: 'Daemon start' },
+  { id: 'rerun', title: 'Re-run after two fixes' },
   { id: 'targets', title: 'Against our targets' },
   { id: 'method', title: 'Method' },
   { id: 'conditions', title: 'Machine and conditions' },
@@ -59,7 +75,9 @@ const sections = [
     On {meta.machine}, tug ran a container {formatRatio(start)} faster than Docker with normal networking, and answered
     everyday commands such as <code>ps</code>, <code>exec</code> and <code>logs</code> in about a millisecond. Each running
     container cost the engine {formatRatio(perContainer)} less memory. Network throughput was close except through
-    published ports on <code>127.0.0.1</code>, and tug’s daemon kept memory it no longer needed after serving large logs.
+    published ports on <code>127.0.0.1</code>. In this run tug’s daemon also kept memory it no longer needed after serving
+    large logs. That is fixed: a <a href="#rerun">re-run on {rerunDate}</a> found it holding {show(reUsed, 'tug')} after the
+    same rounds, against {show(reUsed, 'docker')} for Docker’s daemons.
   </p>
   <p class="quiet">
     Measured on {date} with tug {meta.versions.tug} and Docker {meta.versions.docker}. Every figure is the median across
@@ -121,9 +139,10 @@ const sections = [
     <BarPair metric={perContainer} />
     <p>
       Freshly started, tugd used {show(idle, 'tug')}. After the startup and log rounds it held {show(used, 'tug')} and
-      kept it, while Docker’s daemons held {show(used, 'docker')}. The memory goes back when tugd restarts. It comes
-      from <code>logs</code>: tugd reads the whole log into memory to answer, and the C library keeps the freed memory for
-      reuse. Memory per container stayed the same from 10 to 200 containers.
+      kept it, while Docker’s daemons held {show(used, 'docker')}. The memory went back only when tugd restarted. It came
+      from <code>logs</code>: tugd read the whole log into memory to answer, and the C library kept the freed memory for
+      reuse. tugd now streams the log instead, and in the <a href="#rerun">re-run</a> it held {show(reUsed, 'tug')} after
+      the same rounds. Memory per container stayed the same from 10 to 200 containers.
     </p>
     <ResultTable caption="Memory: median, with the lowest and highest round" metrics={group('memory', 'scale')} />
   </section>
@@ -209,6 +228,31 @@ const sections = [
     <ResultTable caption="Service ready time: median of fifteen starts in each round" metrics={group('ready')} />
   </section>
 
+  <section id="rerun">
+    <h2>Re-run on {rerunDate}</h2>
+    <p>
+      After the run above, two things were fixed. tugd now streams a log instead of reading all of it into memory, and it
+      no longer runs <code>nft</code> for a container without published ports. On {rerunDate}, the startup, log, memory
+      and processor rounds were repeated on the same kind of virtual machine, with tug {rerun.meta.versions.tug} at
+      <code>{rerun.meta.commit}</code> and Docker {rerun.meta.versions.docker}. Every other figure on this page comes from
+      the {date} run.
+    </p>
+    <p>
+      After the startup and log rounds, tugd held {show(reUsed, 'tug')}, against {show(reUsed, 'docker')} for Docker’s
+      daemons. With the bridge network, <code>run --rm</code> took a median of {show(reStart, 'tug')} against
+      {show(reStart, 'docker')}, and tugd used {show(reDaemonCpu, 'tug')} of processor time per run against
+      {show(reDaemonCpu, 'docker')} for <code>dockerd</code> and <code>containerd</code>.
+    </p>
+    <ResultTable caption={`Re-run on ${rerunDate}: median, with the lowest and highest round`} metrics={rerunRows} rerun={rerun.meta.runId} />
+    <p class="quiet">
+      Docker’s own times were slower than on {date}, so compare the two engines within one run, not across runs. In two
+      of the three processor rounds, both engines used more than twice the machine’s processor time of the third, so those
+      rows vary between runs. tug now rotates container logs by default, so for this run tugd kept whole logs, as Docker’s
+      <code>json-file</code> driver does. The <a href={`${REPO}/blob/main/bench/results-2026-12-31.md`}>written results</a>
+      and <a href={rerunRaw}>raw data</a> have every row.
+    </p>
+  </section>
+
   <section id="targets">
     <h2>Against our targets</h2>
     <p>The design for this version set four targets before any code was written.</p>
@@ -229,7 +273,8 @@ const sections = [
             <th scope="row">Idle daemon under 10 MB</th>
             <td>
               Met when freshly started: {show(idle, 'tug')}, which is {(idle.tug.median * 1.048576).toFixed(1)} MB. Missed
-              after heavy log reads, at {show(used, 'tug')}.
+              after heavy log reads, at {show(used, 'tug')}. After the fix, the <a href="#rerun">re-run</a> measured
+              {show(reUsed, 'tug')}, which is {(reUsed.tug.median * 1.048576).toFixed(1)} MB and still above the target.
             </td>
           </tr>
           <tr>
@@ -336,8 +381,8 @@ const sections = [
         machine, so treat those rows as a rough comparison.
       </li>
       <li>
-        <strong>Equal features.</strong> Docker does more. For example, it applies a seccomp filter to every container and
-        tug doesn’t yet, which saves tug a little work.
+        <strong>Equal features.</strong> Docker does more. For example, on {date} it applied a seccomp filter to every
+        container and tug didn’t yet, which saved tug a little work. tug applies one now, and the re-run includes it.
       </li>
     </ul>
   </section>

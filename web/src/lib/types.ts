@@ -37,6 +37,10 @@ export type Meta = {
   versions: { tug: string; docker: string; containerd: string; runc: string };
   commit: string;
   dockerOtherContainers: number;
+  /** Set on a run that repeated only some phases of the suite, to check fixes. */
+  partial?: boolean;
+  /** The suite phases a partial run repeated. */
+  phases?: string[];
 };
 
 export type Benchmarks = { meta: Meta; conditions: Condition[]; metrics: Metric[] };

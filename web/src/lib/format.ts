@@ -1,7 +1,20 @@
 import data from '../data/benchmarks.json';
+import rerunData from '../data/reruns.json';
 import type { Benchmarks, Metric } from './types';
 
 export const benchmarks = data as Benchmarks;
+
+/** Partial runs after the main one, each repeating some phases to check fixes. Oldest first. */
+export const reruns = rerunData as Benchmarks[];
+
+/** A metric from a re-run, by run id. */
+export function rerunMetric(runId: string, id: string): Metric {
+  const run = reruns.find((r) => r.meta.runId === runId);
+  if (!run) throw new Error(`no benchmark re-run "${runId}"`);
+  const found = run.metrics.find((m) => m.id === id);
+  if (!found) throw new Error(`no metric "${id}" in re-run ${runId}`);
+  return found;
+}
 
 export function metric(id: string): Metric {
   const found = benchmarks.metrics.find((m) => m.id === id);

@@ -104,9 +104,10 @@ const capitalize = (text, group) =>
  * @param {SummarySection[]} summary
  * @param {import('./types').Meta} meta
  * @param {import('./types').Condition[]} conditions
+ * @param {{ partial?: boolean }} [options] A partial run repeats only some phases, so it may lack named metrics.
  * @returns {import('./types').Benchmarks}
  */
-export function aggregate(summary, meta, conditions) {
+export function aggregate(summary, meta, conditions, { partial = false } = {}) {
   /** @type {Metric[]} */
   const metrics = [];
   const taken = new Set();
@@ -137,7 +138,7 @@ export function aggregate(summary, meta, conditions) {
       });
     }
   }
-  for (const n of NAMED) {
+  for (const n of partial ? [] : NAMED) {
     if (!taken.has(n.id)) throw new Error(`the summary has no "${n.metric}" in "${n.section}"`);
   }
   return { meta, conditions, metrics };

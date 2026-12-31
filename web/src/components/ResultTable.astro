@@ -5,9 +5,11 @@ import type { Metric, Series } from '../lib/types';
 interface Props {
   metrics: Metric[];
   caption: string;
+  /** Set for a re-run's table, whose metric ids repeat the main run's. */
+  rerun?: string;
 }
 
-const { metrics, caption } = Astro.props;
+const { metrics, caption, rerun } = Astro.props;
 const range = (s: Series, unit: string) => `${formatValue(s.min, unit)} to ${formatValue(s.max, unit)}`;
 const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker ahead' : formatRatio(m));
 ---
@@ -34,7 +36,11 @@ const verdict = (m: Metric) => formatRatio(m) && (m.ratio < 1 ? 'Docker ahead' :
                 {s.rounds.length > 1 && <span class="range quiet">{range(s, m.unit)}</span>}
               </td>
             ))}
-            <td data-verdict={m.id}>{verdict(m) ?? noRatio(m)}</td>
+            {rerun ? (
+              <td data-rerun-verdict={`${rerun}/${m.id}`}>{verdict(m) ?? noRatio(m)}</td>
+            ) : (
+              <td data-verdict={m.id}>{verdict(m) ?? noRatio(m)}</td>
+            )}
           </tr>
         ))
       }

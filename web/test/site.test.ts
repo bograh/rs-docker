@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import cli from '../src/data/cli.json';
-import { benchmarks, formatRatio, formatValue, metric, noRatio } from '../src/lib/format';
+import { benchmarks, formatRatio, formatValue, metric, noRatio, rerunMetric } from '../src/lib/format';
 
 const PAGES = { '/': 'index.html', '/docs': 'docs/index.html', '/docs/benchmarks': 'docs/benchmarks/index.html', '/404': '404.html' };
 const dist = new URL('../dist/', import.meta.url);
@@ -69,9 +69,21 @@ describe('benchmark claims', () => {
     }
   });
 
+  it('gives a multiplier only for stable metrics in re-run tables', () => {
+    const verdicts = [...html['/docs/benchmarks'].matchAll(/data-rerun-verdict="([^"/]+)\/([^"]+)"[^>]*>([^<]*)</g)];
+    expect(verdicts.length).toBeGreaterThan(0);
+    for (const [, runId = '', id = '', shown = ''] of verdicts) {
+      const m = rerunMetric(runId, id);
+      const ratio = formatRatio(m);
+      if (ratio === null) expect(shown, id).toBe(noRatio(m));
+      else expect(shown.split(' ')[0], id).toBe(ratio);
+    }
+  });
+
   // These sentences are written by hand. If new data breaks one, rewrite the sentence.
   const group = (...groups: string[]) => benchmarks.metrics.filter((m) => groups.includes(m.group));
   const spread = (values: number[]) => Math.max(...values) / Math.min(...values);
+  const fixed = (id: string) => rerunMetric('2026-12-31', id);
 
   it('still supports the hand-written conclusions', () => {
     const page = text(html['/docs/benchmarks']);
@@ -85,7 +97,14 @@ describe('benchmark claims', () => {
       ['Memory per container stayed the same from 10 to 200 containers', spread(group('scale').filter((m) => m.label.startsWith('Engine RSS per container')).map((m) => m.tug.median)) < 1.1],
       ['The size of the image makes no real difference', spread(group('images').map((m) => m.tug.median)) < 1.2],
       ['and kept it', metric('idle-rss-used').tug.max / metric('idle-rss-used').tug.min < 1.05],
-      ['The memory goes back when tugd restarts', metric('idle-rss').tug.median * 5 < metric('idle-rss-used').tug.median],
+      ['The memory went back only when tugd restarted', metric('idle-rss').tug.median * 5 < metric('idle-rss-used').tug.median],
+      ['That is fixed', fixed('idle-rss-used').tug.median * 5 < metric('idle-rss-used').tug.median],
+      ['MB and still above the target', fixed('idle-rss-used').tug.median * 1.048576 >= 10],
+      ['Docker’s own times were slower than on', fixed('start-bridge-p50').docker.median > metric('start-bridge-p50').docker.median],
+      ['In two of the three processor rounds, both engines used more than twice the machine’s processor time of the third', ['cpu-bridge', 'cpu-none'].every((id) => (['tug', 'docker'] as const).every((e) => {
+        const [a = 0, b = 0, c = 0] = fixed(id)[e].rounds;
+        return a / c > 2 && b / c > 2;
+      }))],
       ['Hashing 1 GiB takes the same time on both engines', metric('workload-sha-256-of-1-gib').ratio < 1.05],
       ['Narrowly missed with bridge networking', metric('start-bridge-p50').ratio < 5 && metric('start-bridge-p50').ratio >= 4.5],
       ['too wide to give one multiplier', !metric('start-none-p50').stable],

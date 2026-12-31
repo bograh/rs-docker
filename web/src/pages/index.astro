@@ -3,11 +3,12 @@ import BarPair from '../components/BarPair.astro';
 import Command from '../components/Command.astro';
 import StartupRace from '../components/StartupRace.astro';
 import Base from '../layouts/Base.astro';
-import { benchmarks, formatValue, metric } from '../lib/format';
+import { benchmarks, formatValue, metric, rerunMetric } from '../lib/format';
 import { INSTALL, sessionStep } from '../lib/site';
 
 const { meta } = benchmarks;
 const used = metric('idle-rss-used');
+const fixed = rerunMetric('2026-12-31', 'idle-rss-used');
 
 const steps = [
   { say: 'Start nginx in the background and publish a port.', ...sessionStep('tug run -d') },
@@ -65,9 +66,10 @@ const missing = [
       <BarPair metric={metric('idle-rss')} />
       <BarPair metric={metric('container-rss')} />
       <p>
-        One thing tug gets wrong for now: after serving large logs, its daemon held on to {
-          formatValue(used.tug.median, used.unit)
-        } until it restarted. <a href="/docs/benchmarks">See every result</a>
+        After serving large logs, tug’s daemon used to hold on to {formatValue(used.tug.median, used.unit)} until it
+        restarted. Since a fix, a <a href="/docs/benchmarks#rerun">re-run</a> measured {
+          formatValue(fixed.tug.median, fixed.unit)
+        } against {formatValue(fixed.docker.median, fixed.unit)} for Docker. <a href="/docs/benchmarks">See every result</a>
       </p>
     </div>
   </section>
