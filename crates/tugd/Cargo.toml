@@ -11,6 +11,7 @@ root-tests = ["tug-runtime/test-support", "tug-net/root-tests"]
 
 [dependencies]
 tug-api.workspace = true
+tug-dockerfile.workspace = true
 tug-image.workspace = true
 tug-runtime.workspace = true
 tug-net.workspace = true
@@ -25,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 libc.workspace = true
+tar.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -33,6 +35,8 @@ tug-client.workspace = true
 tug-image.workspace = true
 tug-runtime = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+flate2.workspace = true
+zstd.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

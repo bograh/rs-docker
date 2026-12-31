@@ -2785,6 +2785,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",
@@ -2792,6 +2793,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "tower",
@@ -2799,9 +2801,11 @@ dependencies = [
  "tracing-subscriber",
  "tug-api",
  "tug-client",
+ "tug-dockerfile",
  "tug-image",
  "tug-net",
  "tug-runtime",
+ "zstd",
 ]
 
 [[package]]

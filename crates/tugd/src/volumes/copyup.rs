@@ -21,27 +21,31 @@
 //! written are bounded by the free space of the volumes filesystem, minus a reserve.
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(test)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use tug_api::ApiError;
 
+pub use crate::fsat::MAX_DEPTH;
+use crate::fsat::{
+    context, copy_data, cvt, entries, file_type, fstat, is_root, lstat_at, open_at, open_in_root, open_trusted_dir,
+    read_link_at, times,
+};
+
 use super::VolumeStore;
 
-/// Deepest directory nesting copied; deeper trees fail the copy (and bound the fds held).
-pub const MAX_DEPTH: usize = 128;
 /// The temporary directory, inside the volume's own directory, next to `_data`.
 const TEMP_NAME: &str = ".copyup.tmp";
 /// Least space a copy-up leaves free on the volumes filesystem: this, or 5% of it if more.
 const MIN_RESERVE: u64 = 256 << 20;
-/// Buffer for copying file data.
-const CHUNK: usize = 128 << 10;
 
 /// Serializes `populate`, so two containers starting with the same new volume don't both
 /// copy into it.
@@ -130,176 +134,12 @@ fn copy_up_limited(rootfs: &Path, destination: &str, data: &Path, limit: Option<
     Ok(Outcome::Copied)
 }
 
-fn context(what: &str, e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{what}: {e}"))
-}
-
 /// `remove_dir_all` (which does not follow symlinks), with a missing `path` being fine.
 fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(&format!("removing {}", path.display()), e)),
         _ => Ok(()),
     }
-}
-
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
-    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(r) }
-}
-
-/// A directory tugd itself made (never one from the image), opened without following a
-/// final symlink.
-fn open_trusted_dir(path: &Path) -> io::Result<OwnedFd> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| context(&format!("opening {}", path.display()), e))?;
-    Ok(f.into())
-}
-
-/// Open directory `path` (absolute, in container terms) under `root`, resolving every
-/// component, symlinks and `..` included, as if `root` were `/`.
-fn open_in_root(root: BorrowedFd<'_>, path: &str) -> io::Result<OwnedFd> {
-    let rel = path.trim_start_matches('/');
-    let rel = CString::new(if rel.is_empty() { "." } else { rel })
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    // SAFETY: open_how is plain integers (and non_exhaustive, so it can't be built with a
-    // literal); all-zero is valid and means no flags.
-    let mut how: libc::open_how = unsafe { mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
-    // EAGAIN: a concurrent rename somewhere on the host; the kernel asks for a retry.
-    for _ in 0..16 {
-        // SAFETY: `root` is an open fd, `rel` a NUL-terminated string and `how` a valid
-        // open_how whose size is passed; all outlive the call.
-        let r = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                root.as_raw_fd(),
-                rel.as_ptr(),
-                &how as *const libc::open_how,
-                mem::size_of::<libc::open_how>(),
-            )
-        };
-        if r >= 0 {
-            // SAFETY: openat2 returned a new fd that nothing else owns.
-            return Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) });
-        }
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ENOSYS) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the kernel has no openat2: Linux 5.6 or newer is needed for volume copy-up",
-            ));
-        }
-        if !matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
-            return Err(e);
-        }
-    }
-    Err(io::Error::other("openat2 kept failing with EAGAIN"))
-}
-
-fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
-    // SAFETY: stat is plain data; all-zero is a valid value.
-    let mut st: libc::stat = unsafe { mem::zeroed() };
-    // SAFETY: `fd` is open and `st` writable for the duration of the call.
-    cvt(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
-    Ok(st)
-}
-
-/// `lstat` of the entry `name` of `dir`.
-fn lstat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
-    // SAFETY: stat is plain data; all-zero is a valid value.
-    let mut st: libc::stat = unsafe { mem::zeroed() };
-    // SAFETY: `dir` is open, `name` NUL-terminated and `st` writable for the call.
-    cvt(unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
-    Ok(st)
-}
-
-/// `openat` of the entry `name` of `dir`; `O_NOFOLLOW` and `O_CLOEXEC` are always added.
-fn open_at(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
-    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `dir` is open and `name` NUL-terminated for the duration of the call.
-    let fd = cvt(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) })?;
-    // SAFETY: openat returned a new fd that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// The entry names of `dir`, without `.` and `..`. Single path components: `readdir`
-/// never returns `/` or NUL in a name.
-fn entries(dir: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
-    // fdopendir takes ownership of the fd it is given, so give it a duplicate.
-    // SAFETY: `dir` is open; F_DUPFD_CLOEXEC returns a new fd or -1.
-    let dup = cvt(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
-    // SAFETY: `dup` is an open directory fd that nothing else uses; on success the DIR owns it.
-    let dirp = unsafe { libc::fdopendir(dup) };
-    if dirp.is_null() {
-        let e = io::Error::last_os_error();
-        // SAFETY: fdopendir failed, so `dup` is still ours to close.
-        unsafe { libc::close(dup) };
-        return Err(e);
-    }
-    struct Dir(*mut libc::DIR);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            // SAFETY: the pointer came from a successful fdopendir and is closed only here.
-            unsafe { libc::closedir(self.0) };
-        }
-    }
-    let dirp = Dir(dirp);
-    // The duplicate shares the original's offset.
-    // SAFETY: `dirp.0` is a valid, open DIR.
-    unsafe { libc::rewinddir(dirp.0) };
-    let mut names = Vec::new();
-    loop {
-        // readdir signals errors only through errno.
-        // SAFETY: __errno_location returns this thread's errno, always valid to write.
-        unsafe { *libc::__errno_location() = 0 };
-        // SAFETY: `dirp.0` is a valid, open DIR used by this thread only.
-        let ent = unsafe { libc::readdir(dirp.0) };
-        if ent.is_null() {
-            let e = io::Error::last_os_error();
-            return if e.raw_os_error() == Some(0) { Ok(names) } else { Err(e) };
-        }
-        // SAFETY: `ent` points to a dirent valid until the next readdir; d_name is
-        // NUL-terminated. It is copied out at once.
-        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        if name != c"." && name != c".." {
-            names.push(name.to_owned());
-        }
-    }
-}
-
-/// The target of the symlink `name` in `dir`, as bytes (never resolved).
-fn read_link_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<CString> {
-    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-    // SAFETY: `dir` is open, `name` NUL-terminated and `buf` writable for `buf.len()` bytes.
-    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let n = n as usize;
-    if n >= buf.len() {
-        return Err(io::Error::other("symlink target too long"));
-    }
-    buf.truncate(n);
-    CString::new(buf).map_err(|_| io::Error::other("symlink target contains NUL"))
-}
-
-fn times(st: &libc::stat) -> [libc::timespec; 2] {
-    [
-        libc::timespec { tv_sec: st.st_atime, tv_nsec: st.st_atime_nsec as _ },
-        libc::timespec { tv_sec: st.st_mtime, tv_nsec: st.st_mtime_nsec as _ },
-    ]
-}
-
-fn file_type(st: &libc::stat) -> libc::mode_t {
-    st.st_mode & libc::S_IFMT
 }
 
 /// How many bytes of file data a copy-up may write.
@@ -356,53 +196,6 @@ impl Copier<'_> {
         }
         self.written = written;
         Ok(())
-    }
-
-    /// Copy the first `size` bytes of `from` into the empty `to`: only the data regions,
-    /// so holes stay holes, then extend `to` to `size`.
-    fn copy_data(&mut self, from: &File, to: &File, size: u64) -> io::Result<()> {
-        let mut buf = vec![0u8; CHUNK];
-        let mut pos = 0u64;
-        while pos < size {
-            // SAFETY: `from` is an open fd for the duration of the call.
-            let start = unsafe { libc::lseek(from.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
-            let (start, end) = if start < 0 {
-                match io::Error::last_os_error().raw_os_error() {
-                    // No data past `pos`.
-                    Some(libc::ENXIO) => break,
-                    // No SEEK_DATA on this filesystem: copy the rest.
-                    Some(libc::EINVAL) => (pos, size),
-                    _ => return Err(io::Error::last_os_error()),
-                }
-            } else {
-                // SAFETY: as above.
-                let end = unsafe { libc::lseek(from.as_raw_fd(), start, libc::SEEK_HOLE) };
-                if end < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                (start as u64, (end as u64).min(size))
-            };
-            if start >= size {
-                break;
-            }
-            let mut off = start;
-            while off < end {
-                let want = ((end - off) as usize).min(buf.len());
-                let n = from.read_at(&mut buf[..want], off)?;
-                if n == 0 {
-                    // Shrunk since the fstat.
-                    break;
-                }
-                self.charge(n as u64)?;
-                to.write_all_at(&buf[..n], off)?;
-                off += n as u64;
-            }
-            if off < end {
-                break;
-            }
-            pos = end.max(pos + 1);
-        }
-        to.set_len(size)
     }
 
     /// Owner, then mode (chown clears set-id bits), then times, of the open `fd`.
@@ -488,7 +281,7 @@ impl Copier<'_> {
                 let d = open_at(dst, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
                 let from = File::from(s);
                 let to = File::from(d);
-                self.copy_data(&from, &to, st.st_size as u64)?;
+                copy_data(&from, &to, st.st_size as u64, &mut |n| self.charge(n))?;
                 self.apply(to.as_fd(), &st)?;
                 if st.st_nlink > 1 {
                     let first = CString::new(dst_path.as_os_str().as_bytes())
