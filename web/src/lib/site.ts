@@ -2,7 +2,11 @@ import session from '../data/session.txt?raw';
 
 export const REPO = 'https://github.com/bograh/tug';
 
-export const INSTALL = `git clone ${REPO}.git
+export const INSTALL = `curl -fsSL ${REPO}/releases/latest/download/install.sh | sh`;
+
+export const INSTALL_WINDOWS = `irm ${REPO}/releases/latest/download/install.ps1 | iex`;
+
+export const INSTALL_SOURCE = `git clone ${REPO}.git
 cd tug
 contrib/install.sh --add-user "$USER"`;
 

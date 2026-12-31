@@ -2,7 +2,7 @@
 import CliReference from '../../components/CliReference.astro';
 import Command from '../../components/Command.astro';
 import Docs from '../../layouts/Docs.astro';
-import { INSTALL, REPO } from '../../lib/site';
+import { INSTALL, INSTALL_SOURCE, INSTALL_WINDOWS, REPO } from '../../lib/site';
 
 const sections = [
   { id: 'requirements', title: 'Requirements' },
@@ -48,7 +48,7 @@ const settings = [
     <ul>
       <li>Linux with kernel 5.12 or newer, cgroup v2 and overlayfs. WSL2 works.</li>
       <li><code>sudo</code> access. The daemon runs as root.</li>
-      <li>Rust 1.88 or newer and a C compiler such as <code>gcc</code>, to build it.</li>
+      <li>Rust 1.88 or newer and a C compiler such as <code>gcc</code>, only if you build it from source.</li>
       <li>
         <code>nft</code>, from the nftables package, for container networking. Without it, containers have no network unless
         you use <code>--network host</code>.
@@ -59,12 +59,16 @@ const settings = [
 
   <section id="install">
     <h2>Install</h2>
-    <p>There are no prebuilt packages yet, so you build tug from source. Run this as your normal user:</p>
-    <Command code={INSTALL} label="install commands" />
-    <p>The script asks for your <code>sudo</code> password when it needs it. It:</p>
+    <h3>Linux</h3>
+    <p>Run this as your normal user:</p>
+    <Command code={INSTALL} label="install command" />
+    <p>
+      The installer downloads the latest release for your machine (x86_64 or arm64) and checks its checksum. It asks for
+      your <code>sudo</code> password when it needs root. It:
+    </p>
     <ul>
-      <li>builds tug and installs <code>tug</code>, <code>tugd</code> and <code>tug-shim</code> to <code>/usr/local/bin</code></li>
-      <li>creates an <code>tug</code> group and adds you to it, so you can use tug without <code>sudo</code></li>
+      <li>installs <code>tug</code>, <code>tugd</code> and <code>tug-shim</code> to <code>/usr/local/bin</code></li>
+      <li>creates a <code>tug</code> group and adds you to it, so you can use tug without <code>sudo</code></li>
       <li>installs the <code>tugd</code> systemd service and starts it, now and at every boot</li>
     </ul>
     <p>Log out and back in for the group change to apply, or run <code>newgrp tug</code> in your current terminal.</p>
@@ -72,9 +76,43 @@ const settings = [
       <strong>Only add people you trust.</strong> Anyone in the <code>tug</code> group can start a container that mounts the
       whole host, which gives them root access to the machine.
     </p>
+    <p>Pass options after <code>sh -s --</code>:</p>
+    <Command
+      label="install command with options"
+      code={`${INSTALL} -s -- --version v0.1.0 --no-service`}
+    />
+    <div class="scroll" tabindex="0" role="region" aria-label="Installer options">
+      <table class="settings">
+        <thead>
+          <tr><th scope="col">Option</th><th scope="col">Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>--version TAG</code></th><td>Install that release instead of the latest</td></tr>
+          <tr><th scope="row"><code>--prefix DIR</code></th><td>Install the programs to <code>DIR</code> instead of <code>/usr/local/bin</code></td></tr>
+          <tr><th scope="row"><code>--add-user USER</code></th><td>Add a different user to the <code>tug</code> group</td></tr>
+          <tr><th scope="row"><code>--no-add-user</code></th><td>Don’t add anyone to the <code>tug</code> group</td></tr>
+          <tr><th scope="row"><code>--no-service</code></th><td>Don’t install or start the systemd service</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Without systemd, start the daemon yourself and leave it running:</p>
+    <Command code="sudo /usr/local/bin/tugd" />
+
+    <h3>Windows</h3>
+    <p>tug runs inside WSL 2. In PowerShell:</p>
+    <Command code={INSTALL_WINDOWS} label="Windows install command" />
+    <p>
+      This installs tug in your default WSL distribution and adds a <code>tug</code> command to Windows that runs it there.
+      Set <code>$env:TUG_DISTRO</code> first to use another distribution. If your distribution doesn’t run systemd, start
+      the daemon with <code>wsl -u root -e /usr/local/bin/tugd</code>.
+    </p>
+
+    <h3>Build from source</h3>
+    <p>This needs Rust 1.88 or newer and a C compiler. It builds tug, then installs it the same way as the installer:</p>
+    <Command code={INSTALL_SOURCE} label="build and install commands" />
 
     <h3>Run it without installing</h3>
-    <p>Build it, then leave the daemon running in one terminal:</p>
+    <p>From the <code>tug</code> folder, build it, then leave the daemon running in one terminal:</p>
     <Command
       label="build and start commands"
       code={`cargo build --release -p tug -p tugd && cargo build --profile shim -p tug-shim\nsudo target/release/tugd --shim "$PWD/target/shim/tug-shim"`}

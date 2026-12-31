@@ -130,15 +130,15 @@ const missing = [
   </section>
 
   <section class="wrap install" id="install">
-    <h2>Install it from source</h2>
+    <h2>Install it</h2>
     <p>
-      You need Rust 1.88 or newer, a C compiler and <code>sudo</code>. The script builds tug, installs it to
-      <code>/usr/local/bin</code>, and starts the daemon as a systemd service.
+      On Linux (x86_64 or arm64), the installer downloads the latest release, checks its checksum, installs it to
+      <code>/usr/local/bin</code> and starts the daemon as a systemd service. It asks for your <code>sudo</code> password.
     </p>
     <Command code={INSTALL} label="install commands" />
     <p>Log out and back in, then try your first container:</p>
     <Command code="tug run --rm -it alpine sh" />
-    <p><a href="/docs#install">Install options, and how to uninstall</a></p>
+    <p><a href="/docs#install">Windows, install options, building from source, and how to uninstall</a></p>
   </section>
 </Base>
 
