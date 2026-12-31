@@ -198,9 +198,11 @@ fn containers(state: &State, buf: &mut Buffer, body: Rect, now_ns: u64) {
         })
         .collect();
 
-    // Name, image and status share what the fixed columns leave.
-    // A health suffix must not be cut off.
-    let status_cap = if rows.iter().any(|c| running(c) && c.state.health.is_some()) { 40 } else { 24 };
+    // Name, image and status share what the fixed columns leave. A health suffix needs a wider
+    // status, which keeps its width while name and image shrink to their minimums; only a
+    // window too narrow for even that cuts it off.
+    let health = rows.iter().any(|c| running(c) && c.state.health.is_some());
+    let status_cap = if health { 40 } else { 24 };
     let column = |i: usize| cells.iter().map(move |row| row[i].as_str());
     let mut flexible = [
         natural("NAME", column(0), 20),
@@ -209,7 +211,11 @@ fn containers(state: &State, buf: &mut Buffer, body: Rect, now_ns: u64) {
     ];
     let columns = 4 + usize::from(show_image) + usize::from(show_ports);
     let fixed = 1 + CPU_WIDTH + MEM_WIDTH + GAP * (columns - 1) + if show_ports { 12 } else { 0 };
-    shrink(&mut flexible, &[8, 10, 12], usize::from(body.width).saturating_sub(fixed));
+    let status_min = if health { flexible[2] } else { 12 };
+    shrink(&mut flexible, &[8, 10, status_min], usize::from(body.width).saturating_sub(fixed));
+    if flexible.iter().sum::<usize>() > usize::from(body.width).saturating_sub(fixed) {
+        shrink(&mut flexible, &[8, 10, 12], usize::from(body.width).saturating_sub(fixed));
+    }
     let [name, image, status] = flexible;
     let used = 1 + name + image + status + CPU_WIDTH + MEM_WIDTH + GAP * (columns - 1);
     let ports = if show_ports { usize::from(body.width).saturating_sub(used) } else { 0 };

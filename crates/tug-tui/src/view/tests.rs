@@ -84,6 +84,16 @@ fn health_suffix_is_not_cut_off() {
 }
 
 #[test]
+fn health_starting_keeps_its_width_at_84_columns() {
+    // Name and image give way first; at 80 columns with ports there is no room left.
+    let mut state = loaded(84, 24);
+    state.containers[0].state.started_at = Some(NOW - 600 * S);
+    state.containers[0].state.health = Some(Health::starting());
+    let screen = screen(&state).join("\n");
+    assert!(screen.contains("Up 10 minutes (health: starting)"), "{screen}");
+}
+
+#[test]
 fn containers_at_60x20() {
     let expected = padded(
         20,
