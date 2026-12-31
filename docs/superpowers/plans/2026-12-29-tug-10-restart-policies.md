@@ -169,7 +169,7 @@ The controller does this one.
 
 ## Execution notes (2026-12-29)
 
-**Status:** Tasks 1–3 are done and reviewed. The five root tests compile but haven't run.
+**Status:** Tasks 1–3 are done and reviewed. The five root tests have run. **Root run (2026-12-31, WSL 2, kernel 6.18):** every root suite passed (tug-runtime, tug-shim, tug-image, tug-net, tugd), after two test fixes and one daemon fix in 1a755cf/55f52b5.
 
 **Commits:** f8a7410 (plan), 6b82cfc (types, validation, display), 95a4f08 (restarting), d497403 (edge cases), 7dba075 (TUI).
 

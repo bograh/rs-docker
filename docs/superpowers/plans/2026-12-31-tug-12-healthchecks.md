@@ -469,7 +469,7 @@ The tests:
 
 ## Execution notes (2026-12-31)
 
-**Status:** Tasks 1–4 are done and reviewed. The three root tests compile but haven't run.
+**Status:** Tasks 1–4 are done and reviewed. The three root tests have run. **Root run (2026-12-31, WSL 2, kernel 6.18):** every root suite passed (tug-runtime, tug-shim, tug-image, tug-net, tugd), after two test fixes and one daemon fix in 1a755cf/55f52b5.
 
 **Commits:**
 - 2862956 (types, durations, merging)

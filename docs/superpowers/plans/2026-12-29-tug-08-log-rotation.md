@@ -162,7 +162,7 @@ Any other key fails with `unknown log option "<key>" (want max-size or max-file)
 
 ## Execution notes (2026-12-29)
 
-**Status:** All four tasks are done and reviewed. The root test `log_rotation_end_to_end` compiles but hasn't run (no root yet).
+**Status:** All four tasks are done and reviewed. The root test `log_rotation_end_to_end` passed in the 2026-12-31 root run (WSL 2).
 
 **Commits:** 6094047 (plan), 36bbdd1 (shim), 96c2c03 (readers), 48c744a (limits and CLI), 2952aa3 (root test).
 
