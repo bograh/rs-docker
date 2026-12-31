@@ -734,6 +734,7 @@ async fn signal_container(d: &AppState, c: &Arc<Container>, signal: i32) -> Resu
     if !c.is_running() {
         return Err(not_running(c));
     }
+    let mut exit_rx = c.subscribe_exit();
     let sock = spec::socket_path(&c.dir);
     let res = tokio::task::spawn_blocking(move || {
         let mut client = ShimClient::connect(&sock)?;
@@ -759,9 +760,22 @@ async fn signal_container(d: &AppState, c: &Arc<Container>, signal: i32) -> Resu
         {
             Err(not_running(c))
         }
+        // The connection broke mid-request: a shim shutting down after the container's exit
+        // does that. It is only "not running" once the monitor records the exit.
+        Err(RuntimeError::Io { ref source, .. })
+            if matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+            ) && wait_stopped(c, &mut exit_rx, SHIM_GONE_WAIT).await =>
+        {
+            Err(not_running(c))
+        }
         Err(e) => Err(internal("kill", e)),
     }
 }
+
+/// How long a kill whose shim connection broke waits for the exit to be recorded.
+const SHIM_GONE_WAIT: Duration = Duration::from_secs(2);
 
 /// Wait until the container is no longer running, at most `timeout`. `rx` must have been
 /// subscribed before whatever is expected to end the run.
