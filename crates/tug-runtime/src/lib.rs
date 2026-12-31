@@ -3,6 +3,7 @@
 //! Has no async runtime and no daemon knowledge; `tug-shim` and `tugd` both build on it.
 pub mod caps;
 pub mod cgroup;
+pub mod devices;
 pub mod environ;
 pub mod error;
 mod init;
