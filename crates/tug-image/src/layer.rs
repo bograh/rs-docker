@@ -195,7 +195,15 @@ fn is_opaque(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// The xattrs of `path` (never following a symlink) except `trusted.overlay.*`, sorted by name.
+/// Whether an xattr belongs in a layer: `security.capability` (file capabilities, the one
+/// Docker keeps) and `user.*` (application data). Host-specific ones such as
+/// `security.selinux` or POSIX ACLs would make the diffID differ between hosts and could fail
+/// to apply where the image is pulled; `trusted.overlay.*` is overlay's own metadata.
+fn keep_xattr(name: &[u8]) -> bool {
+    name == b"security.capability" || name.starts_with(b"user.")
+}
+
+/// The xattrs of `path` (never following a symlink) that [`keep_xattr`] keeps, sorted by name.
 fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let names = match xattr::list(path) {
         Ok(names) => names,
@@ -204,7 +212,7 @@ fn xattrs(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     };
     let mut out = Vec::new();
     for name in names {
-        if name.as_bytes().starts_with(OVERLAY_PREFIX) {
+        if !keep_xattr(name.as_bytes()) {
             continue;
         }
         let Some(key) = name.to_str() else {
@@ -510,5 +518,15 @@ mod tests {
         let info = diff_id(d.path()).unwrap();
         assert_eq!(info.tar_size, 1024);
         assert_eq!(info.file_bytes, 0);
+    }
+
+    #[test]
+    fn only_capabilities_and_user_xattrs_go_into_a_layer() {
+        for kept in ["security.capability", "user.tug_a", "user.x.y"] {
+            assert!(keep_xattr(kept.as_bytes()), "{kept}");
+        }
+        for dropped in ["security.selinux", "system.posix_acl_access", "trusted.overlay.opaque", "trusted.x", "user"] {
+            assert!(!keep_xattr(dropped.as_bytes()), "{dropped}");
+        }
     }
 }

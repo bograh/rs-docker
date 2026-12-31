@@ -75,8 +75,10 @@ pub fn unmount(target: &Path) -> Result<()> {
     }
 }
 
-/// Unmount `target` synchronously (`umount2` with no flags), so nothing can write through it
-/// afterwards. Not mounted (or missing) is not an error. EBUSY is retried every 50 ms for up
+/// Unmount `target` synchronously (`umount2` with no flags): this mount namespace's copy is
+/// gone when it returns. Copies in other mount namespaces (a container's) are not affected, so
+/// the caller must make sure those are gone (the container's PID namespace dead) before
+/// treating the upper dir as quiescent. Not mounted (or missing) is not an error. EBUSY is retried every 50 ms for up
 /// to 2 s, then returned.
 pub fn unmount_sync(target: &Path) -> Result<()> {
     let start = Instant::now();
