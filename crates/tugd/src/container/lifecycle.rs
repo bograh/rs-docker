@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{MutexGuard, watch};
 use tug_api::ApiError;
 use tug_api::ErrorCode;
-use tug_api::container::{ContainerState, ContainerStatus, EventType, RestartPolicyName, WaitResponse};
+use tug_api::container::{ContainerState, ContainerStatus, EventType, Health, RestartPolicyName, WaitResponse};
 use tug_runtime::cgroup::Cgroup;
 use tug_runtime::logfmt;
 use tug_runtime::proto::{self, ExitStatus, Request, Response, ShimClient, StartReply};
@@ -29,6 +29,7 @@ use tug_runtime::{BindMount, Cleanup, ProcessSpec, RuntimeError, RuntimeSpec, Se
 
 use super::config::is_volume;
 use super::config::now_ns;
+use super::health;
 use super::restart::{self, Exit};
 use super::{Container, auto_remove, event_attrs};
 use crate::api::blocking;
@@ -250,8 +251,11 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
                     ip_address: ip.map(|ip| ip.to_string()),
                     restart_count: s.state.restart_count,
                     manually_stopped: s.state.manually_stopped,
-                    health: None,
+                    health: health::Settings::of(&c.config).map(|_| Health::starting()),
                 };
+                // Under the state lock: a monitor of an earlier run can no longer record
+                // into this one, even before `spawn_monitor` starts this run's.
+                c.new_health_run();
                 s.shim_pid = Some(shim_pid);
                 s.log_offset = log_offset;
             });
@@ -478,6 +482,7 @@ enum Outcome {
 /// One task per running container: wait for the exit, record it, then auto-remove or apply
 /// the restart policy. `generation` is the run's (see `restart`).
 pub(crate) fn spawn_monitor(d: AppState, c: Arc<Container>, generation: u64) {
+    health::spawn(&d, &c);
     tokio::spawn(async move {
         let outcome = watch_shim(&c.dir).await;
         record_exit(&d, &c, outcome).await;

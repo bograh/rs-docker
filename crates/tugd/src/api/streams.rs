@@ -400,7 +400,7 @@ fn require_upgrade(headers: &HeaderMap) -> Result<(), ApiError> {
 
 /// One request to a shim on a fresh blocking connection. A shim that is gone means the
 /// container is not running.
-async fn shim_call(sock: PathBuf, req: proto::Request) -> Result<(proto::Response, Vec<OwnedFd>), ApiError> {
+pub(crate) async fn shim_call(sock: PathBuf, req: proto::Request) -> Result<(proto::Response, Vec<OwnedFd>), ApiError> {
     let res = tokio::task::spawn_blocking(move || {
         let mut client = ShimClient::connect(&sock)?;
         let timeout = if matches!(req, proto::Request::Exec { .. }) { SHIM_EXEC_TIMEOUT } else { SHIM_TIMEOUT };
@@ -420,7 +420,7 @@ async fn shim_call(sock: PathBuf, req: proto::Request) -> Result<(proto::Respons
 }
 
 /// An error answer from the shim as an `ApiError`.
-fn shim_error(what: &str, message: String, setup: Option<SetupError>) -> ApiError {
+pub(crate) fn shim_error(what: &str, message: String, setup: Option<SetupError>) -> ApiError {
     if let Some(s) = setup {
         return runtime_error(&RuntimeError::Setup(s));
     }
@@ -431,7 +431,7 @@ fn shim_error(what: &str, message: String, setup: Option<SetupError>) -> ApiErro
 }
 
 /// The single descriptor a shim reply carries, as a tokio socket.
-fn fd_stream(fds: Vec<OwnedFd>) -> Result<tokio::net::UnixStream, ApiError> {
+pub(crate) fn fd_stream(fds: Vec<OwnedFd>) -> Result<tokio::net::UnixStream, ApiError> {
     let fd = fds.into_iter().next().ok_or_else(|| ApiError::internal("shim did not pass a descriptor"))?;
     let sock = std::os::unix::net::UnixStream::from(fd);
     sock.set_nonblocking(true).map_err(|e| ApiError::internal(format!("shim socket: {e}")))?;
@@ -812,7 +812,7 @@ pub async fn disk_usage(State(d): State<AppState>) -> Result<Json<DiskUsage>, Ap
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::containers::tests::{FakeBridge, create, put_image};
     use crate::api::tests::call;
@@ -1138,7 +1138,10 @@ mod tests {
     use tug_runtime::proto;
 
     /// A shim stand-in: answers each framed request with `reply`'s response and descriptors.
-    fn fake_shim(sock: &FsPath, reply: impl Fn(&proto::Request) -> (proto::Response, Vec<OwnedFd>) + Send + 'static) {
+    pub(crate) fn fake_shim(
+        sock: &FsPath,
+        reply: impl Fn(&proto::Request) -> (proto::Response, Vec<OwnedFd>) + Send + 'static,
+    ) {
         let listener = UnixListener::bind(sock).unwrap();
         std::thread::spawn(move || {
             for conn in listener.incoming() {

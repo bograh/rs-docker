@@ -1,6 +1,7 @@
 //! Containers: the in-memory registry rebuilt from `containers/<id>/`, lookup by ID, prefix
 //! or name, generated names, and removal.
 pub mod config;
+pub mod health;
 pub mod lifecycle;
 pub mod restart;
 
@@ -9,6 +10,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde::Serialize;
@@ -41,6 +43,9 @@ pub struct Container {
     exited: watch::Sender<u64>,
     /// The restart generation and backoff (see `restart`).
     restart: Mutex<restart::RestartCtl>,
+    /// The healthcheck run: bumped for each run's monitor, which stops once it moves on
+    /// (see `health`).
+    health_run: AtomicU64,
 }
 
 impl Container {
@@ -52,6 +57,7 @@ impl Container {
             state: Mutex::new(state),
             exited: watch::channel(0).0,
             restart: Mutex::new(restart::RestartCtl::default()),
+            health_run: AtomicU64::new(0),
         }
     }
 

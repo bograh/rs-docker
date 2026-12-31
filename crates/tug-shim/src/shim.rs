@@ -590,6 +590,13 @@ impl Shim {
                     None => Err(RuntimeError::InvalidRequest(format!("no running exec session {exec_id}"))),
                 }
             }
+            // Through the pidfd: never a recycled PID.
+            Request::KillExec { exec_id, signal } => {
+                match self.execs.iter().flatten().find(|s| s.id == exec_id && s.code.is_none()) {
+                    Some(s) => s.process.signal(signal).map(|()| Response::Ok),
+                    None => Err(RuntimeError::InvalidRequest(format!("no running exec session {exec_id}"))),
+                }
+            }
         };
         (result.unwrap_or_else(|e| Response::from_error(&e)), Vec::new())
     }
@@ -893,6 +900,14 @@ mod tests {
         let mut s = shim(dir.path());
         assert!(error_message(s.handle(Request::Resize { rows: 24, cols: 80 }).0).contains("no tty"));
         let (resp, fds) = s.handle(Request::ResizeExec { exec_id: 7, rows: 24, cols: 80 });
+        assert_eq!((error_message(resp), fds.len()), ("invalid request: no running exec session 7".to_string(), 0));
+    }
+
+    #[test]
+    fn kill_exec_without_session_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = shim(dir.path());
+        let (resp, fds) = s.handle(Request::KillExec { exec_id: 7, signal: libc::SIGKILL });
         assert_eq!((error_message(resp), fds.len()), ("invalid request: no running exec session 7".to_string(), 0));
     }
 

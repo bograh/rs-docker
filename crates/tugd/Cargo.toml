@@ -35,3 +35,4 @@ tug-runtime = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

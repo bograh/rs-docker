@@ -49,6 +49,11 @@ pub enum Request {
         rows: u16,
         cols: u16,
     },
+    /// Send `signal` to a running exec process (a healthcheck that timed out).
+    KillExec {
+        exec_id: u32,
+        signal: i32,
+    },
     /// Answered with `Exited` once the container has exited and been cleaned up.
     Wait,
 }
@@ -453,6 +458,9 @@ mod tests {
         let (r, used) = decode_frame::<Request>(&f).unwrap().unwrap();
         assert_eq!((r, used), (Request::Kill { signal: 15 }, f.len()));
         assert!(decode_frame::<Request>(&f[..3]).unwrap().is_none());
+        let f = encode_frame(&Request::KillExec { exec_id: 7, signal: 9 }).unwrap();
+        assert_eq!(&f[4..], br#"{"op":"kill_exec","exec_id":7,"signal":9}"#);
+        assert_eq!(decode_frame::<Request>(&f).unwrap().unwrap().0, Request::KillExec { exec_id: 7, signal: 9 });
         assert!(decode_frame::<Request>(&f[..f.len() - 1]).unwrap().is_none());
         let huge = ((MAX_FRAME + 1) as u32).to_be_bytes();
         assert!(matches!(decode_frame::<Request>(&huge), Err(RuntimeError::Protocol(_))));
