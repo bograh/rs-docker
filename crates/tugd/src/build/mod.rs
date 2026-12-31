@@ -18,6 +18,7 @@ use crate::sys;
 
 pub mod fsops;
 pub mod leases;
+pub mod run;
 pub mod state;
 pub mod stepfs;
 
