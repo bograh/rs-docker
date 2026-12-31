@@ -4,6 +4,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// A build context (`ctx`) and a merged rootfs (`root`), side by side in a temp dir, so a
 /// write that escaped either would land in the temp dir.
 struct Fx {
@@ -91,8 +93,8 @@ fn a_context_symlink_to_the_host_copies_nothing() {
     symlink("/etc/hostname", f.ctx.join("link")).unwrap();
     symlink("../../../../../../etc/hostname", f.ctx.join("rel")).unwrap();
     let s = open_root(&f.ctx).unwrap();
-    assert!(glob(s.as_fd(), "link").unwrap().is_empty());
-    assert!(glob(s.as_fd(), "rel").unwrap().is_empty());
+    assert!(glob(s.as_fd(), "link", &NO_CANCEL).unwrap().is_empty());
+    assert!(glob(s.as_fd(), "rel", &NO_CANCEL).unwrap().is_empty());
     assert!(copy(&f, "link", file("/out"), &OPTS).is_err());
     assert!(copy(&f, "rel", file("/out"), &OPTS).is_err());
     assert!(!f.root.join("out").exists());
@@ -362,7 +364,9 @@ fn glob_matches_in_sorted_order() {
     }
     fs::create_dir_all(f.ctx.join("d.txt")).unwrap();
     let s = open_root(&f.ctx).unwrap();
-    let paths = |pat: &str| glob(s.as_fd(), pat).unwrap().into_iter().map(|m| (m.path, m.is_dir)).collect::<Vec<_>>();
+    let paths = |pat: &str| {
+        glob(s.as_fd(), pat, &NO_CANCEL).unwrap().into_iter().map(|m| (m.path, m.is_dir)).collect::<Vec<_>>()
+    };
     assert_eq!(
         paths("*.txt"),
         [("a.txt".into(), false), ("b.txt".into(), false), ("d.txt".into(), true)] as [(String, bool); 3]
@@ -373,7 +377,10 @@ fn glob_matches_in_sorted_order() {
     assert_eq!(paths("dir"), [("dir".into(), true)] as [(String, bool); 1]);
     assert_eq!(paths(""), [("".into(), true)] as [(String, bool); 1]);
     assert!(paths("missing").is_empty());
-    assert_eq!(glob(s.as_fd(), "[").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(glob(s.as_fd(), "[", &NO_CANCEL).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let cancel = AtomicBool::new(true);
+    assert_eq!(glob(s.as_fd(), "dir/*.c", &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(glob(s.as_fd(), "dir", &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
 }
 
 fn sniff(f: &Fx, name: &str, bytes: &[u8]) -> Archive {
@@ -405,8 +412,8 @@ fn archives_are_sniffed_by_content() {
     assert_eq!(sniff(&f, "empty", b""), Archive::NotArchive);
     // glob marks archives.
     let s = open_root(&f.ctx).unwrap();
-    assert!(glob(s.as_fd(), "t.tgz").unwrap()[0].archive);
-    assert!(!glob(s.as_fd(), "t.txt").unwrap()[0].archive);
+    assert!(glob(s.as_fd(), "t.tgz", &NO_CANCEL).unwrap()[0].archive);
+    assert!(!glob(s.as_fd(), "t.txt", &NO_CANCEL).unwrap()[0].archive);
 }
 
 #[test]

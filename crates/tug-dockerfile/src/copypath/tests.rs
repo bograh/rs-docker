@@ -111,10 +111,14 @@ fn nothing_matched() {
     // `yarn.lock*` matched nothing and `package.json` exists: just the one file.
     assert_eq!(run("COPY", &[file("package.json")], "./"), Ok(vec![to_file("/w/package.json")]));
     assert_eq!(
-        not_found("*.none", false),
+        not_found("COPY", "*.none", false),
         "COPY failed: file not found in build context or excluded by .dockerignore: stat *.none: file does not exist"
     );
-    assert_eq!(not_found("a", true), "COPY failed: stat a: file does not exist");
+    assert_eq!(not_found("COPY", "a", true), "COPY failed: stat a: file does not exist");
+    assert_eq!(
+        not_found("ADD", "a", false),
+        "ADD failed: file not found in build context or excluded by .dockerignore: stat a: file does not exist"
+    );
 }
 
 #[test]

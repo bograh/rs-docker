@@ -126,6 +126,7 @@ pub(crate) async fn build(
         total: plan.total_steps,
         step: 0,
         args: BuildArgs::new(args, &platform),
+        names: plan.file.stages.iter().map(|s| s.name.clone()).collect(),
     };
     for w in &plan.file.warnings {
         b.warn(w.clone()).await;
@@ -212,6 +213,8 @@ struct Builder<'a> {
     /// The last step printed.
     step: usize,
     args: BuildArgs,
+    /// Every stage's name, for `COPY --from`.
+    names: Vec<Option<String>>,
 }
 
 impl Builder<'_> {
@@ -302,12 +305,32 @@ impl Builder<'_> {
         match &i.kind {
             Kind::Run(cmd) => return self.run(state, i, cmd).await,
             Kind::Copy(args) => {
-                return copy::copy_step(self.d, self.dir, state, args, CopyKind::Copy, built, self.escape, self.out)
-                    .await;
+                return copy::copy_step(
+                    self.d,
+                    self.dir,
+                    state,
+                    args,
+                    CopyKind::Copy,
+                    built,
+                    &self.names,
+                    self.escape,
+                    self.out,
+                )
+                .await;
             }
             Kind::Add(args) => {
-                return copy::copy_step(self.d, self.dir, state, args, CopyKind::Add, built, self.escape, self.out)
-                    .await;
+                return copy::copy_step(
+                    self.d,
+                    self.dir,
+                    state,
+                    args,
+                    CopyKind::Add,
+                    built,
+                    &self.names,
+                    self.escape,
+                    self.out,
+                )
+                .await;
             }
             Kind::From { .. } => return Err(RunError::new(format!("{} is not a stage instruction", i.text))),
             _ => {}

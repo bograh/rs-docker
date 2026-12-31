@@ -65,11 +65,12 @@ pub enum Target {
     Extract(String),
 }
 
-/// The error for a source without wildcards that doesn't exist; `from` is for `COPY --from`. A wildcard source that
-/// matches nothing is not an error (BuildKit's `AllowEmptyWildcard`): it adds no match.
-pub fn not_found(src: &str, from: bool) -> String {
+/// The error for a source without wildcards that doesn't exist; `kind` is `COPY` or `ADD`, `from` is for
+/// `COPY --from`. A wildcard source that matches nothing is not an error (BuildKit's `AllowEmptyWildcard`): it
+/// adds no match.
+pub fn not_found(kind: &str, src: &str, from: bool) -> String {
     let context = if from { "" } else { "file not found in build context or excluded by .dockerignore: " };
-    format!("COPY failed: {context}stat {src}: file does not exist")
+    format!("{kind} failed: {context}stat {src}: file does not exist")
 }
 
 /// One target for each match, in order. `dest_exists_as_dir` tells whether a path is a directory in the image;

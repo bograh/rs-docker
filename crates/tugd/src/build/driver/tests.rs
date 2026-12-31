@@ -424,6 +424,16 @@ MAINTAINER me
         assert_eq!(built.result.unwrap_err(), RunError::new("invalid --chmod value"));
         let built = run_build(&d, req("FROM scratch\nADD https://x/y /\n")).await;
         assert_eq!(built.result.unwrap_err(), RunError::new("ADD from a URL is not supported yet"));
+        // `--from`: the reserved scratch is empty; a later stage or a bad index is refused.
+        let built = run_build(&d, req("FROM scratch\nCOPY --from=scratch a /\n")).await;
+        assert_eq!(built.result.unwrap_err(), RunError::new("COPY failed: stat a: file does not exist"));
+        let built = run_build(&d, req("FROM scratch\nCOPY --from=next a /\nFROM scratch AS next\n")).await;
+        assert_eq!(
+            built.result.unwrap_err(),
+            RunError::new("cannot copy from stage \"next\", it needs to be defined before current stage \"stage-0\"")
+        );
+        let built = run_build(&d, req("FROM scratch\nCOPY --from=1 a /\n")).await;
+        assert_eq!(built.result.unwrap_err(), RunError::new("invalid stage index 1"));
         let built = run_build(&d, req("ARG B\nFROM $B\n")).await;
         assert_eq!(built.result.unwrap_err(), RunError::new("base name ($B) should not be blank"));
         let built = run_build(&d, req("FROM --platform=linux/s390x scratch\n")).await;

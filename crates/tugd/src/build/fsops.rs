@@ -603,7 +603,9 @@ pub fn copy_into(
 /// The matches of the cleaned source `pattern` in `src_root`, sorted by path. Without
 /// wildcards it is the path itself, if it exists (symlinks followed inside `src_root`); with
 /// them, the walk starts at the pattern's literal directory prefix, and no match is no error.
-pub fn glob(src_root: BorrowedFd<'_>, pattern: &str) -> io::Result<Vec<Match>> {
+/// A cancelled walk fails with `ErrorKind::Interrupted`.
+pub fn glob(src_root: BorrowedFd<'_>, pattern: &str, cancel: &AtomicBool) -> io::Result<Vec<Match>> {
+    check(cancel)?;
     let pattern = pattern.trim_start_matches('/');
     if !pattern::has_wildcard(pattern) {
         return Ok(match stat_in_root(src_root, pattern, true)? {
@@ -620,7 +622,7 @@ pub fn glob(src_root: BorrowedFd<'_>, pattern: &str) -> io::Result<Vec<Match>> {
         Err(e) => return Err(wrap(prefix, e)),
     };
     let mut out = Vec::new();
-    walk_glob(src_root, dir.as_fd(), prefix, &segs, start, &mut out)?;
+    walk_glob(src_root, dir.as_fd(), prefix, &segs, start, cancel, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
@@ -631,10 +633,12 @@ fn walk_glob(
     rel: &str,
     segs: &[&str],
     i: usize,
+    cancel: &AtomicBool,
     out: &mut Vec<Match>,
 ) -> io::Result<()> {
     let bad = |_| io::Error::new(io::ErrorKind::InvalidInput, "syntax error in pattern");
     for name in entries(dir).map_err(|e| wrap(rel, e))? {
+        check(cancel)?;
         // A name that isn't UTF-8 can't be written in a Dockerfile either.
         let Ok(name) = name.to_str() else { continue };
         if !pattern::matches(segs[i], name).map_err(bad)? {
@@ -653,7 +657,7 @@ fn walk_glob(
             out.push(make_match(root, path, &st)?);
         } else {
             match open_in_root(root, &path) {
-                Ok(sub) => walk_glob(root, sub.as_fd(), &path, segs, i + 1, out)?,
+                Ok(sub) => walk_glob(root, sub.as_fd(), &path, segs, i + 1, cancel, out)?,
                 Err(e) if is_missing(&e) => {}
                 Err(e) => return Err(wrap(&path, e)),
             }

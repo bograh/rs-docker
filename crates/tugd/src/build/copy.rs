@@ -3,8 +3,9 @@
 //!
 //! A COPY or ADD:
 //! 1. expands its arguments (all but `--from`) in the stage scope, and checks them;
-//! 2. finds its source root: the build context, an earlier stage's layers or an image's
-//!    (pulled if missing, and leased), the last two mounted through `SourceFs`;
+//! 2. finds its source root: the build context, an earlier stage's layers, an image's (pulled
+//!    if missing, and leased), the last two mounted through `SourceFs`, or nothing for
+//!    `scratch`;
 //! 3. matches every source there, before anything is mounted for the destination. A source
 //!    without wildcards must exist; a wildcard may match nothing, and if nothing matched at
 //!    all the step writes nothing and makes no layer;
@@ -53,22 +54,46 @@ impl CopyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source<'a> {
     Context,
-    /// An earlier stage, by its index in the built stages.
+    /// An earlier stage, by its index.
     Stage(usize),
+    /// `scratch`: nothing at all.
+    Scratch,
     /// Anything else `--from` names: an image reference.
     Image(&'a str),
 }
 
-/// `--from`'s source: the name (case-insensitive) or index of an earlier stage, else an image.
-/// `stages` are the stages built so far, so a later stage's name is an image reference.
-pub(crate) fn source_of<'a>(from: Option<&'a str>, stages: &[StageState]) -> Source<'a> {
-    let Some(from) = from else { return Source::Context };
-    if let Some(i) = stages.iter().position(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(from))) {
-        return Source::Stage(i);
-    }
-    match from.parse::<usize>() {
-        Ok(i) if i < stages.len() && from.bytes().all(|b| b.is_ascii_digit()) => Source::Stage(i),
-        _ => Source::Image(from),
+/// `--from`'s source, as BuildKit resolves it: a number is a stage index, anything else a
+/// stage name (case-insensitive), else an image; `scratch` is empty. `names` are the names of
+/// every stage of the Dockerfile and `current` the index of the one being built: only an
+/// earlier stage can be copied from.
+pub(crate) fn source_of<'a>(
+    from: Option<&'a str>,
+    names: &[Option<String>],
+    current: usize,
+) -> Result<Source<'a>, String> {
+    let Some(from) = from else { return Ok(Source::Context) };
+    // Go's `strconv.Atoi`: an optional sign, then digits.
+    let i = match from.parse::<i64>() {
+        Ok(i) => match usize::try_from(i).ok().filter(|&i| i < names.len()) {
+            Some(i) => i,
+            None => return Err(format!("invalid stage index {i}")),
+        },
+        Err(_) => match names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(from))) {
+            Some(i) => i,
+            None if from.eq_ignore_ascii_case("scratch") => return Ok(Source::Scratch),
+            None => return Ok(Source::Image(from)),
+        },
+    };
+    let stage_name = |i: usize| names[i].clone().unwrap_or_else(|| format!("stage-{i}"));
+    if i == current {
+        Err(format!("circular dependency detected on stage: {}", stage_name(i)))
+    } else if i > current {
+        Err(format!(
+            "cannot copy from stage {from:?}, it needs to be defined before current stage {:?}",
+            stage_name(current)
+        ))
+    } else {
+        Ok(Source::Stage(i))
     }
 }
 
@@ -95,8 +120,9 @@ fn is_url(src: &str) -> bool {
     src.starts_with("http://") || src.starts_with("https://")
 }
 
-/// Expand `args` (all but `--from`) with `lookup`, then check them: URL sources, `--chmod`,
-/// several sources onto a destination that isn't a directory, and sources outside the root.
+/// Expand `args` (all but `--from`) with `lookup`, then check them: URL sources, `--chmod`, and
+/// sources outside the root. Several sources onto a destination that isn't a directory are
+/// checked by `copypath::plan`, by the number of matches as BuildKit does.
 pub(crate) fn expand_args(
     args: &CopyArgs,
     kind: CopyKind,
@@ -118,20 +144,12 @@ pub(crate) fn expand_args(
         }
     }
     let chmod = chmod.as_deref().map(fsops::parse_chmod).transpose()?;
-    // By the number of sources, as BuildKit: `COPY a b* /x` needs `/x/` even if `b*` matches
-    // nothing.
-    if sources.len() > 1 && !copypath::dest(&dest, "").is_dir {
-        return Err(format!(
-            "When using {} with more than one source file, the destination must be a directory and end with a /",
-            kind.keyword()
-        ));
-    }
     let cleaned = sources.iter().map(|s| copypath::clean_source(s)).collect::<Result<Vec<_>, _>>()?;
     Ok(Expanded { sources, cleaned, dest, chown, chmod })
 }
 
 /// A COPY or ADD step, from its arguments to the new state (its history entry included).
-/// `stages` are the stages built before this one.
+/// `stages` are the stages built before this one, `names` the names of all the Dockerfile's.
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_step(
     d: &AppState,
@@ -140,6 +158,7 @@ pub async fn copy_step(
     args: &CopyArgs,
     kind: CopyKind,
     stages: &[StageState],
+    names: &[Option<String>],
     escape: char,
     out: &mpsc::Sender<BuildEvent>,
 ) -> Result<(), RunError> {
@@ -149,16 +168,20 @@ pub async fn copy_step(
     };
     let created_by = format!("{} #(nop) {} ", state.shell().join(" "), x.history(kind));
 
-    let source = source_of(args.from.as_deref(), stages);
+    let source = source_of(args.from.as_deref(), names, stages.len()).map_err(RunError::new)?;
     let mounted = match source {
-        Source::Context => None,
+        Source::Context | Source::Scratch => None,
         Source::Stage(i) => Some(mount_source(d, dir, &stages[i].chain_ids).await?),
         Source::Image(name) => {
             let image = resolve_image(d, &dir.id, out, name).await?;
             Some(mount_source(d, dir, &image.chain_ids).await?)
         }
     };
-    let src_root = mounted.as_ref().map_or_else(|| dir.context(), |m| m.merged().to_path_buf());
+    let src_root = match (&mounted, source) {
+        (Some(m), _) => m.merged().to_path_buf(),
+        (None, Source::Scratch) => dir.empty(),
+        (None, _) => dir.context(),
+    };
     let step = Step { from: args.from.is_some(), kind, x: &x, src_root };
     let copied = step.run(d, dir, state, out).await;
     if let Some(m) = mounted {
@@ -197,7 +220,7 @@ impl Step<'_> {
         out: &mpsc::Sender<BuildEvent>,
     ) -> Result<Option<tug_image::Digest>, RunError> {
         let (root, cleaned, from, kind) = (self.src_root.clone(), self.x.cleaned.clone(), self.from, self.kind);
-        let matches = cancellable(out, move |_| match_sources(&root, &cleaned, from, kind)).await??;
+        let matches = cancellable(out, move |cancel| match_sources(&root, &cleaned, from, kind, cancel)).await??;
         if matches.is_empty() {
             // Only wildcards, none of which matched: nothing is written, not even the destination.
             return Ok(None);
@@ -244,6 +267,11 @@ pub async fn workdir_step(d: &AppState, dir: &BuildDir, state: &mut StageState) 
     let merged = fs.merged().to_path_buf();
     let made = tokio::task::spawn_blocking(move || -> Result<(), RunError> {
         let root = fsops::open_root(&merged).map_err(io_error)?;
+        let is_dir = |st: libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        if fsops::stat_in_root(root.as_fd(), &path, true).map_err(io_error)?.is_some_and(is_dir) {
+            // Nothing to create, so no owner to look up.
+            return Ok(());
+        }
         let owner = match &user {
             Some(user) => user_owner(root.as_fd(), user)?,
             None => Owner::ROOT,
@@ -309,17 +337,31 @@ async fn cancellable<T: Send + 'static>(
 }
 
 /// Every source's matches in `root`, in order. A source without wildcards must exist. For ADD,
-/// a bzip2 or xz file is refused.
-fn match_sources(root: &Path, sources: &[String], from: bool, kind: CopyKind) -> Result<Vec<Match>, RunError> {
+/// a bzip2 or xz file is refused. A cancelled match fails with `RunError::cancelled`.
+fn match_sources(
+    root: &Path,
+    sources: &[String],
+    from: bool,
+    kind: CopyKind,
+    cancel: &AtomicBool,
+) -> Result<Vec<Match>, RunError> {
     let root = fsops::open_root(root).map_err(io_error)?;
     let mut all = Vec::new();
     for src in sources {
-        let found = fsops::glob(root.as_fd(), src).map_err(io_error)?;
+        let found = fsops::glob(root.as_fd(), src, cancel).map_err(io_error)?;
         if found.is_empty() && !glob::has_wildcard(src) {
-            return Err(RunError::new(copypath::not_found(src, from)));
+            return Err(RunError::new(copypath::not_found(kind.keyword(), src, from)));
         }
         if kind == CopyKind::Add {
+            let regular = |p: &str| {
+                fsops::stat_in_root(root.as_fd(), p, true)
+                    .map(|st| st.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG))
+            };
             for m in found.iter().filter(|m| !m.is_dir && !m.archive) {
+                // A FIFO, device or socket is copied (or skipped) as it is, never sniffed.
+                if !regular(&m.path).map_err(io_error)? {
+                    continue;
+                }
                 if let Some(f) = fsops::open_regular_in_root(root.as_fd(), &m.path).map_err(io_error)?
                     && let Archive::Unsupported(why) = fsops::sniff_archive(&f).map_err(io_error)?
                 {
@@ -350,19 +392,56 @@ fn resolve_owner(root: BorrowedFd<'_>, spec: &str) -> Result<Owner, RunError> {
     fsops::parse_chown(spec, passwd.as_deref(), group_file.as_deref()).map_err(RunError::new)
 }
 
-/// USER's owner, for a WORKDIR: as `--chown`, except that a user name without a group takes
-/// its primary group from `/etc/passwd` (BuildKit's `readUser`), as the RUN's process would.
+/// USER's owner, for a WORKDIR's new directories, as BuildKit's `llb.WithUser` and `readUser`
+/// give it; the files are read only for a name.
 fn user_owner(root: BorrowedFd<'_>, spec: &str) -> Result<Owner, RunError> {
-    if spec.contains(':') || spec.bytes().all(|b| b.is_ascii_digit()) {
-        return resolve_owner(root, spec);
+    let (user, group) = spec.split_once(':').map_or((spec, None), |(u, g)| (u, Some(g)));
+    let read = |path: &str, name: Option<&str>| -> Result<Option<String>, RunError> {
+        if name.is_none_or(|n| buildkit_id(n).is_some()) {
+            return Ok(None);
+        }
+        let bytes = fsops::read_in_root(root, path, MAX_USER_FILE).map_err(io_error)?;
+        Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    };
+    let passwd = read("/etc/passwd", Some(user))?;
+    let group_file = read("/etc/group", group)?;
+    Ok(workdir_owner(spec, passwd.as_deref(), group_file.as_deref()))
+}
+
+/// A user or group as BuildKit's `parseUID` reads it: `root` is 0, else a decimal `u32`.
+fn buildkit_id(s: &str) -> Option<u32> {
+    if s == "root" {
+        return Some(0);
     }
-    let passwd = fsops::read_in_root(root, "/etc/passwd", MAX_USER_FILE).map_err(io_error)?;
-    let passwd = passwd.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    tug_runtime::user::parse_passwd(&passwd)
-        .iter()
-        .find(|e| e.name == spec)
-        .map(|e| Owner { uid: e.uid, gid: e.gid })
-        .ok_or_else(|| RunError::new(format!("unable to find user {spec}: no matching entries in passwd file")))
+    s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
+}
+
+/// USER `user[:group]` as BuildKit resolves a WORKDIR's owner: a number is both uid and gid; a
+/// user name takes its uid and primary gid from `passwd`, a group name its gid from `group`.
+/// A name that isn't there (or a missing file) leaves the ids as they were, from 0:0.
+pub(crate) fn workdir_owner(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Owner {
+    let (user, grp) = spec.split_once(':').map_or((spec, None), |(u, g)| (u, Some(g)));
+    let mut owner = Owner::ROOT;
+    match buildkit_id(user) {
+        Some(id) => owner = Owner { uid: id, gid: id },
+        None => {
+            let users = tug_runtime::user::parse_passwd(passwd.unwrap_or_default());
+            if let Some(e) = users.iter().find(|e| e.name == user) {
+                owner = Owner { uid: e.uid, gid: e.gid };
+            }
+        }
+    }
+    match grp.map(|g| (g, buildkit_id(g))) {
+        Some((_, Some(id))) => owner.gid = id,
+        Some((g, None)) => {
+            let groups = tug_runtime::user::parse_group(group.unwrap_or_default());
+            if let Some(e) = groups.iter().find(|e| e.name == g) {
+                owner.gid = e.gid;
+            }
+        }
+        None => {}
+    }
+    owner
 }
 
 /// The blocking part of a COPY or ADD into the mounted step.
@@ -392,7 +471,7 @@ impl CopyJob {
                 Target::Extract(dest) => {
                     let file = fsops::open_regular_in_root(src.as_fd(), &m.path)
                         .map_err(io_error)?
-                        .ok_or_else(|| RunError::new(copypath::not_found(&m.path, false)))?;
+                        .ok_or_else(|| RunError::new(copypath::not_found(self.kind.keyword(), &m.path, false)))?;
                     let reader = tug_image::unpack::decompressed(file).map_err(io_error)?;
                     fsops::extract(reader, dst.as_fd(), dest, chown, cancel).map_err(io_error)?;
                 }
