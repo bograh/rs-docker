@@ -26,10 +26,10 @@ const parts = [
 ];
 
 const missing = [
-  { name: 'Production hardening', text: 'There is no seccomp filter and no user namespace remapping yet. Don’t run images you don’t trust.' },
+  { name: 'Production hardening', text: 'There is no user namespace remapping yet, so root in a container is root on the host if it escapes. Don’t run images you don’t trust.' },
   { name: 'Rootless mode', text: 'The daemon runs as root, and anyone who can use its socket effectively has root too.' },
   { name: 'Other systems', text: 'Linux only, with kernel 5.12 or newer and cgroup v2. WSL2 works.' },
-  { name: 'Compose, volumes and custom networks', text: 'You get bind mounts, published ports and one shared bridge network.' },
+  { name: 'Compose and custom networks', text: 'You get named volumes, bind mounts, published ports and one shared bridge network.' },
 ];
 ---
 
@@ -114,7 +114,7 @@ const missing = [
         tug is young. It’s good for trying things out on your own machine, and not ready to replace Docker in production.
       </p>
       <p>
-        Next up are a terminal interface, building images from a Dockerfile, and a desktop app, in that order.
+        It has a terminal interface (<code>tug tui</code>) and builds images from a Dockerfile. Next up are a build cache, custom networks and a desktop app.
       </p>
     </div>
     <dl>

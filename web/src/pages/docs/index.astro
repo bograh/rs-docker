@@ -222,19 +222,17 @@ const settings = [
     <p>Every container gets:</p>
     <ul>
       <li>separate processes, filesystem, hostname and cgroup, and its own network unless you choose <code>host</code></li>
-      <li>Docker’s default set of Linux capabilities, without the one that creates device files</li>
+      <li>Docker’s default set of Linux capabilities</li>
+      <li>Docker’s default device rules, so it can open <code>/dev/null</code>, terminals and similar devices, but not host disks</li>
+      <li>Docker’s default seccomp profile, which blocks risky system calls (<code>--security-opt seccomp=unconfined</code> turns it off)</li>
       <li><code>no_new_privs</code>, so programs can’t gain privileges they didn’t start with</li>
       <li>a read-only <code>/sys</code>, and hidden or read-only sensitive files in <code>/proc</code></li>
     </ul>
-    <p>Two protections are missing:</p>
-    <ul>
-      <li><strong>No seccomp filter.</strong> Containers can make system calls that Docker would block.</li>
-      <li>
-        <strong>No user namespaces.</strong> Root in a container is root on the host if it escapes. Use
-        <code>-u</code> to run as another user where you can.
-      </li>
-    </ul>
-    <p>Until those exist, only run images you trust, and don’t use tug to isolate hostile code.</p>
+    <p>
+      One protection is missing: <strong>user namespaces.</strong> Root in a container is root on the host if it escapes.
+      Use <code>-u</code> to run as another user where you can.
+    </p>
+    <p>Until that exists, only run images you trust, and don’t use tug to isolate hostile code.</p>
   </section>
 
   <section id="troubleshooting">
@@ -267,14 +265,13 @@ const settings = [
     <h2>Limitations</h2>
     <p>These don’t work yet:</p>
     <ul>
-      <li>building images, and pushing them to a registry</li>
-      <li>named volumes, custom networks and Compose files</li>
-      <li>restart policies and health checks</li>
-      <li>log rotation, so a chatty container’s log grows until you remove the container</li>
+      <li>a build cache, so <code>tug build</code> runs every step every time</li>
+      <li>pushing images to a registry</li>
+      <li>custom networks and Compose files</li>
       <li>running the daemon without root</li>
       <li>tools that expect Docker’s API, because tug has its own</li>
     </ul>
-    <p>A terminal interface, image building and a desktop app are planned next, in that order.</p>
+    <p>A build cache, custom networks and a desktop app are planned next.</p>
   </section>
 
   <section id="uninstall">
