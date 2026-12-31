@@ -676,3 +676,43 @@ async fn init_reaps_orphans() {
     assert!(!states.contains(&"Z"), "zombie left: {out}");
     d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
 }
+
+/// Prints the bounding set, then makes a block device and fuse in `/dev` and tries to open
+/// both. `/dev` because the rootfs is `nodev`; `count=0` reads no host data.
+const DEVICE_SCRIPT: &str = "while read k v; do [ \"$k\" = CapBnd: ] && echo $v; done < /proc/self/status; \
+     mknod /dev/blk b 7 0 && echo made; dd if=/dev/blk of=/dev/null count=0 2>&1; \
+     mknod /dev/fuse2 c 10 229 && echo made; dd if=/dev/fuse2 of=/dev/null count=0 2>&1; true";
+
+fn assert_device_rules(out: &[u8]) {
+    let out = String::from_utf8_lossy(out);
+    assert!(out.contains("00000000a80425fb"), "{out}");
+    assert_eq!(out.matches("made").count(), 2, "{out}");
+    assert_eq!(out.matches("Operation not permitted").count(), 2, "{out}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn containers_get_mknod_but_not_host_devices() {
+    let d = Daemon::start();
+    let (out, _, code) = run_capture(&d, req(&["sh", "-c", DEVICE_SCRIPT])).await;
+    assert_eq!(code, 0);
+    assert_device_rules(&out);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exec_gets_the_same_device_rules() {
+    let d = Daemon::start();
+    let id = d.start_sleeper().await;
+    let (out, _, code, _) = d.exec_capture(&id, &["sh", "-c", DEVICE_SCRIPT]).await;
+    assert_eq!(code, 0);
+    assert_device_rules(&out);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tty_containers_still_work() {
+    let d = Daemon::start();
+    let mut r = req(&["sh", "-c", "echo x >/dev/tty && exec 3<>/dev/ptmx && echo pty-ok"]);
+    r.tty = true;
+    let (out, _, code) = run_capture(&d, r).await;
+    assert_eq!(code, 0);
+    assert!(String::from_utf8_lossy(&out).contains("pty-ok"), "output: {:?}", String::from_utf8_lossy(&out));
+}
