@@ -1,6 +1,6 @@
 //! The filesystems of build steps: one overlay per step over the stage's layers, whose upper
 //! dir becomes the step's layer, and the read-only view of a `COPY --from` source.
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
@@ -113,6 +113,12 @@ impl StepFs {
     /// `Ok(None)`: the upper is empty, so the step makes no layer. `Ok(Some(diff_id))`: committed as
     /// `next_chain(state's last chain, diff_id)`, which the caller then records with `state.push_layer(diff_id)`.
     /// `unmount_sync`, sanitize, `diff_id` and `syncfs` run on a blocking thread before the gate is taken.
+    /// The gate is then held (owned, moved into the blocking commit) until the layer is in the
+    /// store, even if this future is dropped, so a `gc` never sees a half-committed layer.
+    ///
+    /// The parent chain comes from `state.chain_ids.last()`: the caller must have mounted this
+    /// step over exactly `state`'s layers (topmost being that chain), or the layer is recorded
+    /// on the wrong parent.
     pub async fn commit(mut self, d: &AppState, build: &str, state: &StageState) -> Result<Option<Digest>, ApiError> {
         self.mounted = false;
         let (merged, upper) = (self.merged.clone(), self.upper.clone());
@@ -125,15 +131,18 @@ impl StepFs {
         let chain_id = next_chain(parent.as_ref(), &info.diff_id);
         let meta =
             LayerMeta { chain_id: chain_id.clone(), diff_id: info.diff_id.clone(), parent, size: info.file_bytes };
-        {
-            let gate = d.image_gate.read().await;
-            d.build_leases.hold(&gate, build, [chain_id]);
-            let (store, upper) = (d.store.clone(), self.upper.clone());
-            tokio::task::spawn_blocking(move || store.commit_layer(&upper, &meta))
-                .await
-                .map_err(|e| internal("committing the step", e))?
-                .map_err(ApiError::from)?;
-        }
+        let gate = d.image_gate.clone().read_owned().await;
+        d.build_leases.hold(&gate, build, [chain_id]);
+        let (store, upper) = (d.store.clone(), self.upper.clone());
+        tokio::task::spawn_blocking(move || {
+            // Released only once the commit is done, whatever happens to this future.
+            let _gate = gate;
+            // `prepare_upper` already flushed the upper's filesystem.
+            store.commit_layer_synced(&upper, &meta)
+        })
+        .await
+        .map_err(|e| internal("committing the step", e))?
+        .map_err(ApiError::from)?;
         Ok(Some(info.diff_id))
     }
 }
@@ -186,13 +195,9 @@ impl SourceFs {
     /// Unmount (synchronously) and remove the source's dirs. Blocking.
     pub fn release(mut self) -> Result<(), ApiError> {
         self.mounted = false;
-        overlay::unmount_sync(&self.merged).map_err(|e| internal("unmounting the copy source", e))?;
-        match fs::remove_dir_all(&self.base) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                Err(internal(&format!("removing {}", self.base.display()), e))
-            }
-            _ => Ok(()),
-        }
+        // Refuses to remove the dirs while anything is still mounted under them.
+        unmount_and_remove(&self.base, overlay::unmount_sync)
+            .map_err(|e| internal(&format!("releasing the copy source {}", self.base.display()), e))
     }
 }
 

@@ -37,7 +37,7 @@ async fn cleanup_removes_the_dir_and_the_lease() {
     let dir = BuildDir::create(&d.config.root).unwrap();
     populate(&dir);
     {
-        let g = d.image_gate.read().await;
+        let g = d.image_gate.clone().read_owned().await;
         d.build_leases.hold(&g, &dir.id, [tug_image::Digest::of(b"l")]);
     }
     cleanup(&d, &dir);
@@ -119,4 +119,21 @@ fn mounts_under_are_deepest_first() {
         assert!(got[i + 1..].iter().all(|b| !b.starts_with(a) || b == a), "{a:?} before a child");
     }
     assert!(mounts_under(info, Path::new("/var/lib/tug/builds/none")).is_empty());
+}
+
+#[test]
+fn unmount_and_remove_refuses_a_dir_still_mounted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("b1");
+    make_dir(&dir, 0o700).unwrap();
+    make_dir(&dir.join("merged"), 0o700).unwrap();
+    // The unmount "fails" (does nothing), so the mount is still listed afterwards.
+    let info =
+        format!("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:40 / {}/merged rw - overlay overlay rw\n", dir.display());
+    let err = unmount_and_remove_with(&dir, |_| Ok(()), || Ok(info.clone())).unwrap_err();
+    assert!(err.to_string().contains("still mounted"), "{err}");
+    assert!(dir.join("merged").is_dir());
+    // With nothing mounted under it, it goes.
+    unmount_and_remove_with(&dir, |_| Ok(()), || Ok(String::new())).unwrap();
+    assert!(!dir.exists());
 }

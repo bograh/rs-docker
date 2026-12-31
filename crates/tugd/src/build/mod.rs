@@ -5,7 +5,6 @@
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -36,7 +35,8 @@ pub const STEP: &str = "step";
 pub const SRC: &str = "src";
 /// The state dir of the current RUN.
 pub const RUN_DIR: &str = "run";
-/// Written before a RUN creates anything: `{ "id": <run id> }`.
+/// Written before a RUN creates anything: `{ "id": <run id> }`. Task 9b must write it with
+/// `write_atomic`, so recovery never finds it truncated.
 pub const RUN_JSON: &str = "run.json";
 
 /// `<builds>` of the daemon root `root`.
@@ -124,14 +124,28 @@ fn read_run_id(build: &Path) -> Option<String> {
     }
 }
 
-/// Stop the RUN recorded in `<build>/run.json`, if any: kill its shim when the socket
-/// answers, remove its cgroup and tear its network down. Blocking, best effort.
+/// Stop the RUN of the build at `build`, if any: kill its shim when its socket exists, then,
+/// with the run ID from `run.json`, remove its cgroup and tear its network down. Blocking,
+/// best effort.
+///
+/// The cgroup and network are named by the random run ID alone, so without a readable
+/// `run.json` they can't be found: that is logged, and they leak until the host reboots.
 fn stop_run(d: &Daemon, build: &Path) {
-    let Some(run_id) = read_run_id(build) else { return };
+    // The socket's path doesn't depend on the run ID, so the shim goes even when run.json
+    // is unreadable. `kill_and_wait_blocking` logs its own failures.
     let sock = spec::socket_path(&build.join(RUN_DIR));
-    if UnixStream::connect(&sock).is_ok() {
+    if fs::symlink_metadata(&sock).is_ok() {
         kill_and_wait_blocking(&sock);
     }
+    let Some(run_id) = read_run_id(build) else {
+        if fs::symlink_metadata(build.join(RUN_JSON)).is_ok() {
+            tracing::warn!(
+                "build {}: run.json has no valid run ID; its RUN's cgroup and network may be left behind",
+                build.display()
+            );
+        }
+        return;
+    };
     let cg = d.config.cgroup_parent.join(&run_id);
     if let Err(e) = Cgroup::open(&cg).remove() {
         tracing::warn!("build {}: removing cgroup {}: {e}", build.display(), cg.display());
@@ -171,20 +185,29 @@ fn unescape_mountinfo(s: &str) -> Vec<u8> {
     out
 }
 
-/// The mount points under `dir` in this mount namespace, deepest first.
-pub(crate) fn mounted_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    Ok(mounts_under(&fs::read_to_string("/proc/self/mountinfo")?, dir))
+/// This mount namespace's mountinfo.
+fn self_mountinfo() -> io::Result<String> {
+    fs::read_to_string("/proc/self/mountinfo")
 }
 
 /// Unmount everything under `dir` (deepest first) with `unmount`, then remove `dir`, unless
 /// something is still mounted there.
 pub(crate) fn unmount_and_remove(dir: &Path, unmount: fn(&Path) -> tug_runtime::Result<()>) -> io::Result<()> {
-    for mp in mounted_under(dir)? {
+    unmount_and_remove_with(dir, unmount, self_mountinfo)
+}
+
+/// `unmount_and_remove`, reading mountinfo from `mountinfo`.
+fn unmount_and_remove_with(
+    dir: &Path,
+    unmount: fn(&Path) -> tug_runtime::Result<()>,
+    mountinfo: impl Fn() -> io::Result<String>,
+) -> io::Result<()> {
+    for mp in mounts_under(&mountinfo()?, dir) {
         if let Err(e) = unmount(&mp) {
             tracing::warn!("unmounting {}: {e}", mp.display());
         }
     }
-    let left = mounted_under(dir)?;
+    let left = mounts_under(&mountinfo()?, dir);
     if let Some(mp) = left.first() {
         return Err(io::Error::other(format!("{} is still mounted", mp.display())));
     }
@@ -224,7 +247,14 @@ pub async fn recover(d: &AppState) {
                 return;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("reading {}: {e}", builds.display());
+                    continue;
+                }
+            };
             let path = entry.path();
             tracing::info!("removing build dir {} left by a previous run", path.display());
             remove_build(&d, &path);

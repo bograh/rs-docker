@@ -281,13 +281,25 @@ impl Store {
     /// Safe to call concurrently for the same chain ID: the first commit wins and the others
     /// return `Ok` without touching the store, leaving their `staged` dir to the caller.
     pub fn commit_layer(&self, staged: &Path, meta: &LayerMeta) -> Result<()> {
+        self.commit_layer_inner(staged, meta, true)
+    }
+
+    /// `commit_layer` for a caller that has already flushed `staged`'s filesystem (`syncfs`)
+    /// after its last write, so the commit doesn't flush it again.
+    pub fn commit_layer_synced(&self, staged: &Path, meta: &LayerMeta) -> Result<()> {
+        self.commit_layer_inner(staged, meta, false)
+    }
+
+    fn commit_layer_inner(&self, staged: &Path, meta: &LayerMeta, sync: bool) -> Result<()> {
         if self.has_layer(&meta.chain_id) {
             return Ok(());
         }
         // meta.json marks the layer as complete, so the unpacked contents must be on disk
         // before it is. syncfs flushes the whole filesystem in one call; it runs outside the
         // lock because it can be slow.
-        nix::unistd::syncfs(fs::File::open(staged)?).map_err(io::Error::from)?;
+        if sync {
+            nix::unistd::syncfs(fs::File::open(staged)?).map_err(io::Error::from)?;
+        }
 
         let _g = self.commit_lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.has_layer(&meta.chain_id) {

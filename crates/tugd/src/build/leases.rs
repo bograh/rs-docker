@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
-use tokio::sync::RwLockReadGuard;
+use tokio::sync::OwnedRwLockReadGuard;
 use tug_image::Digest;
 
 #[derive(Debug, Default)]
@@ -19,7 +19,7 @@ impl Leases {
 
     /// Add `chains` to `build`'s lease. Only under `image_gate` (shared), so a `gc`, which
     /// runs under the exclusive gate, sees either none of the layers or the lease too.
-    pub fn hold(&self, _gate: &RwLockReadGuard<'_, ()>, build: &str, chains: impl IntoIterator<Item = Digest>) {
+    pub fn hold(&self, _gate: &OwnedRwLockReadGuard<()>, build: &str, chains: impl IntoIterator<Item = Digest>) {
         self.lock().entry(build.to_string()).or_default().extend(chains);
     }
 
@@ -49,11 +49,11 @@ mod tests {
 
     #[tokio::test]
     async fn hold_release_and_chains() {
-        let gate = RwLock::new(());
+        let gate = std::sync::Arc::new(RwLock::new(()));
         let leases = Leases::default();
         assert!(leases.chains().is_empty());
         {
-            let g = gate.read().await;
+            let g = gate.clone().read_owned().await;
             leases.hold(&g, "a", [d("1"), d("2")]);
             leases.hold(&g, "a", [d("2"), d("3")]);
             leases.hold(&g, "b", [d("3"), d("4")]);
@@ -99,7 +99,7 @@ mod tests {
         let built = layer(&state.store, "built");
         image(&state.store, "docker.io/library/base:1", &base);
         {
-            let g = state.image_gate.read().await;
+            let g = state.image_gate.clone().read_owned().await;
             state.build_leases.hold(&g, "b1", [base.clone(), built.clone()]);
         }
         let in_use = state.in_use_chains();

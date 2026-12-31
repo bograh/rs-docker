@@ -71,8 +71,10 @@ pub struct Daemon {
     pub puller: Puller,
     pub events: Events,
     /// Pulls hold it shared; image removal and prune hold it exclusively, so `gc` never
-    /// races a pull whose layers are committed but whose image is not recorded yet.
-    pub image_gate: RwLock<()>,
+    /// races a pull whose layers are committed but whose image is not recorded yet. Work
+    /// that holds it shared across blocking work takes it with `read_owned` and moves the
+    /// guard into the blocking closure, so a dropped future can't release it early.
+    pub image_gate: Arc<RwLock<()>>,
     pub volumes: VolumeStore,
     /// Container creation holds it shared from resolving its volumes until the container
     /// is recorded; volume removal and prune hold it exclusively. Take it (`read_owned`)
@@ -112,7 +114,7 @@ impl Daemon {
             store,
             puller,
             events: Events::new(),
-            image_gate: RwLock::new(()),
+            image_gate: Arc::new(RwLock::new(())),
             volumes,
             volume_gate: Arc::new(RwLock::new(())),
             containers,
