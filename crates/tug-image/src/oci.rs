@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tug_api::container::HealthConfig;
 
 use crate::digest::Digest;
 use crate::error::{ImageError, Result};
@@ -84,6 +85,35 @@ pub struct ContainerConfig {
     pub stop_signal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<ImageHealthcheck>,
+}
+
+/// An image's `HEALTHCHECK`. Durations are nanoseconds; zero means "unset".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ImageHealthcheck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<Vec<String>>,
+    pub interval: i64,
+    pub timeout: i64,
+    pub start_period: i64,
+    pub start_interval: i64,
+    pub retries: i64,
+}
+
+impl From<&ImageHealthcheck> for HealthConfig {
+    fn from(h: &ImageHealthcheck) -> Self {
+        let ns = |v: i64| u64::try_from(v).unwrap_or(0);
+        HealthConfig {
+            test: h.test.clone().unwrap_or_default(),
+            interval: ns(h.interval),
+            timeout: ns(h.timeout),
+            start_period: ns(h.start_period),
+            start_interval: ns(h.start_interval),
+            retries: u32::try_from(h.retries.max(0)).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,5 +205,34 @@ mod tests {
         assert!(cfg.config.entrypoint.is_none());
         assert!(cfg.config.exposed_ports.unwrap().contains_key("80/tcp"));
         assert_eq!(cfg.rootfs.diff_ids.len(), 1);
+    }
+
+    #[test]
+    fn parses_an_image_healthcheck() {
+        let json = r#"{"Healthcheck":{"Test":["CMD-SHELL","curl -f localhost"],"Interval":30000000000,"Retries":3}}"#;
+        let cfg: ContainerConfig = serde_json::from_str(json).unwrap();
+        let want = HealthConfig {
+            test: vec!["CMD-SHELL".into(), "curl -f localhost".into()],
+            interval: 30_000_000_000,
+            retries: 3,
+            ..Default::default()
+        };
+        assert_eq!(cfg.healthcheck.as_ref().map(HealthConfig::from), Some(want));
+
+        let negative = ImageHealthcheck {
+            test: None,
+            interval: -1,
+            timeout: -2,
+            start_period: -3,
+            start_interval: i64::MIN,
+            retries: -4,
+        };
+        assert_eq!(HealthConfig::from(&negative), HealthConfig::default());
+        let huge = ImageHealthcheck { retries: i64::MAX, ..Default::default() };
+        assert_eq!(HealthConfig::from(&huge).retries, u32::MAX);
+
+        let none: ContainerConfig = serde_json::from_str("{}").unwrap();
+        assert!(none.healthcheck.is_none());
+        assert!(!serde_json::to_string(&none).unwrap().contains("Healthcheck"));
     }
 }

@@ -33,6 +33,7 @@ pub(crate) fn container(name: &str, image: &str, up: bool) -> ContainerSummary {
             ip_address: None,
             restart_count: 0,
             manually_stopped: false,
+            health: None,
         },
         ports: Vec::new(),
     }

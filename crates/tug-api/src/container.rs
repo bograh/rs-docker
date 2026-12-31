@@ -1,5 +1,6 @@
 //! Container, exec, stats and event wire types.
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,120 @@ pub struct ContainerCreate {
     /// When to restart the container after it exits (`--restart`); `None` means `no`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_policy: Option<RestartPolicy>,
+    /// Overrides the image `HEALTHCHECK` field by field. The daemon stores the effective one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<HealthConfig>,
+}
+
+/// A healthcheck as configured (Docker's `HealthConfig`). Durations are nanoseconds. A zero
+/// (or empty `test`) means "unset": take the image's value, else the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthConfig {
+    /// `[]` (inherit), `["NONE"]`, `["CMD", arg...]` or `["CMD-SHELL", command]`.
+    #[serde(default)]
+    pub test: Vec<String>,
+    #[serde(default)]
+    pub interval: u64,
+    #[serde(default)]
+    pub timeout: u64,
+    #[serde(default)]
+    pub start_period: u64,
+    #[serde(default)]
+    pub start_interval: u64,
+    #[serde(default)]
+    pub retries: u32,
+}
+
+impl HealthConfig {
+    pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+    pub const DEFAULT_START_PERIOD: Duration = Duration::ZERO;
+    pub const DEFAULT_START_INTERVAL: Duration = Duration::from_secs(5);
+    pub const DEFAULT_RETRIES: u32 = 3;
+    /// Smallest duration a request may set.
+    pub const MIN_DURATION: Duration = Duration::from_millis(1);
+
+    /// Docker's merge: every empty or zero field of `user` takes the image's value.
+    pub fn merge(user: Option<&HealthConfig>, image: Option<&HealthConfig>) -> Option<HealthConfig> {
+        let (Some(user), Some(image)) = (user, image) else { return user.or(image).cloned() };
+        let or = |u: u64, i: u64| if u == 0 { i } else { u };
+        Some(HealthConfig {
+            test: if user.test.is_empty() { image.test.clone() } else { user.test.clone() },
+            interval: or(user.interval, image.interval),
+            timeout: or(user.timeout, image.timeout),
+            start_period: or(user.start_period, image.start_period),
+            start_interval: or(user.start_interval, image.start_interval),
+            retries: if user.retries == 0 { image.retries } else { user.retries },
+        })
+    }
+
+    /// Checks a requested healthcheck. Image configs are not held to this.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, ns) in [
+            ("Interval", self.interval),
+            ("Timeout", self.timeout),
+            ("StartPeriod", self.start_period),
+            ("StartInterval", self.start_interval),
+        ] {
+            if ns != 0 && Duration::from_nanos(ns) < Self::MIN_DURATION {
+                return Err(format!("{name} in Healthcheck cannot be less than 1ms"));
+            }
+        }
+        let Some((kind, args)) = self.test.split_first() else { return Ok(()) };
+        match kind.as_str() {
+            "NONE" if args.is_empty() => Ok(()),
+            "NONE" => Err("healthcheck NONE takes no arguments".to_string()),
+            "CMD" | "CMD-SHELL" if args.is_empty() => Err(format!("healthcheck {kind} needs a command")),
+            "CMD" | "CMD-SHELL" => Ok(()),
+            _ => Err(format!("unknown healthcheck type {kind:?} (want NONE, CMD or CMD-SHELL)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+impl std::fmt::Display for HealthStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            HealthStatus::Starting => "starting",
+            HealthStatus::Healthy => "healthy",
+            HealthStatus::Unhealthy => "unhealthy",
+        })
+    }
+}
+
+/// One check. Times are ns since the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthLogEntry {
+    pub start: u64,
+    pub end: u64,
+    pub exit_code: i32,
+    pub output: String,
+}
+
+/// The health of a container that has a healthcheck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub status: HealthStatus,
+    #[serde(default)]
+    pub failing_streak: u32,
+    /// The last `Health::MAX_LOG` checks, oldest first.
+    #[serde(default)]
+    pub log: Vec<HealthLogEntry>,
+}
+
+impl Health {
+    pub const MAX_LOG: usize = 5;
+
+    pub fn starting() -> Self {
+        Health { status: HealthStatus::Starting, failing_streak: 0, log: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +399,9 @@ pub struct ContainerState {
     /// Set by `stop` and `kill`, cleared by the next manual start.
     #[serde(default)]
     pub manually_stopped: bool,
+    /// `None` when the container has no healthcheck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
 }
 
 /// One row of `tug ps`.
@@ -310,7 +428,7 @@ pub struct ContainerInspect {
     pub image: String,
     pub image_id: String,
     pub created: u64,
-    /// The create request as received, with `log` filled in by the daemon.
+    /// The create request as received, with `log` and `healthcheck` filled in by the daemon.
     pub config: ContainerCreate,
     /// Resolved argv (entrypoint + cmd).
     pub args: Vec<String>,
@@ -457,6 +575,123 @@ mod tests {
         let state = ContainerState { restart_count: 2, manually_stopped: true, ..state };
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<ContainerState>(&json).unwrap(), state);
+    }
+
+    fn health_config(test: &[&str]) -> HealthConfig {
+        HealthConfig { test: test.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn health_types_round_trip() {
+        let config = HealthConfig {
+            interval: 1,
+            timeout: 2,
+            start_period: 3,
+            start_interval: 4,
+            retries: 5,
+            ..health_config(&["CMD", "true"])
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            json,
+            r#"{"test":["CMD","true"],"interval":1,"timeout":2,"start_period":3,"start_interval":4,"retries":5}"#
+        );
+        assert_eq!(serde_json::from_str::<HealthConfig>(&json).unwrap(), config);
+        assert_eq!(serde_json::from_str::<HealthConfig>("{}").unwrap(), HealthConfig::default());
+
+        for (status, text) in [
+            (HealthStatus::Starting, "starting"),
+            (HealthStatus::Healthy, "healthy"),
+            (HealthStatus::Unhealthy, "unhealthy"),
+        ] {
+            assert_eq!(serde_json::to_string(&status).unwrap(), format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<HealthStatus>(&format!("\"{text}\"")).unwrap(), status);
+            assert_eq!(status.to_string(), text);
+        }
+
+        assert_eq!(Health::starting(), serde_json::from_str(r#"{"status":"starting"}"#).unwrap());
+        let entry = HealthLogEntry { start: 1, end: 2, exit_code: -1, output: "no".into() };
+        let health = Health { status: HealthStatus::Unhealthy, failing_streak: 3, log: vec![entry] };
+        let json = serde_json::to_string(&health).unwrap();
+        assert_eq!(serde_json::from_str::<Health>(&json).unwrap(), health);
+    }
+
+    #[test]
+    fn healthcheck_and_health_are_optional_on_the_wire() {
+        let req: ContainerCreate = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+        assert_eq!(req.healthcheck, None);
+        assert!(!serde_json::to_string(&req).unwrap().contains("healthcheck"));
+        let state: ContainerState = serde_json::from_str(r#"{"status":"running"}"#).unwrap();
+        assert_eq!(state.health, None);
+        assert!(!serde_json::to_string(&state).unwrap().contains("health"));
+
+        let req = ContainerCreate { healthcheck: Some(health_config(&["NONE"])), ..req };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<ContainerCreate>(&json).unwrap(), req);
+        let state = ContainerState { health: Some(Health::starting()), ..state };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<ContainerState>(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn health_config_merges_field_by_field() {
+        let image = HealthConfig {
+            interval: 10,
+            timeout: 20,
+            start_period: 30,
+            start_interval: 40,
+            retries: 50,
+            ..health_config(&["CMD", "image"])
+        };
+        let user = HealthConfig {
+            interval: 1,
+            timeout: 2,
+            start_period: 3,
+            start_interval: 4,
+            retries: 5,
+            ..health_config(&["CMD", "user"])
+        };
+        let unset = HealthConfig::default();
+        assert_eq!(HealthConfig::merge(None, None), None);
+        assert_eq!(HealthConfig::merge(Some(&user), None), Some(user.clone()));
+        assert_eq!(HealthConfig::merge(None, Some(&image)), Some(image.clone()));
+        assert_eq!(HealthConfig::merge(Some(&unset), Some(&image)), Some(image.clone()));
+        assert_eq!(HealthConfig::merge(Some(&user), Some(&image)), Some(user.clone()));
+
+        let partial = HealthConfig { timeout: 2, retries: 5, ..Default::default() };
+        let want = HealthConfig { timeout: 2, retries: 5, ..image.clone() };
+        assert_eq!(HealthConfig::merge(Some(&partial), Some(&image)), Some(want));
+        let merged = HealthConfig::merge(Some(&health_config(&["NONE"])), Some(&image)).unwrap();
+        assert_eq!(merged.test, ["NONE"]);
+    }
+
+    #[test]
+    fn health_config_validates() {
+        for test in [&[][..], &["NONE"], &["CMD", "true"], &["CMD", "a", "b"], &["CMD-SHELL", "true"]] {
+            health_config(test).validate().unwrap();
+        }
+        let ms = 1_000_000;
+        let min =
+            HealthConfig { interval: ms, timeout: ms, start_period: ms, start_interval: ms, ..Default::default() };
+        min.validate().unwrap();
+        let short = ms - 1;
+        for (config, name) in [
+            (HealthConfig { interval: short, ..Default::default() }, "Interval"),
+            (HealthConfig { timeout: short, ..Default::default() }, "Timeout"),
+            (HealthConfig { start_period: short, ..Default::default() }, "StartPeriod"),
+            (HealthConfig { start_interval: 1, ..Default::default() }, "StartInterval"),
+        ] {
+            assert_eq!(config.validate().unwrap_err(), format!("{name} in Healthcheck cannot be less than 1ms"));
+        }
+        for (test, message) in [
+            (&["SHELL", "x"][..], r#"unknown healthcheck type "SHELL" (want NONE, CMD or CMD-SHELL)"#),
+            (&[""], r#"unknown healthcheck type "" (want NONE, CMD or CMD-SHELL)"#),
+            (&["CMD"], "healthcheck CMD needs a command"),
+            (&["CMD-SHELL"], "healthcheck CMD-SHELL needs a command"),
+            (&["NONE", "x"], "healthcheck NONE takes no arguments"),
+        ] {
+            assert_eq!(health_config(test).validate().unwrap_err(), message);
+        }
     }
 
     #[test]

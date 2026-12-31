@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tug_api::ApiError;
 use tug_api::container::{
-    ContainerCreate, ContainerState, ContainerStatus, LogConfig, MountSpec, NetworkSetting, PortMapping,
+    ContainerCreate, ContainerState, ContainerStatus, HealthConfig, LogConfig, MountSpec, NetworkSetting, PortMapping,
     RestartPolicyName,
 };
 use tug_image::oci::ImageConfigFile;
@@ -51,7 +51,7 @@ pub struct StoredConfig {
     /// Absent in containers created before log rotation: they have no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogConfig>,
-    /// The create request as received, with `log` filled in.
+    /// The create request as received, with `log` and `healthcheck` filled in.
     pub request: ContainerCreate,
 }
 
@@ -101,6 +101,7 @@ impl Default for StoredState {
                 ip_address: None,
                 restart_count: 0,
                 manually_stopped: false,
+                health: None,
             },
             shim_pid: None,
             log_offset: 0,
@@ -191,6 +192,11 @@ pub fn merge(
     log.validate().map_err(ApiError::invalid)?;
     parse_security_opts(&req.security_opt)?;
     validate_restart_policy(req)?;
+    if let Some(h) = &req.healthcheck {
+        h.validate().map_err(ApiError::invalid)?;
+    }
+    let image_check = ic.healthcheck.as_ref().map(HealthConfig::from);
+    let healthcheck = HealthConfig::merge(req.healthcheck.as_ref(), image_check.as_ref());
 
     Ok(StoredConfig {
         id: id.to_string(),
@@ -213,7 +219,7 @@ pub fn merge(
         stop_signal: ic.stop_signal.clone(),
         auto_remove: req.auto_remove,
         log: Some(log),
-        request: ContainerCreate { log: Some(log.into()), ..req.clone() },
+        request: ContainerCreate { log: Some(log.into()), healthcheck, ..req.clone() },
     })
 }
 
@@ -333,7 +339,7 @@ mod tests {
     use super::*;
     use tug_api::ErrorCode;
     use tug_api::container::{LogOptions, RestartPolicy};
-    use tug_image::oci::{ContainerConfig, RootFs};
+    use tug_image::oci::{ContainerConfig, ImageHealthcheck, RootFs};
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -751,6 +757,45 @@ mod tests {
             let e = merged(&r, NetworkSetting::None).unwrap_err();
             assert_eq!((e.code, e.message), (ErrorCode::Invalid, message));
         }
+    }
+
+    fn image_with_healthcheck(test: &[&str]) -> ImageConfigFile {
+        let healthcheck =
+            ImageHealthcheck { test: Some(strs(test)), interval: 7_000_000, retries: 4, ..Default::default() };
+        cfg(ContainerConfig { cmd: Some(strs(&["sh"])), healthcheck: Some(healthcheck), ..Default::default() })
+    }
+
+    #[test]
+    fn healthcheck_is_merged_into_the_stored_request() {
+        let image_cfg = image_with_healthcheck(&["CMD", "true"]);
+        let stored = |r: &ContainerCreate, image_cfg: &ImageConfigFile| {
+            merge(ID, "n", r, &image(), image_cfg, NetworkSetting::None, LOG).unwrap().request.healthcheck
+        };
+        let from_image =
+            HealthConfig { test: strs(&["CMD", "true"]), interval: 7_000_000, retries: 4, ..Default::default() };
+        assert_eq!(stored(&req(), &image_cfg), Some(from_image.clone()));
+
+        let asked = HealthConfig { test: strs(&["CMD-SHELL", "false"]), timeout: 2_000_000, ..Default::default() };
+        let r = ContainerCreate { healthcheck: Some(asked.clone()), ..req() };
+        assert_eq!(merged(&r, NetworkSetting::None).unwrap().request.healthcheck, Some(asked.clone()));
+        let both = HealthConfig { interval: 7_000_000, retries: 4, ..asked };
+        assert_eq!(stored(&r, &image_cfg), Some(both));
+
+        let r = ContainerCreate { healthcheck: Some(HealthConfig { retries: 9, ..Default::default() }), ..req() };
+        assert_eq!(stored(&r, &image_cfg), Some(HealthConfig { retries: 9, ..from_image }));
+        assert_eq!(merged(&req(), NetworkSetting::None).unwrap().request.healthcheck, None);
+    }
+
+    #[test]
+    fn only_the_requested_healthcheck_is_validated() {
+        let bad = HealthConfig { test: strs(&["CMD"]), ..Default::default() };
+        let r = ContainerCreate { healthcheck: Some(bad), ..req() };
+        let e = merged(&r, NetworkSetting::None).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Invalid, "healthcheck CMD needs a command"));
+
+        let image_cfg = image_with_healthcheck(&["BOGUS"]);
+        let c = merge(ID, "n", &req(), &image(), &image_cfg, NetworkSetting::None, LOG).unwrap();
+        assert_eq!(c.request.healthcheck.map(|h| h.test), Some(strs(&["BOGUS"])));
     }
 
     #[test]

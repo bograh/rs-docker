@@ -353,6 +353,7 @@ impl CreateFlags {
             log: self.log_options()?,
             security_opt: self.security_opt.clone(),
             restart_policy: self.restart_policy()?,
+            healthcheck: None,
         })
     }
 }

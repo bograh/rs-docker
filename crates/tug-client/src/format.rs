@@ -301,6 +301,7 @@ mod tests {
             ip_address: None,
             restart_count: 0,
             manually_stopped: false,
+            health: None,
         };
         assert_eq!(status_text(&base, now), "Created");
         let running =

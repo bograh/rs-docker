@@ -250,6 +250,7 @@ fn start_blocking(d: &Daemon, c: &Container) -> Result<(), ApiError> {
                     ip_address: ip.map(|ip| ip.to_string()),
                     restart_count: s.state.restart_count,
                     manually_stopped: s.state.manually_stopped,
+                    health: None,
                 };
                 s.shim_pid = Some(shim_pid);
                 s.log_offset = log_offset;

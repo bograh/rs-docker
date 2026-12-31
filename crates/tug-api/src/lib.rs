@@ -1,5 +1,6 @@
 //! Wire types shared by the tug daemon, CLI and future UIs.
 pub mod container;
+pub mod duration;
 pub mod error;
 pub mod image;
 pub mod size;
