@@ -62,7 +62,7 @@ struct Flags {
     #[arg(long, env = "TUGD_LOG_MAX_FILES", default_value_t = 5)]
     log_max_files: u32,
     /// Run an init as PID 1 in containers that don't say otherwise.
-    #[arg(long, env = "TUGD_INIT")]
+    #[arg(long, env = "TUGD_INIT", value_parser = clap::builder::FalseyValueParser::new())]
     init: bool,
 }
 
@@ -278,5 +278,11 @@ mod tests {
             let e = config(&bad).unwrap_err();
             assert!(e.contains(bad[0]), "{e}");
         }
+    }
+
+    #[test]
+    fn flags_parse_init() {
+        assert!(!config(&[]).unwrap().init_default);
+        assert!(config(&["--init"]).unwrap().init_default);
     }
 }

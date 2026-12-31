@@ -160,9 +160,10 @@ pub async fn probe<R: Runner, C: Clock>(runner: &R, clock: &C, s: &Settings) -> 
 
 /// The monitor of one run: wait, probe, record, until the run is over. The first check comes
 /// one delay after the start; the next delay starts once a probe has ended. `ended` cuts a
-/// wait short, never a probe (the shim ends the exec stream when the container exits).
+/// wait short; a probe runs to its end (the shim ends the exec stream when the container exits).
 ///
-/// A failure is recorded only if the run outlives it: it waits `EXIT_GRACE` for `ended`, then
+/// A failure is recorded only if the run outlives it: it waits `EXIT_GRACE` (at most one
+/// interval, so short intervals are not slowed further) for `ended`, then
 /// asks the target whether the container is still live. A check killed by the container's
 /// exit, or refused while the shim drains after it, is no failure of the container's health.
 pub async fn monitor<T: Target, R: Runner, C: Clock>(
@@ -188,7 +189,7 @@ pub async fn monitor<T: Target, R: Runner, C: Clock>(
             tokio::select! {
                 biased;
                 () = &mut ended => return,
-                () = tokio::time::sleep(EXIT_GRACE) => {}
+                () = tokio::time::sleep(EXIT_GRACE.min(s.interval)) => {}
             }
             if !target.live().await {
                 return;
