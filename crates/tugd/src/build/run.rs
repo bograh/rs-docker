@@ -9,10 +9,10 @@
 //!
 //! [`run`] must be driven to completion: it never returns while blocking work it started is
 //! still running. It is cancelled by closing `out`, which kills the container.
-use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{mpsc, watch};
 use tug_api::ApiError;
@@ -243,7 +243,8 @@ async fn follow(run_dir: &Path, out: &mpsc::Sender<BuildEvent>) -> Result<i32, R
     // blocking thread.
     let watch = watch_shim(run_dir);
     tokio::pin!(watch);
-    let exited = Cell::new(false);
+    // Atomic rather than a `Cell`, so the future stays `Send` (the build runs in a spawned task).
+    let exited = AtomicBool::new(false);
     let mut outcome = None;
     let mut text = OutputText::default();
     let mut kill = error.is_some();
@@ -269,13 +270,13 @@ async fn follow(run_dir: &Path, out: &mpsc::Sender<BuildEvent>) -> Result<i32, R
         tokio::select! {
             o = &mut watch, if outcome.is_none() => {
                 outcome = Some(o);
-                exited.set(true);
+                exited.store(true, Ordering::Relaxed);
                 exit_tx.send_replace(1);
             }
             () = out.closed(), if !kill => kill = true,
             r = async {
                 match follower.as_mut() {
-                    Some(f) => f.next_chunk(&mut exit_rx, || exited.get()).await,
+                    Some(f) => f.next_chunk(&mut exit_rx, || exited.load(Ordering::Relaxed)).await,
                     None => std::future::pending().await,
                 }
             }, if follower.is_some() && !killed => {
