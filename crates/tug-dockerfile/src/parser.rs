@@ -150,6 +150,12 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
         let ins = Instruction { line, text, kind };
         if let Kind::From { name, .. } = &ins.kind {
             let name = name.clone();
+            if let Some(n) = &name
+                && file.stages.iter().any(|s| s.name.as_deref() == Some(n))
+            {
+                // BuildKit's text; names are already lowercased.
+                return Err(ParseError { line, message: format!("duplicate stage name {n:?}") });
+            }
             file.stages.push(Stage { from: ins, name, instructions: Vec::new() });
         } else if let Some(stage) = file.stages.last_mut() {
             stage.instructions.push(ins);

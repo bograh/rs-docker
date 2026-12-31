@@ -362,3 +362,11 @@ fn heredocs_are_refused() {
     }
     assert_eq!(one(r#"RUN ["<<EOF"]"#), Kind::Run(exec(&["<<EOF"])));
 }
+
+#[test]
+fn a_stage_name_can_only_be_used_once() {
+    let e = parse("FROM a AS build\nFROM b AS Build\n").unwrap_err();
+    assert_eq!(e.line, 2);
+    assert_eq!(e.message, "duplicate stage name \"build\"");
+    assert_eq!(ok("FROM a AS one\nFROM b AS two\nFROM c\nFROM d\n").stages.len(), 4);
+}
