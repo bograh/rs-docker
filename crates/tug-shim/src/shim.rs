@@ -846,6 +846,7 @@ mod tests {
             log: Default::default(),
             seccomp: Default::default(),
             init: false,
+            device_filter: false,
         };
         let listener = os::bind_private(&spec.socket_path()).unwrap();
         let log = LogFile::open(&spec.log_path(), spec.log).unwrap();

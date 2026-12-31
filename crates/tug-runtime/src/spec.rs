@@ -47,6 +47,10 @@ pub struct RuntimeSpec {
     /// (`--init`). Absent in older specs: no init, `process` is PID 1.
     #[serde(default)]
     pub init: bool,
+    /// Attach the device cgroup filter (Docker's default device rules) to `cgroup` before the
+    /// container starts, and keep CAP_MKNOD. Absent in older specs: no filter and no CAP_MKNOD.
+    #[serde(default)]
+    pub device_filter: bool,
 }
 
 /// Which system calls container processes may make.
@@ -318,6 +322,7 @@ mod tests {
             log: LogLimits { max_size: 1 << 20, max_files: 3 },
             seccomp: SeccompMode::Unconfined,
             init: true,
+            device_filter: true,
         }
     }
 
@@ -357,6 +362,7 @@ mod tests {
         assert_eq!(s.log, LogLimits { max_size: 0, max_files: 0 }, "no limit");
         assert_eq!(s.seccomp, SeccompMode::Default, "an old spec gets the default profile");
         assert!(!s.init, "an old spec runs without an init");
+        assert!(!s.device_filter, "an old spec runs without the device filter or CAP_MKNOD");
         s.validate().unwrap();
     }
 

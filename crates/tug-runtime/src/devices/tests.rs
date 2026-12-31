@@ -308,6 +308,12 @@ fn load_without_privilege_fails_cleanly() {
     let e = load(&default_program().unwrap()).unwrap_err();
     let s = e.to_string();
     assert!(s.contains("verifier") || s.contains("not permitted"), "{s}");
+    assert_eq!(errno(&e), Some(libc::EPERM), "the raw errno is kept: {e:?}");
+}
+
+/// The raw errno of an error from this module, looking through the added context.
+fn errno(e: &io::Error) -> Option<i32> {
+    e.raw_os_error().or_else(|| e.get_ref()?.downcast_ref::<Context>().and_then(|c| errno(&c.source)))
 }
 
 #[test]
@@ -316,6 +322,7 @@ fn probe_cleans_up_its_scratch_dir() {
     // Unprivileged, the load fails; as root, the attach fails with EBADF (not a cgroup).
     let e = probe(dir.path()).unwrap_err();
     assert!(!e.to_string().is_empty());
+    assert!(errno(&e).is_some(), "the raw errno is kept: {e:?}");
     let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }

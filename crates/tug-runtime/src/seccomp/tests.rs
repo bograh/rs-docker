@@ -614,7 +614,8 @@ fn nr(name: &str) -> u32 {
 fn default_profile_contents() {
     let env = Env::native().unwrap();
     assert!(env.caps.iter().any(|c| c == "CAP_SYS_CHROOT"));
-    assert!(!env.caps.iter().any(|c| c == "CAP_SYS_ADMIN" || c == "CAP_MKNOD"));
+    assert!(env.caps.iter().any(|c| c == "CAP_MKNOD"), "CAP_MKNOD is back with the device filter");
+    assert!(!env.caps.iter().any(|c| c == "CAP_SYS_ADMIN"));
     let caps: Vec<&str> = env.caps.iter().map(String::as_str).collect();
     let rules = docker_rules(&caps, (6, 1));
     let allow = vec![Rule { args: vec![], action: Action::Allow }];

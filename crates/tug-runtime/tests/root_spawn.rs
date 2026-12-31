@@ -69,10 +69,10 @@ fn isolates_pid_uts_mounts_caps_and_network() {
     assert!(proc_sys.split(' ').nth(5).unwrap().starts_with("ro"), "{proc_sys}");
 
     let status = parts[2];
-    // Docker's default set minus CAP_MKNOD (bit 27): there is no device cgroup filter yet.
-    assert!(status.contains("CapEff:\t00000000a00425fb"), "{status}");
-    assert!(status.contains("CapPrm:\t00000000a00425fb"), "{status}");
-    assert!(status.contains("CapBnd:\t00000000a00425fb"), "{status}");
+    // Docker's default set, CAP_MKNOD (bit 27) included: the device cgroup filter is on.
+    assert!(status.contains("CapEff:\t00000000a80425fb"), "{status}");
+    assert!(status.contains("CapPrm:\t00000000a80425fb"), "{status}");
+    assert!(status.contains("CapBnd:\t00000000a80425fb"), "{status}");
     assert!(status.contains("CapInh:\t0000000000000000"), "{status}");
     assert!(status.contains("CapAmb:\t0000000000000000"), "{status}");
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
@@ -222,14 +222,15 @@ fn spawn_is_placed_in_its_cgroup() {
 }
 
 #[test]
-fn cannot_create_device_nodes() {
-    // No CAP_MKNOD; the rootfs is nodev as well.
-    let c = Ctr::new(&[
+fn without_the_device_filter_there_is_no_mknod() {
+    // Without the filter there is no CAP_MKNOD; the rootfs is nodev as well.
+    let mut c = Ctr::new(&[
         "sh",
         "-c",
         "mknod /tmp/blk b 7 0 2>/dev/null && echo made || echo denied; \
          while read k v; do [ \"$k\" = CapBnd: ] && echo $v; done < /proc/self/status; true",
     ]);
+    c.spec.device_filter = false;
     let o = run(&c.spec);
     let lines: Vec<&str> = o.stdout().lines().collect();
     assert_eq!(lines[0], "denied", "{}", o.stdout());

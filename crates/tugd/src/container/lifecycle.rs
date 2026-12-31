@@ -396,6 +396,7 @@ fn prepare(d: &Daemon, c: &Container, undo: &mut Undo) -> Result<(RuntimeSpec, O
         log: c.config.log_limits(),
         seccomp: d.config.seccomp_mode(&c.config.request.security_opt)?,
         init: d.config.init_for(c.config.request.init),
+        device_filter: d.config.device_filter_supported,
     };
     spec.validate().map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok((spec, net.ip))

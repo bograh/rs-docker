@@ -357,7 +357,8 @@ pub fn load(prog: &[Insn]) -> io::Result<OwnedFd> {
     if let Ok(fd) = prog_load(prog, Some(log.as_mut_slice())) {
         return Ok(fd);
     }
-    Err(io::Error::new(first.kind(), format!("{first}; verifier: {}", log_tail(&log, 5))))
+    let msg = format!("{first}; verifier: {}", log_tail(&log, 5));
+    Err(Context::wrap(first, msg))
 }
 
 /// Attach `prog` to the cgroup `cgroup` as its device filter, with flags 0: it replaces a
@@ -373,8 +374,9 @@ pub fn attach(cgroup: BorrowedFd<'_>, prog: BorrowedFd<'_>) -> io::Result<()> {
     bpf(BPF_PROG_ATTACH, &attr).map(drop)
 }
 
-/// Detach the device filter from `cgroup` (allowed without a program fd for a non-multi
-/// attachment). Only the root tests use it, for a "filter off" contrast.
+/// Detach the device filter from `cgroup`. `attach_bpf_fd` is passed as 0: a non-multi
+/// attachment (flags 0, as `attach` makes) is detached without naming the program. Only the
+/// root tests use it, for a "filter off" contrast.
 pub fn detach(cgroup: BorrowedFd<'_>) -> io::Result<()> {
     let attr = AttachAttr {
         target_fd: cgroup.as_raw_fd() as u32,
@@ -393,8 +395,35 @@ pub fn attach_default(cgroup: BorrowedFd<'_>) -> io::Result<()> {
     attach(cgroup, prog.as_fd())
 }
 
+/// An io::Error with a message, that keeps the original (and its raw errno) as its `source`.
+#[derive(Debug)]
+struct Context {
+    msg: String,
+    source: io::Error,
+}
+
+impl Context {
+    /// `source`'s kind, with `msg` (which should already include `source`'s text) as the text.
+    fn wrap(source: io::Error, msg: String) -> io::Error {
+        io::Error::new(source.kind(), Context { msg, source })
+    }
+}
+
+impl std::fmt::Display for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Context {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 fn with_context(e: io::Error, context: impl std::fmt::Display) -> io::Error {
-    io::Error::new(e.kind(), format!("{context}: {e}"))
+    let msg = format!("{context}: {e}");
+    Context::wrap(e, msg)
 }
 
 /// Check that the default filter can be loaded and attached below `parent` (a cgroup v2

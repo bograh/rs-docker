@@ -15,7 +15,7 @@ use tug_api::container::LogConfig;
 use tug_api::size::parse_log_size;
 use tug_image::{ImageError, RegistryClient, Store};
 use tug_net::{NetConfig, Subnet};
-use tug_runtime::seccomp;
+use tug_runtime::{devices, seccomp};
 use tugd::container::{ContainerStore, lifecycle};
 use tugd::daemon::{Config, Daemon};
 use tugd::network::BridgeNetwork;
@@ -93,6 +93,8 @@ impl Flags {
             log_defaults,
             // `run` probes the kernel; until then, ask for the filter rather than drop it.
             seccomp_supported: true,
+            // Until `run` probes, assume no device filter (and so no CAP_MKNOD): the safe side.
+            device_filter_supported: false,
             init_default: self.init,
         })
     }
@@ -130,6 +132,13 @@ fn run(flags: Flags) -> Result<(), String> {
     if !config.seccomp_supported {
         tracing::warn!("seccomp filters are not supported here; containers run unconfined");
     }
+    config.device_filter_supported = match devices::probe(&config.cgroup_parent) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("device cgroup filters are not supported here ({e}); containers run without CAP_MKNOD");
+            false
+        }
+    };
 
     sys::private_dir(&config.root).map_err(|e| format!("{}: {e}", config.root.display()))?;
     // Mount-table comparisons (overlay::is_mounted) need the real path, not a symlink.

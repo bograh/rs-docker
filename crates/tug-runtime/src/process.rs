@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::devices;
 use crate::error::{IoContext, Result, RuntimeError, SetupError};
 use crate::setup;
 use crate::spec::{ExecSpec, NetworkMode, RuntimeSpec, SeccompMode};
@@ -130,6 +131,11 @@ pub(crate) fn open_dir(path: &Path) -> Result<File> {
 /// the command's code (128 + signal if it was killed). The returned `Process` is then the
 /// init, so a command killed by a signal is reported as an exit code with `signal: None`.
 ///
+/// With `spec.device_filter`, the device cgroup filter (`devices::attach_default`, Docker's
+/// default device rules) is attached to `spec.cgroup` before `clone3`, so it is in force from
+/// the child's first instruction, and the container keeps `CAP_MKNOD`. A failed attach fails
+/// the start: the filter is what makes `CAP_MKNOD` safe, so there is no fallback without it.
+///
 /// The caller must be single-threaded (tug-shim is); the cgroup and rootfs must be prepared.
 pub fn spawn(spec: &RuntimeSpec, seccomp: Option<&[libc::sock_filter]>) -> Result<Process> {
     spec.validate()?;
@@ -138,6 +144,9 @@ pub fn spawn(spec: &RuntimeSpec, seccomp: Option<&[libc::sock_filter]>) -> Resul
         return Err(RuntimeError::NotSingleThreaded);
     }
     let cgroup = open_dir(&spec.cgroup)?;
+    if spec.device_filter {
+        devices::attach_default(cgroup.as_fd()).ctx(format!("attach device filter to {}", spec.cgroup.display()))?;
+    }
     let netns = match &spec.network {
         NetworkMode::Netns(p) => Some(File::open(p).ctx(format!("open netns {}", p.display()))?),
         _ => None,
@@ -185,6 +194,10 @@ pub fn spawn(spec: &RuntimeSpec, seccomp: Option<&[libc::sock_filter]>) -> Resul
 /// its cgroup; the child then joins the mount, UTS, IPC, cgroup and network namespaces,
 /// resolves the user from the container's files, drops privileges and execs, under the
 /// `seccomp` filter as for `spawn`.
+///
+/// Nothing is attached here: born in the container's cgroup, the exec is covered by the device
+/// filter `spawn` attached there (with `spec.device_filter`), which stays for the cgroup's
+/// lifetime, and it gets `CAP_MKNOD` from the same flag.
 ///
 /// The child is non-dumpable until `execve` and closes every descriptor inherited from the
 /// caller except the container's pidfd (until it has joined the namespaces) and the sync

@@ -155,7 +155,7 @@ fn init_container(
     let user = resolve_container_user(&spec.process.user)?;
     let env = environ::finalize_env(&spec.process.env, &spec.hostname, &user.home, spec.process.tty);
     step("create working directory", fs::create_dir_all(&spec.process.cwd))?;
-    drop_privileges(&user)?;
+    drop_privileges(&user, spec.device_filter)?;
     keep_after_parent()?;
     let init = spec.init.then_some(init::Options { tty: spec.process.tty });
     exec_process(&spec.process.args, &env, &spec.process.cwd, filter, init)
@@ -216,7 +216,7 @@ fn init_exec(
     let env = environ::merge_env(&spec.process.env, &exec.env);
     let env = environ::finalize_env(&env, &spec.hostname, &user.home, exec.tty);
     let cwd = exec.cwd.as_deref().unwrap_or(&spec.process.cwd);
-    drop_privileges(&user)?;
+    drop_privileges(&user, spec.device_filter)?;
     keep_after_parent()?;
     // Exec processes are children of the shim; the container's init (if any) reaps
     // whatever they orphan.
@@ -475,12 +475,12 @@ fn read_optional(path: impl AsRef<Path>) -> Result<Option<String>, SetupError> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Drop privileges in the order `caps` requires: bounding set → `caps::DEFAULT_CAPS`;
-/// permitted and effective → the same (still including CAP_SETUID/CAP_SETGID),
-/// inheritable → none; no ambient caps; switch IDs; for non-root users explicitly clear
-/// every capability; no_new_privs.
-pub(crate) fn drop_privileges(user: &ExecUser) -> Result<(), SetupError> {
-    let keep = caps::default_mask();
+/// Drop privileges in the order `caps` requires: bounding set → `caps::default_mask`
+/// (with `CAP_MKNOD` only when `device_filter` is set); permitted and effective → the same
+/// (still including CAP_SETUID/CAP_SETGID); inheritable → none; no ambient caps; switch
+/// IDs; for non-root users explicitly clear every capability; no_new_privs.
+pub(crate) fn drop_privileges(user: &ExecUser, device_filter: bool) -> Result<(), SetupError> {
+    let keep = caps::default_mask(device_filter);
     step("drop bounding capabilities", caps::drop_bounding(keep, caps::last_cap()))?;
     step("set capabilities", caps::set_caps(keep))?;
     step("clear ambient capabilities", caps::clear_ambient())?;

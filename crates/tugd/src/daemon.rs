@@ -37,6 +37,10 @@ pub struct Config {
     /// Whether seccomp filters can be installed here (probed once, in `main`). When they
     /// can't, every container runs unconfined, as with Docker.
     pub seccomp_supported: bool,
+    /// Whether the device cgroup filter can be attached here (probed once, in `main`). When it
+    /// can, every container gets it and keeps `CAP_MKNOD`, as with Docker; when it can't,
+    /// containers run without the filter and without `CAP_MKNOD`.
+    pub device_filter_supported: bool,
     /// Whether containers that don't say run under an init (`--init`).
     pub init_default: bool,
 }
@@ -165,6 +169,7 @@ impl Daemon {
             net: NetConfig::new(root.join("network")),
             log_defaults: LogConfig { max_size: 10 << 20, max_files: 5 },
             seccomp_supported: true,
+            device_filter_supported: true,
             init_default: false,
         };
         let store = Arc::new(Store::open(root).unwrap());

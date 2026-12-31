@@ -224,10 +224,10 @@ fn exec_drops_privileges_and_leaks_no_descriptors() {
         let fds: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("fd=")).collect();
         assert!(fds.starts_with(&["0", "1", "2"]), "{fds:?}");
         assert!(fds.iter().all(|f| ["0", "1", "2", "3"].contains(f)), "leaked fds: {fds:?}");
-        assert!(out.contains("CapBnd: 00000000a00425fb"), "{out}");
+        assert!(out.contains("CapBnd: 00000000a80425fb"), "{out}");
         assert!(out.contains("NoNewPrivs: 1"), "{out}");
     }
-    assert!(root.stdout().contains("CapEff: 00000000a00425fb"), "{root:?}");
+    assert!(root.stdout().contains("CapEff: 00000000a80425fb"), "{root:?}");
     assert!(app.stdout().contains("CapEff: 0000000000000000"), "{app:?}");
 }
 

@@ -198,6 +198,8 @@ pub fn prepare_with_layers(
         log: Default::default(),
         seccomp: Default::default(),
         init: false,
+        // Root tests run as root on cgroup v2, so they exercise the filter by default.
+        device_filter: true,
     })
 }
 

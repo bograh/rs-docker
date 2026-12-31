@@ -21,13 +21,13 @@ pub const CAP_MKNOD: u32 = 27;
 pub const CAP_AUDIT_WRITE: u32 = 29;
 pub const CAP_SETFCAP: u32 = 31;
 
-/// The default capability set for containers: Docker's defaults minus `CAP_MKNOD`.
+/// The default capability set for containers: Docker's 14 defaults.
 ///
-/// This deliberately differs from Docker: Docker keeps `CAP_MKNOD` because a device cgroup
-/// (BPF program on cgroup v2) stops nodes from being *opened*. tug has no device filter
-/// yet, so with `CAP_MKNOD` container root could create and open e.g. a host block device.
-/// Restore it only once a device-cgroup filter exists.
-pub const DEFAULT_CAPS: [u32; 13] = [
+/// `CAP_MKNOD` is granted only together with the device cgroup filter (`crate::devices`,
+/// `RuntimeSpec::device_filter`), which stops nodes from being *opened* unless Docker's
+/// default device rules allow it. Without the filter, container root with `CAP_MKNOD` could
+/// create and open e.g. a host block device on the `/dev` tmpfs, so [`default_mask`] drops it.
+pub const DEFAULT_CAPS: [u32; 14] = [
     CAP_CHOWN,
     CAP_DAC_OVERRIDE,
     CAP_FOWNER,
@@ -36,6 +36,7 @@ pub const DEFAULT_CAPS: [u32; 13] = [
     CAP_SETGID,
     CAP_SETUID,
     CAP_SETPCAP,
+    CAP_MKNOD,
     CAP_NET_BIND_SERVICE,
     CAP_NET_RAW,
     CAP_SYS_CHROOT,
@@ -60,9 +61,11 @@ struct CapData {
     inheritable: u32,
 }
 
-/// `DEFAULT_CAPS` as a bit mask: `0xa00425fb` (Docker's `0xa80425fb` without `CAP_MKNOD`).
-pub fn default_mask() -> u64 {
-    DEFAULT_CAPS.iter().fold(0, |m, c| m | (1u64 << c))
+/// `DEFAULT_CAPS` as a bit mask: Docker's `0xa80425fb` when the container's cgroup has the
+/// device filter, otherwise without `CAP_MKNOD` (`0xa00425fb`).
+pub fn default_mask(device_filter: bool) -> u64 {
+    let all = DEFAULT_CAPS.iter().fold(0, |m, c| m | (1u64 << c));
+    if device_filter { all } else { all & !(1u64 << CAP_MKNOD) }
 }
 
 /// The highest capability number this kernel knows.
@@ -144,9 +147,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_mask_is_docker_minus_mknod() {
-        assert_eq!(default_mask(), 0xa804_25fb & !(1 << CAP_MKNOD));
-        assert_eq!(default_mask(), 0xa004_25fb);
+    fn default_mask_is_dockers_with_the_device_filter() {
+        assert_eq!(default_mask(true), 0xa804_25fb);
+        assert_eq!(default_mask(false), 0xa004_25fb);
+        assert_eq!(DEFAULT_CAPS.len(), 14);
     }
 
     #[test]

@@ -214,6 +214,10 @@ pub struct Env {
 
 impl Env {
     /// The native arch, `caps::DEFAULT_CAPS` and the running kernel.
+    ///
+    /// `DEFAULT_CAPS` includes `CAP_MKNOD`, which containers get only with the device filter.
+    /// No entry of `docker-default.json` names `CAP_MKNOD` in `includes` or `excludes`, so the
+    /// compiled program is the same with or without it.
     pub fn native() -> Result<Env> {
         let arch = Arch::native().ok_or(SeccompError::UnsupportedArch)?;
         let kernel = kernel_version().ok_or(SeccompError::UnknownKernel)?;
