@@ -989,7 +989,12 @@ fn boot_start(d: &AppState, c: &Arc<Container>) {
 // ---------------------------------------------------------------------------------------
 // helpers
 
-/// A signal number, `SIGTERM` or `TERM` (case-insensitive) for the standard set.
+/// Linux's real-time signal range, as Docker's `signal.SignalMap` numbers it.
+const SIGRTMIN: i32 = 34;
+const SIGRTMAX: i32 = 64;
+
+/// A signal number, or a name with or without `SIG` (case-insensitive) from Docker's Linux `SignalMap`:
+/// the standard set, `RTMIN`, `RTMIN+1`…`RTMIN+15`, `RTMAX-14`…`RTMAX-1` and `RTMAX`.
 pub fn parse_signal(s: &str) -> Result<i32, ApiError> {
     let s = s.trim();
     let bad = || ApiError::invalid(format!("invalid signal {s:?}"));
@@ -1002,18 +1007,52 @@ pub fn parse_signal(s: &str) -> Result<i32, ApiError> {
     let upper = s.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
     Ok(match name {
+        "ABRT" | "IOT" => libc::SIGABRT,
+        "ALRM" => libc::SIGALRM,
+        "BUS" => libc::SIGBUS,
+        "CHLD" | "CLD" => libc::SIGCHLD,
+        "CONT" => libc::SIGCONT,
+        "FPE" => libc::SIGFPE,
         "HUP" => libc::SIGHUP,
+        "ILL" => libc::SIGILL,
         "INT" => libc::SIGINT,
-        "QUIT" => libc::SIGQUIT,
+        "IO" | "POLL" => libc::SIGIO,
         "KILL" => libc::SIGKILL,
+        "PIPE" => libc::SIGPIPE,
+        "PROF" => libc::SIGPROF,
+        "PWR" => libc::SIGPWR,
+        "QUIT" => libc::SIGQUIT,
+        "SEGV" => libc::SIGSEGV,
+        "STKFLT" => libc::SIGSTKFLT,
+        "STOP" => libc::SIGSTOP,
+        "SYS" => libc::SIGSYS,
+        "TERM" => libc::SIGTERM,
+        "TRAP" => libc::SIGTRAP,
+        "TSTP" => libc::SIGTSTP,
+        "TTIN" => libc::SIGTTIN,
+        "TTOU" => libc::SIGTTOU,
+        "URG" => libc::SIGURG,
         "USR1" => libc::SIGUSR1,
         "USR2" => libc::SIGUSR2,
-        "TERM" => libc::SIGTERM,
-        "STOP" => libc::SIGSTOP,
-        "CONT" => libc::SIGCONT,
+        "VTALRM" => libc::SIGVTALRM,
         "WINCH" => libc::SIGWINCH,
-        _ => return Err(bad()),
+        "XCPU" => libc::SIGXCPU,
+        "XFSZ" => libc::SIGXFSZ,
+        "RTMIN" => SIGRTMIN,
+        "RTMAX" => SIGRTMAX,
+        _ => return realtime_offset(name).ok_or_else(bad),
     })
+}
+
+/// `RTMIN+n` (1–15) or `RTMAX-n` (1–14), spelled exactly as Docker's map keys.
+fn realtime_offset(name: &str) -> Option<i32> {
+    let (base, max, sign, n) = if let Some(n) = name.strip_prefix("RTMIN+") {
+        (SIGRTMIN, 15, 1, n)
+    } else {
+        (SIGRTMAX, 14, -1, name.strip_prefix("RTMAX-")?)
+    };
+    let off: i32 = n.parse().ok()?;
+    ((1..=max).contains(&off) && n == off.to_string()).then_some(base + sign * off)
 }
 
 /// The container's `/etc/hosts` (non-host networking). `extra` names the container's own
@@ -1106,7 +1145,33 @@ mod tests {
         assert_eq!(parse_signal("KILL").unwrap(), libc::SIGKILL);
         assert_eq!(parse_signal("winch").unwrap(), libc::SIGWINCH);
         assert_eq!(parse_signal("usr2").unwrap(), libc::SIGUSR2);
-        for bad in ["", "0", "65", "-1", "SIG", "FOO", "SIGFOO", "9x", "99999999999"] {
+        assert_eq!(parse_signal("SIGABRT").unwrap(), libc::SIGABRT);
+        assert_eq!(parse_signal("iot").unwrap(), libc::SIGABRT);
+        assert_eq!(parse_signal("SIGALRM").unwrap(), libc::SIGALRM);
+        assert_eq!(parse_signal("SIGPIPE").unwrap(), libc::SIGPIPE);
+        assert_eq!(parse_signal("cld").unwrap(), libc::SIGCHLD);
+        assert_eq!(parse_signal("SIGRTMIN").unwrap(), 34);
+        assert_eq!(parse_signal("SIGRTMIN+3").unwrap(), 37);
+        assert_eq!(parse_signal("rtmin+15").unwrap(), 49);
+        assert_eq!(parse_signal("SIGRTMAX-14").unwrap(), 50);
+        assert_eq!(parse_signal("RTMAX").unwrap(), 64);
+        for bad in [
+            "",
+            "0",
+            "65",
+            "-1",
+            "SIG",
+            "FOO",
+            "SIGFOO",
+            "9x",
+            "99999999999",
+            "RTMIN+0",
+            "RTMIN+16",
+            "RTMIN+03",
+            "RTMAX-15",
+            "RTMAX-0",
+            "RTMAX+1",
+        ] {
             assert_eq!(parse_signal(bad).unwrap_err().code, ErrorCode::Invalid, "{bad}");
         }
     }

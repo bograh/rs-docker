@@ -117,7 +117,7 @@ fn shell_changes_the_shell_form() {
     let mut a = args(&[]);
     let mut s = base();
     let by = apply(&mut s, &mut a, r#"SHELL ["/bin/bash", "-eo", "pipefail", "-c"]"#).unwrap();
-    assert_eq!(by, r#"/bin/sh -c #(nop)  SHELL ["/bin/bash" "-eo" "pipefail" "-c"]"#);
+    assert_eq!(by, "/bin/sh -c #(nop)  SHELL [/bin/bash -eo pipefail -c]");
     let by = apply(&mut s, &mut a, "CMD echo hi").unwrap();
     assert_eq!(s.config.config.cmd, Some(strings(&["/bin/bash", "-eo", "pipefail", "-c", "echo hi"])));
     assert_eq!(by, r#"/bin/bash -eo pipefail -c #(nop)  CMD ["/bin/bash" "-eo" "pipefail" "-c" "echo hi"]"#);
@@ -128,13 +128,31 @@ fn shell_changes_the_shell_form() {
 fn expose_ranges_and_protocols() {
     let mut a = args(&[]);
     let mut s = base();
-    run(&mut s, &mut a, &["ARG P=443", "EXPOSE 80 53/UDP 8000-8002/tcp $P"]);
+    apply(&mut s, &mut a, "ARG P=443").unwrap();
+    let by = apply(&mut s, &mut a, "EXPOSE 80 53/UDP 8000-8002/tcp $P").unwrap();
+    // BuildKit's history lists the parsed ports.
+    assert_eq!(by, "/bin/sh -c #(nop)  EXPOSE 80/tcp 53/udp 8000/tcp 8001/tcp 8002/tcp 443/tcp");
     let ports: Vec<&String> = s.config.config.exposed_ports.as_ref().unwrap().keys().collect();
     assert_eq!(ports, ["443/tcp", "53/udp", "80/tcp", "8000/tcp", "8001/tcp", "8002/tcp"]);
-    assert_eq!(apply(&mut s, &mut a, "EXPOSE x").unwrap_err(), "Invalid containerPort: x");
-    assert_eq!(apply(&mut s, &mut a, "EXPOSE 70000").unwrap_err(), "Invalid containerPort: 70000");
-    assert_eq!(apply(&mut s, &mut a, "EXPOSE 9-8").unwrap_err(), "Invalid range format for --expose: 9-8");
-    assert_eq!(apply(&mut s, &mut a, "EXPOSE 80/icmp").unwrap_err(), "Invalid proto: icmp");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE x").unwrap_err(), "invalid containerPort: x");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE 70000").unwrap_err(), "invalid containerPort: 70000");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE 9-8").unwrap_err(), "invalid containerPort: 9-8");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE 80/icmp").unwrap_err(), "invalid port: \"80/icmp\": invalid proto: icmp");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE /tcp").unwrap_err(), "invalid port: \"/tcp\": no port specified");
+
+    // Host-port forms, as `nat.ParsePortSpecs`: only the container port is exposed.
+    let mut s = base();
+    let by = apply(&mut s, &mut a, "EXPOSE 8080:80 127.0.0.1:81:81/udp [::1]:9000-9001:90-91").unwrap();
+    assert_eq!(by, "/bin/sh -c #(nop)  EXPOSE 80/tcp 81/udp 90/tcp 91/tcp");
+    let ports: Vec<&String> = s.config.config.exposed_ports.as_ref().unwrap().keys().collect();
+    assert_eq!(ports, ["80/tcp", "81/udp", "90/tcp", "91/tcp"]);
+    run(&mut s, &mut a, &["EXPOSE 8000-8009:80"]);
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE x:80").unwrap_err(), "invalid hostPort: x");
+    assert_eq!(apply(&mut s, &mut a, "EXPOSE nope:1:80").unwrap_err(), "invalid IP address: nope");
+    assert_eq!(
+        apply(&mut s, &mut a, "EXPOSE 1-3:80-81").unwrap_err(),
+        "invalid ranges specified for container and host Ports: 80-81 and 1-3"
+    );
 }
 
 #[test]
@@ -159,11 +177,21 @@ fn healthcheck_maps_cmd_and_durations() {
     assert_eq!(h.test, Some(strings(&["CMD", "/bin/check", "-q"])));
     assert_eq!((h.interval, h.start_period), (0, 1_000_000));
 
+    // Empty flags are unset, as in BuildKit.
+    run(&mut s, &mut a, &["HEALTHCHECK --interval= --retries= CMD x"]);
+    let h = s.config.config.healthcheck.clone().unwrap();
+    assert_eq!((h.interval, h.retries), (0, 0));
+
     run(&mut s, &mut a, &["HEALTHCHECK NONE"]);
     assert_eq!(s.config.config.healthcheck.as_ref().unwrap().test, Some(strings(&["NONE"])));
 
     let err = |line| apply(&mut base(), &mut args(&[]), line).unwrap_err();
-    assert_eq!(err("HEALTHCHECK --interval=10us CMD x"), "Interval \"--interval\" cannot be less than 1ms");
+    assert_eq!(err("HEALTHCHECK --interval=10us CMD x"), "Interval \"interval\" cannot be less than 1ms");
+    assert_eq!(err("HEALTHCHECK --start-period=1ns CMD x"), "Interval \"start-period\" cannot be less than 1ms");
+    assert_eq!(
+        err("HEALTHCHECK --retries=2147483648 CMD x"),
+        "strconv.ParseInt: parsing \"2147483648\": value out of range"
+    );
     assert_eq!(err("HEALTHCHECK --timeout=5 CMD x"), "time: missing unit in duration \"5\"");
     assert_eq!(err("HEALTHCHECK --retries=-1 CMD x"), "--retries cannot be negative (-1)");
     assert_eq!(err("HEALTHCHECK --retries=x CMD x"), "strconv.ParseInt: parsing \"x\": invalid syntax");
@@ -199,7 +227,11 @@ fn onbuild_maintainer_and_the_rest() {
     assert_eq!(c.stop_signal.as_deref(), Some("SIGQUIT"));
 
     assert_eq!(apply(&mut s, &mut a, "VOLUME $NOPE").unwrap_err(), "VOLUME specified can not be an empty string");
-    assert_eq!(apply(&mut s, &mut a, "STOPSIGNAL SIGNOPE").unwrap_err(), "invalid signal \"SIGNOPE\"");
+    assert_eq!(apply(&mut s, &mut a, "STOPSIGNAL SIGNOPE").unwrap_err(), "invalid signal: SIGNOPE");
+    for sig in ["SIGRTMIN+3", "SIGABRT", "SIGALRM", "SIGPIPE", "RTMAX-1"] {
+        apply(&mut s, &mut a, &format!("STOPSIGNAL {sig}")).unwrap();
+        assert_eq!(s.config.config.stop_signal.as_deref(), Some(sig));
+    }
     assert!(apply(&mut s, &mut a, "RUN x").is_err());
 }
 
@@ -297,10 +329,111 @@ fn scratch_is_the_platform_and_nothing_else() {
     let v: serde_json::Value = serde_json::from_slice(&s.bytes).unwrap();
     assert_eq!(
         v,
-        serde_json::json!({"architecture": "arm64", "os": "linux", "variant": "v8", "config": {},
+        serde_json::json!({"architecture": "arm64", "os": "linux", "variant": "v8",
+                           "config": {"Env": [format!("PATH={DEFAULT_PATH}")], "WorkingDir": "/"},
                            "rootfs": {"type": "layers", "diff_ids": []}})
     );
     assert_eq!(s.id, Digest::of(&s.bytes));
-    assert!(s.chain_ids.is_empty() && s.scope.run_env(&args(&[])).is_empty());
+    assert!(s.chain_ids.is_empty() && s.base_on_build.is_empty());
+    assert_eq!(s.scope.run_env(&args(&[])), [format!("PATH={DEFAULT_PATH}")]);
     assert_eq!(s.shell(), strings(&["/bin/sh", "-c"]));
+}
+
+#[test]
+fn scratch_config_bytes_are_pinned() {
+    let mut s = StageState::scratch(&Platform::new("linux", "amd64", None)).unwrap();
+    let mut a = args(&[]);
+    let by = apply(&mut s, &mut a, "ENV A=1").unwrap();
+    s.push_history(CREATED, by, true);
+    s.finish_step(CREATED).unwrap();
+    let expected = concat!(
+        r#"{"architecture":"amd64","os":"linux","created":"2026-12-31T12:00:00Z","#,
+        r#""config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","A=1"],"#,
+        r#""WorkingDir":"/"},"rootfs":{"type":"layers","diff_ids":[]},"#,
+        r#""history":[{"created":"2026-12-31T12:00:00Z","created_by":"/bin/sh -c #(nop)  ENV A=1","empty_layer":true}]}"#,
+    );
+    assert_eq!(String::from_utf8(s.bytes.clone()).unwrap(), expected);
+}
+
+#[test]
+fn a_base_without_path_gets_the_default() {
+    let raw =
+        br#"{"architecture":"amd64","os":"linux","config":{"Env":["A=1"]},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+    let s = StageState::from_image(Digest::of(raw), raw.to_vec(), vec![]).unwrap();
+    assert_eq!(env(&s), strings(&["A=1", &format!("PATH={DEFAULT_PATH}")]));
+    assert_eq!(s.scope.lookup("PATH").as_deref(), Some(DEFAULT_PATH));
+    // The base's bytes and ID are untouched until the first step.
+    assert_eq!(s.bytes, raw.to_vec());
+
+    let raw = br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
+    let s = StageState::from_image(Digest::of(raw), raw.to_vec(), vec![]).unwrap();
+    assert_eq!(env(&s), [format!("PATH={DEFAULT_PATH}")]);
+}
+
+#[test]
+fn inherited_onbuild_triggers_are_cleared_but_kept_aside() {
+    let raw = br#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/bin"],"OnBuild":["RUN make","COPY . /x"]},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+    let mut s = StageState::from_image(Digest::of(raw), raw.to_vec(), vec![]).unwrap();
+    assert_eq!(s.base_on_build, strings(&["RUN make", "COPY . /x"]));
+    assert_eq!(s.config.config.on_build, None);
+    s.finish_step(CREATED).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&s.bytes).unwrap();
+    assert!(v["config"].get("OnBuild").is_none());
+
+    // A stage's own ONBUILD is recorded, and a child stage clears it the same way.
+    let mut a = args(&[]);
+    run(&mut s, &mut a, &["ONBUILD RUN test"]);
+    assert_eq!(s.config.config.on_build, Some(strings(&["RUN test"])));
+    let child = StageState::from_stage(&s);
+    assert_eq!(child.base_on_build, strings(&["RUN test"]));
+    assert_eq!(child.config.config.on_build, None);
+}
+
+#[test]
+fn a_child_stage_inherits_shell_and_its_entrypoint_clears_the_parent_cmd() {
+    let mut a = args(&[]);
+    let mut parent = base();
+    run(&mut parent, &mut a, &[r#"SHELL ["/bin/bash", "-c"]"#, "CMD serve"]);
+    assert!(parent.cmd_set);
+    let mut child = StageState::from_stage(&parent);
+    assert_eq!(child.shell(), strings(&["/bin/bash", "-c"]));
+    let by = apply(&mut child, &mut a, "ENTRYPOINT app").unwrap();
+    assert_eq!(by, r#"/bin/bash -c #(nop)  ENTRYPOINT ["/bin/bash" "-c" "app"]"#);
+    assert_eq!(child.config.config.cmd, None);
+    assert_eq!(child.config.config.entrypoint, Some(strings(&["/bin/bash", "-c", "app"])));
+}
+
+#[test]
+fn arg_defaults_on_one_line_expand_one_after_another() {
+    let mut a = args(&[("A", "given")]);
+    let mut s = base();
+    let by = apply(&mut s, &mut a, "ARG A=1 B=$A C=${B}x").unwrap();
+    assert_eq!(by, "/bin/sh -c #(nop)  ARG A=1 B=given C=givenx");
+    assert_eq!(s.scope.lookup("C").as_deref(), Some("givenx"));
+}
+
+#[test]
+fn an_empty_workdir_keeps_the_current_one() {
+    // BuildKit's NormalizeWorkdir uses the current directory; "cannot normalize nothing" is the classic builder's.
+    let mut a = args(&[]);
+    let mut s = base();
+    run(&mut s, &mut a, &["WORKDIR /srv"]);
+    assert_eq!(apply(&mut s, &mut a, "WORKDIR $NOPE").unwrap(), "/bin/sh -c #(nop)  WORKDIR /srv");
+    assert_eq!(s.config.config.working_dir.as_deref(), Some("/srv"));
+    let mut s = base();
+    run(&mut s, &mut a, &["WORKDIR $NOPE"]);
+    assert_eq!(s.config.config.working_dir.as_deref(), Some("/"));
+}
+
+#[test]
+fn next_chain_matches_chain_ids_from_the_bottom() {
+    let diffs = vec![digest('a'), digest('b'), digest('c')];
+    let mut last: Option<Digest> = None;
+    let mut ours = Vec::new();
+    for d in &diffs {
+        let c = next_chain(last.as_ref(), d);
+        ours.push(c.clone());
+        last = Some(c);
+    }
+    assert_eq!(ours, tug_image::chain_ids(&diffs));
 }

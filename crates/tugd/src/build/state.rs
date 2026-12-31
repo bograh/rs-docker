@@ -12,6 +12,8 @@ use tug_dockerfile::{CmdLine, HealthArgs, Instruction, Kind};
 use tug_image::oci::{ImageConfigFile, ImageHealthcheck, RootFs};
 use tug_image::{Digest, History, Platform};
 
+use tug_runtime::spec::DEFAULT_PATH;
+
 use crate::container::lifecycle::parse_signal;
 
 /// The keys of a base config that describe the base's own build, dropped from a derived one.
@@ -37,6 +39,9 @@ pub struct StageState {
     /// CMD was set in this stage, so ENTRYPOINT keeps it.
     pub cmd_set: bool,
     pub name: Option<String>,
+    /// The base's ONBUILD triggers, which BuildKit clears from a derived config: kept here, out of `config`, so the
+    /// driver can warn about them.
+    pub base_on_build: Vec<String>,
 }
 
 /// What metadata instructions need from the build.
@@ -56,7 +61,8 @@ pub fn next_chain(last: Option<&Digest>, diff_id: &Digest) -> Digest {
 }
 
 impl StageState {
-    /// `FROM scratch`: the host's platform, an empty config and no layers.
+    /// `FROM scratch`: the host's platform, no layers, and BuildKit's empty image config (the default PATH and
+    /// `WorkingDir` `/`).
     pub fn scratch(platform: &Platform) -> Result<Self, serde_json::Error> {
         let mut config = ImageConfigFile {
             architecture: platform.architecture.clone(),
@@ -64,6 +70,8 @@ impl StageState {
             rootfs: RootFs::default(),
             ..ImageConfigFile::default()
         };
+        config.config.env = Some(vec![format!("PATH={DEFAULT_PATH}")]);
+        config.config.working_dir = Some("/".to_string());
         if let Some(variant) = &platform.variant {
             config.extra.insert("variant".to_string(), serde_json::Value::String(variant.clone()));
         }
@@ -71,21 +79,28 @@ impl StageState {
         Ok(StageState {
             id: Digest::of(&bytes),
             bytes,
-            config,
             chain_ids: Vec::new(),
             diff_ids: Vec::new(),
-            scope: StageScope::from_image(&[]),
+            scope: StageScope::from_image(config.config.env.as_deref().unwrap_or_default()),
+            config,
             cmd_set: false,
             name: None,
+            base_on_build: Vec::new(),
         })
     }
 
     /// A stage FROM an image whose config blob is `raw` and whose ID is `id`. `bytes` stay `raw` until the first
-    /// step; the stale keys are dropped from `config` only.
+    /// step. In `config` only, as BuildKit does: the stale keys are dropped, `OnBuild` moves to `base_on_build`,
+    /// and a missing PATH gets the default (in the state env too).
     pub fn from_image(id: Digest, raw: Vec<u8>, chain_ids: Vec<Digest>) -> Result<Self, serde_json::Error> {
         let mut config: ImageConfigFile = serde_json::from_slice(&raw)?;
         for key in STALE_KEYS {
             config.extra.remove(key);
+        }
+        let base_on_build = config.config.on_build.take().unwrap_or_default();
+        let env = config.config.env.get_or_insert_with(Vec::new);
+        if !env.iter().any(|e| e.split_once('=').map_or(e.as_str(), |(k, _)| k) == "PATH") {
+            env.push(format!("PATH={DEFAULT_PATH}"));
         }
         let scope = StageScope::from_image(config.config.env.as_deref().unwrap_or_default());
         Ok(StageState {
@@ -97,12 +112,17 @@ impl StageState {
             scope,
             cmd_set: false,
             name: None,
+            base_on_build,
         })
     }
 
-    /// A stage FROM an earlier stage: its final state, ARG scope included, with this stage's own flags reset.
+    /// A stage FROM an earlier stage: its final state, ARG scope included, with this stage's own flags reset and
+    /// the parent's ONBUILD triggers moved from `config` to `base_on_build`.
     pub fn from_stage(parent: &StageState) -> Self {
-        StageState { scope: StageScope::from_stage(&parent.scope), cmd_set: false, name: None, ..parent.clone() }
+        let mut child =
+            StageState { scope: StageScope::from_stage(&parent.scope), cmd_set: false, name: None, ..parent.clone() };
+        child.base_on_build = child.config.config.on_build.take().unwrap_or_default();
+        child
     }
 
     /// SHELL, or `["/bin/sh", "-c"]`.
@@ -125,12 +145,11 @@ impl StageState {
         }
     }
 
-    /// The history `created_by` of an instruction, in Docker classic's format, computed from the state before it.
+    /// The history `created_by` of a filesystem instruction, in Docker classic's format, computed from the state
+    /// before it. Metadata instructions get theirs from [`StageState::apply_metadata`].
     /// - RUN: its argv joined, after the `|N K=V …` prefix of the declared ARGs; `expanded` is not used.
     /// - COPY and ADD: `expanded` is `"<KEYWORD> <sources> in <dest>"`, which gets a trailing space.
-    /// - Metadata: `expanded` is the instruction with its arguments as applied, such as `"ENV A=b"`.
     pub fn created_by(&self, i: &Instruction, expanded: &str) -> String {
-        let shell = self.shell().join(" ");
         match &i.kind {
             Kind::Run(cmd) => {
                 let line = self.run_args(cmd).join(" ");
@@ -139,8 +158,7 @@ impl StageState {
                     None => line,
                 }
             }
-            Kind::Copy(_) | Kind::Add(_) => format!("{shell} #(nop) {expanded} "),
-            _ => format!("{shell} #(nop)  {expanded}"),
+            _ => format!("{} #(nop) {expanded} ", self.shell().join(" ")),
         }
     }
 
@@ -205,19 +223,15 @@ impl StageState {
                 format!("LABEL {}", join_pairs(&pairs))
             }
             Kind::Arg(decls) => {
-                let decls = decls
-                    .iter()
-                    .map(|(name, default)| {
-                        Ok((name.clone(), default.as_deref().map(|d| self.word(d, esc)).transpose()?))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
+                // One after another, as BuildKit: `ARG A=1 B=$A` gives B=1.
                 let mut shown = Vec::new();
                 for (name, default) in decls {
+                    let default = default.as_deref().map(|d| self.word(d, esc)).transpose()?;
                     shown.push(match &default {
                         Some(d) => format!("{name}={d}"),
                         None => name.clone(),
                     });
-                    self.scope.declare(ctx.args, &name, default);
+                    self.scope.declare(ctx.args, name, default);
                 }
                 format!("ARG {}", shown.join(" "))
             }
@@ -249,7 +263,7 @@ impl StageState {
             }
             Kind::Shell(shell) => {
                 self.config.config.shell = Some(shell.clone());
-                format!("SHELL {}", go_list(shell))
+                format!("SHELL [{}]", shell.join(" "))
             }
             Kind::Expose(raw) => {
                 let mut specs = Vec::new();
@@ -260,11 +274,12 @@ impl StageState {
                 for spec in &specs {
                     ports.extend(expose_ports(spec)?);
                 }
+                let exposed_list = ports.clone();
                 let exposed = self.config.config.exposed_ports.get_or_insert_with(BTreeMap::new);
                 for port in ports {
                     exposed.insert(port, serde_json::json!({}));
                 }
-                format!("EXPOSE {}", specs.join(" "))
+                format!("EXPOSE {}", exposed_list.join(" "))
             }
             Kind::Volume(raw) => {
                 let paths = raw.iter().map(|p| self.word(p, esc)).collect::<Result<Vec<_>, _>>()?;
@@ -279,7 +294,7 @@ impl StageState {
             }
             Kind::StopSignal(raw) => {
                 let signal = self.word(raw, esc)?;
-                parse_signal(&signal).map_err(|e| e.message)?;
+                parse_signal(&signal).map_err(|_| format!("invalid signal: {signal}"))?;
                 self.config.config.stop_signal = Some(signal.clone());
                 format!("STOPSIGNAL {signal}")
             }
@@ -363,27 +378,52 @@ fn workdir(current: &str, requested: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// One EXPOSE word: `80`, `80/udp` or `8000-8002/tcp`, to `port/proto` keys.
+/// One EXPOSE word, `[[ip:]hostPort:]port[-end][/proto]`, to `port/proto` keys, as BuildKit's `parsePort`: the IP
+/// and host port are checked and then dropped.
 fn expose_ports(spec: &str) -> Result<Vec<String>, String> {
-    let (range, proto) = match spec.rsplit_once('/') {
-        Some((range, proto)) => (range, proto.to_ascii_lowercase()),
-        None => (spec, "tcp".to_string()),
+    let parts: Vec<&str> = spec.split(':').collect();
+    let n = parts.len();
+    let (ip, host, container) = match n {
+        1 => (String::new(), "", parts[0]),
+        _ => (parts[..n - 2].join(":"), parts[n - 2], parts[n - 1]),
     };
-    if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
-        return Err(format!("Invalid proto: {proto}"));
+    let (port, proto) = container.split_once('/').unwrap_or((container, ""));
+    if port.is_empty() {
+        return Err(format!("invalid port: {spec:?}: no port specified"));
     }
-    let port = |p: &str| p.parse::<u16>().map_err(|_| format!("Invalid containerPort: {range}"));
-    let (start, end) = match range.split_once('-') {
-        Some((a, b)) => (port(a)?, port(b)?),
-        None => {
-            let p = port(range)?;
-            (p, p)
-        }
+    let proto = match proto.to_ascii_lowercase().as_str() {
+        "" => "tcp".to_string(),
+        p @ ("tcp" | "udp" | "sctp") => p.to_string(),
+        _ => return Err(format!("invalid port: {spec:?}: invalid proto: {proto}")),
     };
-    if start > end {
-        return Err(format!("Invalid range format for --expose: {spec}"));
+    let ip = match ip.strip_prefix('[') {
+        Some(inner) => inner.strip_suffix(']').ok_or_else(|| format!("invalid IP address {ip}"))?.to_string(),
+        None => ip,
+    };
+    if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!("invalid IP address: {ip}"));
+    }
+    let (start, end) = port_range(port).ok_or_else(|| format!("invalid containerPort: {port}"))?;
+    if !host.is_empty() {
+        let (host_start, host_end) = port_range(host).ok_or_else(|| format!("invalid hostPort: {host}"))?;
+        if end - start != host_end - host_start && end != start {
+            return Err(format!("invalid ranges specified for container and host Ports: {port} and {host}"));
+        }
     }
     Ok((start..=end).map(|p| format!("{p}/{proto}")).collect())
+}
+
+/// `80` or `8000-8002`, each port in 0–65535 (Go's `ParseInt`, so a leading `+` is accepted).
+fn port_range(ports: &str) -> Option<(u32, u32)> {
+    let number = |p: &str| p.parse::<i64>().ok().filter(|n| (0..=65535).contains(n)).map(|n| n as u32);
+    match ports.split_once('-') {
+        None => number(ports).map(|p| (p, p)),
+        Some((a, b)) if a == b => number(a).map(|p| (p, p)),
+        Some((a, b)) => {
+            let (start, end) = (number(a)?, number(b)?);
+            (start <= end).then_some((start, end))
+        }
+    }
 }
 
 /// HEALTHCHECK's config: `NONE` is `Test: ["NONE"]`, durations in ns (0 when not given).
@@ -397,10 +437,17 @@ fn healthcheck(args: Option<&HealthArgs>) -> Result<ImageHealthcheck, String> {
     };
     let retries = match &args.retries {
         None => 0,
-        Some(raw) => match raw.parse::<i64>() {
+        Some(raw) if raw.is_empty() => 0,
+        Some(raw) => match raw.parse::<i32>() {
             Ok(n) if n < 0 => return Err(format!("--retries cannot be negative ({n})")),
-            Ok(n) => n,
-            Err(_) => return Err(format!("strconv.ParseInt: parsing {raw:?}: invalid syntax")),
+            Ok(n) => i64::from(n),
+            Err(e) => {
+                let why = match e.kind() {
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => "value out of range",
+                    _ => "invalid syntax",
+                };
+                return Err(format!("strconv.ParseInt: parsing {raw:?}: {why}"));
+            }
         },
     };
     Ok(ImageHealthcheck {
@@ -413,12 +460,12 @@ fn healthcheck(args: Option<&HealthArgs>) -> Result<ImageHealthcheck, String> {
     })
 }
 
-/// A HEALTHCHECK duration flag in ns: 0 when not given, else at least 1ms.
+/// A HEALTHCHECK duration flag in ns: 0 when not given or empty, else at least 1ms.
 fn interval(flag: &str, raw: Option<&str>) -> Result<i64, String> {
-    let Some(raw) = raw else { return Ok(0) };
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else { return Ok(0) };
     let ns = tug_api::duration::parse_duration(raw)?.as_nanos();
     if ns != 0 && ns < MIN_HEALTH_NS {
-        return Err(format!("Interval \"--{flag}\" cannot be less than 1ms"));
+        return Err(format!("Interval {flag:?} cannot be less than 1ms"));
     }
     i64::try_from(ns).map_err(|_| format!("time: invalid duration {raw:?}"))
 }
