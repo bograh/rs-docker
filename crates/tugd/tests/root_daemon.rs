@@ -4,12 +4,13 @@
 
 mod support;
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use support::{Daemon, is_mounted, req, run_capture};
 use tug_api::ErrorCode;
 use tug_api::container::{
-    ContainerCreate, ContainerStatus, LogOptions, MountSpec, RestartPolicy, RestartPolicyName, StatsSample,
+    ContainerCreate, ContainerInspect, ContainerStatus, HealthConfig, HealthStatus, LogOptions, MountSpec,
+    RestartPolicy, RestartPolicyName, StatsSample,
 };
 use tug_api::stream::{Frame, FrameDecoder};
 use tug_api::volume::Volume;
@@ -511,4 +512,115 @@ async fn volume_rm_refuses_a_volume_in_use() {
     assert_eq!(api.message, format!("volume busy is in use by container {}", &id[..12]));
     d.client.delete::<()>(&format!("/containers/{id}")).await.expect("rm");
     d.client.delete::<()>("/volumes/busy").await.expect("volume rm");
+}
+
+/// `req` with a healthcheck.
+fn req_health(cmd: &[&str], hc: HealthConfig) -> ContainerCreate {
+    ContainerCreate { healthcheck: Some(hc), ..req(cmd) }
+}
+
+/// A healthcheck running `test` every second.
+fn every_second(test: &[&str]) -> HealthConfig {
+    HealthConfig {
+        test: test.iter().map(|s| s.to_string()).collect(),
+        interval: Duration::from_secs(1).as_nanos() as u64,
+        ..HealthConfig::default()
+    }
+}
+
+/// Poll `inspect` until the health status is `want`, up to `secs` seconds.
+async fn wait_health(d: &Daemon, id: &str, want: HealthStatus, secs: u64) -> ContainerInspect {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let i = d.inspect(id).await;
+        if i.state.health.as_ref().is_some_and(|h| h.status == want) {
+            return i;
+        }
+        assert!(Instant::now() < deadline, "container {id} has health {:?}, wanted {want:?}", i.state.health);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn health_goes_unhealthy_then_healthy() {
+    let d = Daemon::start();
+    // What `--health-cmd 'test -f /tmp/ok' --health-interval 1s --health-retries 2` sends.
+    let hc = HealthConfig { retries: 2, ..every_second(&["CMD-SHELL", "test -f /tmp/ok"]) };
+    let id = d.create(&req_health(&["sleep", "100"], hc.clone())).await;
+    d.start_container(&id).await;
+    let i = d.inspect(&id).await;
+    assert_eq!(i.config.healthcheck, Some(hc));
+    let h = i.state.health.expect("health");
+    assert_eq!(h.status, HealthStatus::Starting);
+    assert!(h.log.is_empty(), "{h:?}");
+
+    let h = wait_health(&d, &id, HealthStatus::Unhealthy, 10).await.state.health.expect("health");
+    assert!(h.failing_streak >= 2, "{h:?}");
+    assert!(!h.log.is_empty() && h.log.iter().all(|e| e.exit_code == 1), "{h:?}");
+
+    let (_, err, code, _) = d.exec_capture(&id, &["sh", "-c", ": > /tmp/ok"]).await;
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let h = wait_health(&d, &id, HealthStatus::Healthy, 5).await.state.health.expect("health");
+    assert_eq!(h.failing_streak, 0, "{h:?}");
+    assert_eq!(h.log.last().map(|e| e.exit_code), Some(0), "{h:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn health_timeout_kills_the_check() {
+    let d = Daemon::start();
+    let hc = HealthConfig {
+        timeout: Duration::from_millis(500).as_nanos() as u64,
+        retries: 1,
+        ..every_second(&["CMD", "sleep", "30"])
+    };
+    let id = d.create(&req_health(&["sleep", "100"], hc)).await;
+    d.start_container(&id).await;
+    let h = wait_health(&d, &id, HealthStatus::Unhealthy, 10).await.state.health.expect("health");
+    let last = h.log.last().expect("a log entry");
+    assert_eq!((last.exit_code, last.output.as_str()), (-1, "Health check exceeded timeout (500ms)"), "{h:?}");
+
+    // A later check may be running right now, so look for a moment without one. Checks that
+    // were not killed would overlap (each sleeps 30 s), and there would be no such moment.
+    let has = |all: &[u8], cmdline: &[u8]| all.windows(cmdline.len()).any(|w| w == cmdline);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // The exit code is ignored: a process may vanish between the glob and `cat`.
+        let (out, _, _, _) = d.exec_capture(&id, &["sh", "-c", "cat /proc/[0-9]*/cmdline"]).await;
+        assert!(has(&out, b"sleep\x00100\x00"), "init is missing: {:?}", String::from_utf8_lossy(&out));
+        if !has(&out, b"sleep\x0030\x00") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed-out checks are still running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn health_survives_daemon_restart() {
+    let mut d = Daemon::start();
+    let id = d.create(&req_health(&["sleep", "100"], every_second(&["CMD", "true"]))).await;
+    d.start_container(&id).await;
+    wait_health(&d, &id, HealthStatus::Healthy, 10).await;
+
+    d.kill_daemon();
+    // Anything starting after this was run by the new daemon.
+    let restarted = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64;
+    d.respawn();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let h = d.inspect(&id).await.state.health.expect("health");
+        // The persisted status carries over: never back to starting.
+        assert_eq!(h.status, HealthStatus::Healthy, "{h:?}");
+        if h.log.iter().any(|e| e.start > restarted) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no check since the restart: {h:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    d.client.post::<(), ()>(&format!("/containers/{id}/stop?t=1"), None).await.expect("stop");
+    // The log is capped, so compare its content, not its length.
+    let stopped = d.inspect(&id).await.state.health;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(d.inspect(&id).await.state.health, stopped);
 }
