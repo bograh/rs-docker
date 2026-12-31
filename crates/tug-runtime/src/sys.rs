@@ -365,11 +365,7 @@ pub fn set_tree_attrs(tree: BorrowedFd<'_>, attrs: u64) -> io::Result<()> {
 /// on kernels without it, `FD_CLOEXEC` on each descriptor below `RLIMIT_NOFILE`.
 /// Uses only async-signal-safe calls.
 pub fn cloexec_from(first: RawFd) -> io::Result<()> {
-    // SAFETY: close_range with integer arguments only.
-    let r = unsafe {
-        libc::close_range(first as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int)
-    };
-    if r == 0 {
+    if close_range(first as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) == 0 {
         return Ok(());
     }
     // SAFETY: rlimit is plain old data; getrlimit fills it.
@@ -401,9 +397,14 @@ pub fn close_fds_except(first: RawFd, keep: &[RawFd]) -> io::Result<()> {
     close_span(lo, libc::c_uint::MAX)
 }
 
-fn close_span(lo: libc::c_uint, hi: libc::c_uint) -> io::Result<()> {
+/// The raw `close_range` system call: musl's libc has no wrapper for it.
+fn close_range(first: libc::c_uint, last: libc::c_uint, flags: libc::c_uint) -> libc::c_long {
     // SAFETY: close_range with integer arguments only.
-    if unsafe { libc::close_range(lo, hi, 0) } == 0 {
+    unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) }
+}
+
+fn close_span(lo: libc::c_uint, hi: libc::c_uint) -> io::Result<()> {
+    if close_range(lo, hi, 0) == 0 {
         return Ok(());
     }
     close_span_loop(lo, hi)
