@@ -445,4 +445,26 @@ The fixture image has only `sh cat sleep id dd mknod nc true unshare` (`testing:
 
 ## Execution notes
 
-*(The controller fills these in after Task 3.)*
+**Status (2026-12-31):** Tasks 1–3 are done and reviewed (two Opus reviews, both approved). The root suites ran on WSL 2, kernel 6.18.58: tug-runtime, tug-shim, tug-image, tug-net and tugd all pass with the filter on, including the 7 tests in `root_devices.rs` and the 3 new tugd tests.
+
+**Commits:**
+- e41fc9b (plan)
+- 674e9e4 (generator, interpreter, syscalls)
+- 59f5a9b (wiring, caps)
+- e215ea8 (root tests)
+- this docs commit
+
+**Program:** the default rules compile to 69 instructions. Before any wiring, the controller loaded and attached it to a scratch cgroup in the real kernel. /dev/sda (8:0) and /dev/kmsg (1:11) gave EPERM, null, zero, urandom and ptmx opened, and mknod of a block device worked.
+
+**Verification:** `cargo fmt --all --check`, clippy with every root-tests feature at `-D warnings`, and `cargo test --workspace` (577 passed) are clean.
+
+**Deviations:**
+- `seccomp/tests.rs::default_profile_contents` asserted that the default caps exclude CAP_MKNOD; it now asserts that CAP_MKNOD is present.
+- `load` and `probe` errors keep the raw errno.
+- `probe_succeeds_and_leaves_nothing` holds a `Ctr` while probing, so a parallel test's teardown can't remove the shared parent cgroup mid-probe.
+
+**Decision:** the v1 design spec's CAP_MKNOD deviation is amended to "only on hosts without cgroup BPF support".
+
+**Also open:**
+- The tug-runtime and tug-shim root suites set `device_filter = true` unconditionally. On a host without `CONFIG_CGROUP_BPF` they fail rather than skip.
+- Nothing tests that the compiled seccomp program is the same with and without CAP_MKNOD; only a comment says so.

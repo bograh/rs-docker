@@ -144,7 +144,7 @@ From cgroup `memory.current`, `memory.max`, `cpu.stat`, `io.stat`, `pids.current
 ### Security (v1)
 Namespaces, capability drop, `no_new_privs`, read-only `/sys`, masked/readonly proc paths. **Known gaps:** no seccomp, no userns remap.
 
-**Deviations (v1):** `CAP_MKNOD` is dropped from Docker's default capability set, and the rootfs and all bind mounts are `nodev` (only the runtime-populated tmpfs `/dev` allows device nodes), until a cgroup-v2 device BPF filter exists. Minimum kernel 5.12 (`mount_setattr`, detached `open_tree`/`move_mount` binds, `clone3` + `CLONE_INTO_CGROUP`, pidfds); the daemon checks it at startup. TTY containers get their pty from the host's devpts (the shim owns the master) rather than the container's own `/dev/pts` instance, so the slave is not visible under the container's `/dev/pts` and there is no `/dev/console`.
+**Deviations (v1):** the rootfs and all bind mounts are `nodev` (only the runtime-populated tmpfs `/dev` allows device nodes). `CAP_MKNOD` was dropped from Docker's default capability set until the cgroup-v2 device BPF filter of Plan 14 (2026-12-31); it is now dropped only on hosts where tugd's probe finds no cgroup BPF support. Minimum kernel 5.12 (`mount_setattr`, detached `open_tree`/`move_mount` binds, `clone3` + `CLONE_INTO_CGROUP`, pidfds); the daemon checks it at startup. TTY containers get their pty from the host's devpts (the shim owns the master) rather than the container's own `/dev/pts` instance, so the slave is not visible under the container's `/dev/pts` and there is no `/dev/console`.
 
 ## 4. Networking (`tug-net`)
 
