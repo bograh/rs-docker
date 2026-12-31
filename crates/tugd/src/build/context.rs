@@ -10,7 +10,13 @@
 //! `unpack_in`, which keeps every write inside the context dir (it refuses `..`, and checks
 //! that each entry's parent and each hard link's target resolve inside). On top of that,
 //! names with `..` are refused here, absolute names are made relative, device nodes and
-//! FIFOs are dropped, and directory mtimes are set in a second pass, in-root.
+//! FIFOs are dropped, and directory mtimes are set in a second pass, in-root. The `tar`
+//! crate reads long names, long link names and PAX entries whole, so their size is bounded
+//! first (see [`headers`]).
+//!
+//! `unpack_in`'s checks are enough only because the context dir has exactly one writer while
+//! it is extracted: the unpacking thread. The extracted tree may hold any symlinks the
+//! archive made, so later code must not assume it has none: open paths in it in-root.
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::path::{Component, Path, PathBuf};
@@ -22,8 +28,13 @@ use tokio::sync::mpsc;
 use tug_api::ApiError;
 use tug_api::build::BuildRequest;
 
+use self::headers::HeaderLimit;
 use super::BuildDir;
 use crate::fsat::{cvt, open_in_root, open_trusted_dir};
+
+mod headers;
+
+pub use headers::MAX_EXTENSION;
 
 /// The most bytes of `BuildRequest` JSON accepted.
 pub const MAX_REQUEST: usize = 1 << 20;
@@ -126,7 +137,9 @@ pub async fn read_request(body: Body) -> Result<(BuildRequest, BodyStream), ApiE
 pub async fn extract(mut rest: BodyStream, dir: &BuildDir) -> Result<u64, ApiError> {
     let (tx, rx) = mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let context = dir.context();
-    let unpacking = tokio::task::spawn_blocking(move || unpack(ChannelReader { rx, chunk: Bytes::new() }, &context));
+    let unpacking = tokio::task::spawn_blocking(move || {
+        unpack(HeaderLimit::new(ChannelReader { rx, chunk: Bytes::new() }), &context)
+    });
 
     let mut tx = Some(tx);
     let mut bytes = 0u64;
@@ -162,15 +175,51 @@ pub async fn extract(mut rest: BodyStream, dir: &BuildDir) -> Result<u64, ApiErr
     }
 }
 
+/// A 400 for an error the archive caused, a 500 for the daemon's own (EACCES, EIO, EMFILE,
+/// ENOSPC and the like).
 fn unpack_error(e: io::Error) -> ApiError {
-    let message = format!("invalid build context: {e}");
-    match e.kind() {
-        io::ErrorKind::StorageFull
-        | io::ErrorKind::QuotaExceeded
-        | io::ErrorKind::ReadOnlyFilesystem
-        | io::ErrorKind::OutOfMemory => ApiError::internal(format!("unpacking the build context: {e}")),
-        _ => ApiError::invalid(message),
+    if is_archive_error(&e) {
+        ApiError::invalid(format!("invalid build context: {e}"))
+    } else {
+        ApiError::internal(format!("unpacking the build context: {e}"))
     }
+}
+
+/// Whether `e` is the archive's fault. An error with no errno is the `tar` crate's or ours,
+/// about the archive. `tar` wraps errno errors, so the errno is found in the source chain.
+fn is_archive_error(e: &io::Error) -> bool {
+    match os_error(e) {
+        None => true,
+        Some(errno) => matches!(
+            errno,
+            // Duplicate or conflicting names, bad names, a hard link to nothing.
+            libc::EEXIST
+                | libc::EISDIR
+                | libc::ENOTDIR
+                | libc::ENOTEMPTY
+                | libc::ENAMETOOLONG
+                | libc::ELOOP
+                | libc::ENOENT
+                | libc::EINVAL
+                | libc::EMLINK
+                | libc::EFBIG
+        ),
+    }
+}
+
+/// The errno of `e`, or of the first io error in its source chain.
+fn os_error(e: &io::Error) -> Option<i32> {
+    if let Some(errno) = e.raw_os_error() {
+        return Some(errno);
+    }
+    let mut source = e.get_ref().map(|s| s as &(dyn std::error::Error + 'static));
+    while let Some(s) = source {
+        if let Some(errno) = s.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error) {
+            return Some(errno);
+        }
+        source = s.source();
+    }
+    None
 }
 
 /// The blocking side of the body: chunks from the async side, read with `blocking_recv`.
@@ -233,8 +282,11 @@ fn unpack(reader: impl Read, dst: &Path) -> io::Result<()> {
         let Some(name) = clean_name(&path)? else {
             continue;
         };
-        if kind.is_dir() {
-            dirs.push((name.clone(), entry.header().mtime()?));
+        // A dir whose mtime can't be read keeps the extraction time.
+        if kind.is_dir()
+            && let Ok(mtime) = entry.header().mtime()
+        {
+            dirs.push((name.clone(), mtime));
         }
         if !entry.unpack_in(dst)? {
             return Err(refused(&path.to_string_lossy(), "the path leaves the context"));
@@ -243,15 +295,16 @@ fn unpack(reader: impl Read, dst: &Path) -> io::Result<()> {
     set_dir_times(dst, &dirs)
 }
 
-/// Set the mtime (and atime) of each dir in `dirs`, deepest first, after everything is
-/// written: an entry written later bumps its parent's. Paths resolve inside `dst`, so a dir
-/// a later entry replaced with a symlink can't point outside.
+/// Set the mtime (and atime) of each dir in `dirs`, after everything is written: an entry
+/// written later bumps its parent's. In archive order, so a later entry for the same dir
+/// wins; setting one dir's times changes no other's, so depth doesn't matter. Paths resolve
+/// inside `dst`, so a dir a later entry replaced with a symlink can't point outside.
 fn set_dir_times(dst: &Path, dirs: &[(PathBuf, u64)]) -> io::Result<()> {
     if dirs.is_empty() {
         return Ok(());
     }
     let root = open_trusted_dir(dst)?;
-    for (path, mtime) in dirs.iter().rev() {
+    for (path, mtime) in dirs {
         let Some(path) = path.to_str() else { continue };
         let fd = match open_in_root(root.as_fd(), path) {
             Ok(fd) => fd,

@@ -159,6 +159,21 @@ async fn a_hard_link_through_a_symlink_out_of_the_context_is_400() {
 }
 
 #[tokio::test]
+async fn a_huge_long_name_is_400_after_draining_the_body() {
+    let root = tempfile::tempdir().unwrap();
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::GNULongName);
+    h.set_path("././@LongLink").unwrap();
+    h.set_size(64 << 30);
+    h.set_cksum();
+    // `post_context` sends 4 MiB after it, and checks all of it was read.
+    let (status, message) = post_context(root.path(), h.as_bytes().to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(message, "invalid build context: a GNU long name entry of 68719476736 bytes, over the limit of 1048576");
+    no_builds(root.path());
+}
+
+#[tokio::test]
 async fn a_body_error_while_unpacking_is_400() {
     let root = tempfile::tempdir().unwrap();
     let d = Daemon::for_tests(root.path());

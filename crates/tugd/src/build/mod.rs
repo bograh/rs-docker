@@ -64,8 +64,11 @@ impl BuildDir {
         let dir = Self { id, path };
         let make = |p: &Path| private_subdir(p).map_err(|e| ApiError::internal(format!("{}: {e}", p.display())));
         make(&dir.path)?;
-        make(&dir.path.join(CONTEXT))?;
-        make(&dir.path.join(EMPTY))?;
+        if let Err(e) = make(&dir.path.join(CONTEXT)).and_then(|()| make(&dir.path.join(EMPTY))) {
+            // Ours alone: nothing else knows the ID yet.
+            let _ = fs::remove_dir_all(&dir.path);
+            return Err(e);
+        }
         Ok(dir)
     }
 

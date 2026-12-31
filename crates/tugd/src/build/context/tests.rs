@@ -155,3 +155,153 @@ async fn a_truncated_tar_fails() {
     assert_eq!(e.code, ErrorCode::Invalid);
     assert!(e.message.starts_with("invalid build context: "), "{}", e.message);
 }
+
+/// A GNU header of type `kind` with `size` in its size field (base-256 when large).
+fn gnu_header(kind: tar::EntryType, path: &str, size: u64) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_path(path).unwrap();
+    h.set_mode(0o644);
+    h.set_size(size);
+    h.set_cksum();
+    h
+}
+
+#[test]
+fn a_huge_long_name_header_is_refused_before_it_is_read() {
+    for kind in [tar::EntryType::GNULongName, tar::EntryType::GNULongLink, tar::EntryType::XHeader] {
+        let h = gnu_header(kind, "././@LongLink", 64 << 30);
+        let mut r = headers::HeaderLimit::new(io::Cursor::new(h.as_bytes().to_vec()));
+        let mut buf = [0u8; 512];
+        // Not one byte of the header is handed out.
+        let e = r.read(&mut buf).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().ends_with("entry of 68719476736 bytes, over the limit of 1048576"), "{e}");
+        assert!(r.read(&mut buf).is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_long_name_fails_the_extraction() {
+    let root = tempfile::tempdir().unwrap();
+    let d = Daemon::for_tests(root.path());
+    let dir = BuildDir::create(&d.config.root).unwrap();
+    // Just over the limit, with all its bytes there: without the bound, `tar` reads it whole.
+    let size = MAX_EXTENSION + 1;
+    let mut tar = gnu_header(tar::EntryType::GNULongName, "././@LongLink", size).as_bytes().to_vec();
+    tar.resize(512 + (size as usize).next_multiple_of(512), b'a');
+    tar.extend(tar_of(&[Member::File("f", b"x", 0o644)]));
+    let e = extract_into(&dir, body_of(vec![Ok(tar)])).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    assert_eq!(e.message, "invalid build context: a GNU long name entry of 1048577 bytes, over the limit of 1048576");
+}
+
+#[tokio::test]
+async fn long_names_and_pax_entries_still_unpack() {
+    let root = tempfile::tempdir().unwrap();
+    let d = Daemon::for_tests(root.path());
+    let dir = BuildDir::create(&d.config.root).unwrap();
+    let long = format!("{}/{}", "d".repeat(150), "f".repeat(200));
+    let link = format!("{}/{}", "l".repeat(150), "t".repeat(200));
+    let mut b = tar::Builder::new(Vec::new());
+    // GNU `L` and `K` entries.
+    let mut h = tar::Header::new_gnu();
+    h.set_mode(0o644);
+    h.set_size(4);
+    b.append_data(&mut h, &long, &b"long"[..]).unwrap();
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_size(0);
+    b.append_link(&mut h, "sym", &link).unwrap();
+    // A PAX `path` record.
+    let mut tar = b.into_inner().unwrap();
+    tar.truncate(tar.len() - 1024);
+    tar.extend(pax_entry("path", &format!("{}/pax", "p".repeat(200))));
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_ustar();
+    h.set_mode(0o644);
+    h.set_size(3);
+    b.append_data(&mut h, "short", &b"pax"[..]).unwrap();
+    tar.extend(b.into_inner().unwrap());
+    extract_into(&dir, body_of(vec![Ok(tar)])).await.unwrap();
+    let ctx = dir.context();
+    assert_eq!(fs::read(ctx.join(&long)).unwrap(), b"long");
+    assert_eq!(fs::read_link(ctx.join("sym")).unwrap(), Path::new(&link));
+    assert_eq!(fs::read(ctx.join(format!("{}/pax", "p".repeat(200)))).unwrap(), b"pax");
+}
+
+/// A PAX `x` entry with one record.
+fn pax_entry(key: &str, value: &str) -> Vec<u8> {
+    let rest = format!(" {key}={value}\n");
+    let mut len = rest.len() + 1;
+    while format!("{len}{rest}").len() != len {
+        len += 1;
+    }
+    let record = format!("{len}{rest}");
+    let mut h = tar::Header::new_ustar();
+    h.set_entry_type(tar::EntryType::XHeader);
+    h.set_path("PaxHeaders/x").unwrap();
+    h.set_mode(0o644);
+    h.set_size(record.len() as u64);
+    h.set_cksum();
+    let mut out = h.as_bytes().to_vec();
+    out.extend(record.as_bytes());
+    out.resize(out.len().next_multiple_of(512), 0);
+    out
+}
+
+/// The walk follows a PAX `size` record, as `tar` does: the entry's data here starts with
+/// what looks like a huge `L` header, which must be passed through as data.
+#[tokio::test]
+async fn the_walk_follows_a_pax_size() {
+    let root = tempfile::tempdir().unwrap();
+    let d = Daemon::for_tests(root.path());
+    let dir = BuildDir::create(&d.config.root).unwrap();
+    let mut tar = pax_entry("size", "1000");
+    let mut h = tar::Header::new_ustar();
+    h.set_path("f").unwrap();
+    h.set_mode(0o644);
+    h.set_size(0);
+    h.set_cksum();
+    tar.extend(h.as_bytes());
+    let mut data = gnu_header(tar::EntryType::GNULongName, "././@LongLink", 64 << 30).as_bytes().to_vec();
+    data.resize(1000, b'z');
+    tar.extend(&data);
+    tar.resize(tar.len() + 24, 0);
+    tar.extend([0u8; 1024]);
+    extract_into(&dir, body_of(vec![Ok(tar)])).await.unwrap();
+    assert_eq!(fs::read(dir.context().join("f")).unwrap(), data);
+}
+
+#[test]
+fn errors_are_400_only_when_the_archive_caused_them() {
+    let os = io::Error::from_raw_os_error;
+    for errno in [libc::EEXIST, libc::EISDIR, libc::ENAMETOOLONG, libc::ENOTDIR] {
+        assert_eq!(unpack_error(os(errno)).code, ErrorCode::Invalid, "{errno}");
+    }
+    for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::EMFILE, libc::ENFILE, libc::ENOSPC, libc::EROFS] {
+        assert_eq!(unpack_error(os(errno)).code, ErrorCode::Internal, "{errno}");
+    }
+    // `tar` wraps an errno error in its own; the errno decides.
+    let wrapped = io::Error::new(io::ErrorKind::PermissionDenied, Wrapped(os(libc::EACCES)));
+    assert_eq!(unpack_error(wrapped).code, ErrorCode::Internal);
+    let wrapped = io::Error::new(io::ErrorKind::AlreadyExists, Wrapped(os(libc::EEXIST)));
+    assert_eq!(unpack_error(wrapped).code, ErrorCode::Invalid);
+    assert_eq!(unpack_error(io::Error::other("bad header")).code, ErrorCode::Invalid);
+    assert_eq!(unpack_error(io::Error::new(io::ErrorKind::InvalidData, "bad")).code, ErrorCode::Invalid);
+}
+
+#[derive(Debug)]
+struct Wrapped(io::Error);
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed to unpack")
+    }
+}
+
+impl std::error::Error for Wrapped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
