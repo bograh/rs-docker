@@ -15,18 +15,26 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tug_api::ErrorCode;
 use tug_api::container::{ContainerStatus, EventType, Health, HealthConfig, HealthLogEntry, HealthStatus};
 use tug_api::duration::format_duration;
+use tug_runtime::proto::{Request, Response};
 use tug_runtime::spec;
 
 pub use exec::ShimRunner;
 
 use super::config::now_ns;
 use super::{Container, STATE_FILE, StoredConfig, event_attrs, write_json_atomic};
+use crate::api::streams::shim_call;
 use crate::daemon::AppState;
 
 /// Bytes of a check's output kept in the log.
 pub const MAX_OUTPUT: usize = 4096;
+
+/// How long a failed check waits for the run to end before it is recorded. The container's
+/// exit kills a check in flight, and the shim may send the exec's exit before it has reaped
+/// the container's init (which can only go once the exec is reaped).
+pub const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// The effective settings, defaults applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +135,9 @@ pub trait Target: Send + Sync + 'static {
     /// Apply and persist a result. `None` once the run is over (nothing written), else the changed status.
     fn record(&self, e: HealthLogEntry) -> impl Future<Output = Option<Option<HealthStatus>>> + Send;
     fn emit(&self, status: HealthStatus);
+    /// Whether the container is still running, as far as can be told: `false` only once it
+    /// has provably exited, even if that is not recorded yet.
+    fn live(&self) -> impl Future<Output = bool> + Send;
 }
 
 /// At most `MAX_OUTPUT` bytes of `b`, as text.
@@ -150,6 +161,10 @@ pub async fn probe<R: Runner, C: Clock>(runner: &R, clock: &C, s: &Settings) -> 
 /// The monitor of one run: wait, probe, record, until the run is over. The first check comes
 /// one delay after the start; the next delay starts once a probe has ended. `ended` cuts a
 /// wait short, never a probe (the shim ends the exec stream when the container exits).
+///
+/// A failure is recorded only if the run outlives it: it waits `EXIT_GRACE` for `ended`, then
+/// asks the target whether the container is still live. A check killed by the container's
+/// exit, or refused while the shim drains after it, is no failure of the container's health.
 pub async fn monitor<T: Target, R: Runner, C: Clock>(
     s: Settings,
     target: T,
@@ -158,15 +173,27 @@ pub async fn monitor<T: Target, R: Runner, C: Clock>(
     ended: impl Future<Output = ()> + Send,
 ) {
     let mut ended = std::pin::pin!(ended);
+    let mut from = tokio::time::Instant::now();
     loop {
         let Some((started_at, status)) = target.current() else { return };
         let since_start = Duration::from_nanos(clock.now_ns().saturating_sub(started_at));
         tokio::select! {
             biased;
             () = &mut ended => return,
-            () = tokio::time::sleep(next_delay(&s, since_start, status)) => {}
+            () = tokio::time::sleep_until(from + next_delay(&s, since_start, status)) => {}
         }
         let e = probe(&runner, &clock, &s).await;
+        from = tokio::time::Instant::now();
+        if e.exit_code != 0 {
+            tokio::select! {
+                biased;
+                () = &mut ended => return,
+                () = tokio::time::sleep(EXIT_GRACE) => {}
+            }
+            if !target.live().await {
+                return;
+            }
+        }
         match target.record(e).await {
             None => return,
             Some(Some(st)) => target.emit(st),
@@ -209,6 +236,16 @@ impl Target for ContainerTarget {
     fn emit(&self, status: HealthStatus) {
         let c = &self.c;
         self.d.events.emit(EventType::Container, &format!("health_status: {status}"), c.id(), event_attrs(c));
+    }
+
+    /// The shim's word: exited once it has reaped the init, or once it is gone. Anything
+    /// undetermined counts as live (`record` still checks the recorded state).
+    async fn live(&self) -> bool {
+        match shim_call(spec::socket_path(&self.c.dir), Request::State).await {
+            Ok((Response::State { state }, _)) => state.exit.is_none(),
+            Err(e) if e.code == ErrorCode::Conflict => false,
+            Ok(_) | Err(_) => true,
+        }
     }
 }
 
@@ -472,13 +509,15 @@ mod tests {
 
     const BASE: u64 = 1_000 * S;
 
-    /// A container that accepts `records` results, then reports its run over.
+    /// A container that accepts `records` results, then reports its run over. `live` is what
+    /// the shim would say.
     #[derive(Clone)]
     struct FakeTarget {
         health: Arc<Mutex<Health>>,
         records: Arc<AtomicUsize>,
         emitted: Arc<Mutex<Vec<HealthStatus>>>,
         settings: Settings,
+        live: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl FakeTarget {
@@ -488,6 +527,7 @@ mod tests {
                 records: Arc::new(AtomicUsize::new(records)),
                 emitted: Arc::default(),
                 settings: settings.clone(),
+                live: Arc::new(true.into()),
             }
         }
 
@@ -509,6 +549,10 @@ mod tests {
 
         fn emit(&self, status: HealthStatus) {
             self.emitted.lock().unwrap().push(status);
+        }
+
+        async fn live(&self) -> bool {
+            self.live.load(Ordering::SeqCst)
         }
     }
 
@@ -595,6 +639,51 @@ mod tests {
         assert_eq!(runner.calls(), secs(&[1.0]));
         assert!(target.health.lock().unwrap().log.is_empty());
         assert!(target.emitted().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_the_run_does_not_outlive_is_not_recorded() {
+        let mut s = settings(1, Duration::ZERO);
+        s.interval = Duration::from_secs(1);
+        s.timeout = Duration::from_secs(5);
+        let target = FakeTarget::new(&s, 10);
+        // The check is killed by the container's exit: the target still says running when
+        // the exec's exit arrives, and the run ends just after.
+        let runner =
+            FakeRunner::new(vec![RunOutcome::Exited { code: 137, output: Vec::new() }], Duration::from_secs(1));
+        let ended = tokio::time::sleep(Duration::from_millis(2100));
+        let t0 = Instant::now();
+        run_monitor(&s, &target, &runner, ended).await;
+        assert_eq!(t0.elapsed(), Duration::from_millis(2100));
+        assert_eq!(runner.calls(), secs(&[1.0]));
+        assert!(target.health.lock().unwrap().log.is_empty());
+        assert!(target.emitted().is_empty());
+        assert_eq!(target.records.load(Ordering::SeqCst), 10, "nothing recorded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_the_shim_saw_the_exit_is_not_recorded() {
+        let mut s = settings(1, Duration::ZERO);
+        s.interval = Duration::from_secs(1);
+        let target = FakeTarget::new(&s, 10);
+        target.live.store(false, Ordering::SeqCst);
+        let runner = FakeRunner::new(vec![RunOutcome::Failed("container is not running".into())], Duration::ZERO);
+        run_monitor(&s, &target, &runner, std::future::pending()).await;
+        assert_eq!(runner.calls(), secs(&[1.0]));
+        assert!(target.health.lock().unwrap().log.is_empty());
+        assert!(target.emitted().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_success_is_recorded_without_asking() {
+        let mut s = settings(1, Duration::ZERO);
+        s.interval = Duration::from_secs(1);
+        let target = FakeTarget::new(&s, 1);
+        target.live.store(false, Ordering::SeqCst);
+        let runner = FakeRunner::new(vec![ok()], Duration::ZERO);
+        run_monitor(&s, &target, &runner, std::future::pending()).await;
+        assert_eq!(target.health.lock().unwrap().log.len(), 1);
+        assert_eq!(target.emitted(), vec![Healthy]);
     }
 
     struct OneShot(RunOutcome);
@@ -720,5 +809,29 @@ mod tests {
         c.new_health_run();
         assert_eq!(target.current(), None, "stale run");
         assert_eq!(target.record(entry(BASE + 2 * S, 1)).await, None);
+    }
+
+    #[tokio::test]
+    async fn container_target_live_asks_the_shim() {
+        use crate::api::streams::tests::fake_shim;
+        use tug_runtime::proto::{ExitStatus, ShimState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = Daemon::for_tests(dir.path());
+        let c = container(&d.containers);
+        let settings = Settings::of(&c.config).unwrap();
+        let target = ContainerTarget { d: d.clone(), c: c.clone(), run: c.new_health_run(), settings };
+        assert!(!target.live().await, "no shim");
+
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited2 = exited.clone();
+        fake_shim(&spec::socket_path(&c.dir), move |req| {
+            assert_eq!(req, &Request::State);
+            let exit = exited2.load(Ordering::SeqCst).then(|| ExitStatus::new(137, Some(9), false, BASE));
+            (Response::State { state: ShimState { shim_pid: 1, pid: 2, started_at: BASE, exit } }, vec![])
+        });
+        assert!(target.live().await, "running");
+        exited.store(true, Ordering::SeqCst);
+        assert!(!target.live().await, "exited, not yet recorded");
     }
 }

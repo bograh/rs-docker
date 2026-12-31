@@ -66,11 +66,16 @@ async fn run_exec(sock: PathBuf, argv: Vec<String>, timeout: Duration) -> RunOut
 }
 
 /// SIGKILL a timed-out check. A shim older than `KillExec` closes the connection; the
-/// exec then runs on until it ends by itself.
+/// exec then runs on until it ends by itself. A session the shim no longer knows has ended
+/// on its own at the deadline.
 async fn kill_exec(sock: PathBuf, exec_id: u32) {
     let req = Request::KillExec { exec_id, signal: libc::SIGKILL };
     let err = match shim_call(sock, req).await {
         Ok((Response::Ok, _)) => return,
+        Ok((Response::Error { message, .. }, _)) if message.contains("no running exec session") => {
+            tracing::debug!("health check (exec {exec_id}) ended at its deadline: {message}");
+            return;
+        }
         Ok((Response::Error { message, .. }, _)) => message,
         Ok((other, _)) => format!("unexpected shim reply {other:?}"),
         Err(e) => e.message,
