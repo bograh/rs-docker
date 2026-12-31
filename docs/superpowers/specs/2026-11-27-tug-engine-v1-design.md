@@ -216,3 +216,5 @@ Rust harness, same scenarios against `tug` and `docker`, Markdown table output:
 ## 8. Phase 3 (`build`) compatibility notes
 
 Dockerfile parse → each `RUN` executes as a container over the current layer stack; its `upper/` is snapshotted into a new `layers/<chain-id>/diff`. Cache key = parent chain ID + hash(instruction, args, and for `COPY`/`ADD` the context file hashes). `ENV/WORKDIR/CMD/ENTRYPOINT/...` modify image config only. v1's layer store, overlay rootfs, and runtime are designed to be reused unchanged.
+
+_Amended 2026-12-31:_ `tug build` shipped in Plan 15 (`docs/superpowers/plans/2026-12-31-tug-15-build.md`). Two things differ from this note. Each step's overlay sits on an init layer, which keeps `/proc`, `/dev` and `/etc/hosts` out of the committed layers, and COPY, ADD and WORKDIR snapshot `upper/` the same way RUN does. Built images also have no manifest until push exists. The cache key above is still the plan for Plan 16.
