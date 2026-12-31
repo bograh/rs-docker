@@ -2,20 +2,24 @@
 #![cfg(feature = "root-tests")]
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tug_api::build::{BuildEvent, BuildRequest};
 use tug_api::container::{ContainerCreate, ContainerInspect, ContainerStatus, ContainerSummary, CreateResponse};
 use tug_api::container::{ExecCreate, NetworkSetting, PortMapping, WaitResponse};
 use tug_api::stream::{Frame, FrameDecoder};
-use tug_client::client::Client;
-use tug_image::Store;
+use tug_client::client::{Client, ClientError, image_path, ndjson};
+use tug_image::oci::ImageConfigFile;
+use tug_image::{Digest, Image, Store};
 use tug_net::{BridgeNet, NetConfig, Netlink, Nft, Subnet};
 use tug_runtime::testing::fixture_image;
 
@@ -258,6 +262,153 @@ impl Daemon {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Options of a test build. The default is untagged, with `--network none`.
+#[derive(Debug, Clone)]
+pub struct BuildOpts {
+    pub tags: Vec<String>,
+    pub build_args: BTreeMap<String, String>,
+    pub target: Option<String>,
+    /// `None` is the daemon's default network.
+    pub network: Option<String>,
+}
+
+impl Default for BuildOpts {
+    fn default() -> Self {
+        Self { tags: Vec::new(), build_args: BTreeMap::new(), target: None, network: Some("none".to_string()) }
+    }
+}
+
+impl BuildOpts {
+    pub fn tag(tag: &str) -> Self {
+        Self { tags: vec![tag.to_string()], ..Self::default() }
+    }
+}
+
+/// The events of a running build, as the daemon sends them.
+pub type BuildStream = BoxStream<'static, Result<BuildEvent, ClientError>>;
+
+/// What a build printed, and its image ID or error text.
+pub type BuildResult = (Vec<BuildEvent>, Result<String, String>);
+
+/// How long a whole test build may take.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl Daemon {
+    /// The root as the daemon sees it (it canonicalizes `--root`).
+    pub fn canonical_root(&self) -> PathBuf {
+        std::fs::canonicalize(self.root.path()).expect("canonical root")
+    }
+
+    /// `<root>/builds`.
+    pub fn builds_dir(&self) -> PathBuf {
+        self.canonical_root().join("builds")
+    }
+
+    /// Build `dockerfile` with a temp context holding `files` (parents are created).
+    /// Reads the stream to EOF, so the build's leftovers are gone when this returns.
+    pub async fn build(&self, dockerfile: &str, files: &[(&str, &[u8])], opts: BuildOpts) -> BuildResult {
+        let ctx = tempfile::tempdir().expect("context dir");
+        write_context(ctx.path(), files);
+        self.build_in(dockerfile, ctx.path(), opts).await
+    }
+
+    /// `build` with a context directory the test prepared.
+    pub async fn build_in(&self, dockerfile: &str, ctx: &Path, opts: BuildOpts) -> BuildResult {
+        match self.build_stream(dockerfile, ctx, opts).await {
+            Ok(stream) => collect_build(stream).await,
+            Err(e) => (Vec::new(), Err(e)),
+        }
+    }
+
+    /// Start a build; the stream of its events. An `Err` is a refused request (the 400's text).
+    /// `ctx` must outlive the upload, which is over once this returns.
+    pub async fn build_stream(&self, dockerfile: &str, ctx: &Path, opts: BuildOpts) -> Result<BuildStream, String> {
+        let ignore = tug_client::build::read_ignore(ctx, &ctx.join("Dockerfile")).expect("read .dockerignore");
+        let context = tug_client::build::walk(ctx, &ignore).expect("walk the context");
+        let req = BuildRequest {
+            dockerfile: dockerfile.to_string(),
+            dockerfile_name: "Dockerfile".to_string(),
+            tags: opts.tags,
+            build_args: opts.build_args,
+            target: opts.target,
+            no_cache: false,
+            network: opts.network,
+        };
+        let (body, _sent) = tug_client::build::body(&req, context);
+        match self.client.post_stream("/build", tug_api::build::CONTENT_TYPE, body).await {
+            Ok(chunks) => Ok(ndjson::<BuildEvent, _>(chunks).boxed()),
+            Err(ClientError::Api(e)) => Err(e.message),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The diff dir of a layer in the daemon's store.
+    pub fn layer_dir(&self, chain_id: &Digest) -> PathBuf {
+        self.root.path().join("layers").join(chain_id.hex()).join("diff")
+    }
+
+    /// The config blob of image `id` (`sha256:<hex>`), read from the store.
+    pub fn image_config(&self, id: &str) -> ImageConfigFile {
+        let digest = Digest::parse(id).expect("image ID");
+        let path = self.root.path().join("blobs/sha256").join(digest.hex());
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::from_slice(&bytes).expect("image config JSON")
+    }
+
+    /// `GET /images/<reference>`.
+    pub async fn image(&self, reference: &str) -> Image {
+        self.client.get(&image_path(reference)).await.expect("image inspect")
+    }
+}
+
+/// Write `files` under `dir`, making parent directories.
+pub fn write_context(dir: &Path, files: &[(&str, &[u8])]) {
+    for (name, data) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("context parent dir");
+        }
+        std::fs::write(&path, data).expect("context file");
+    }
+}
+
+/// Read a build's events to EOF. The result comes from the last event: `Done` or `Error`.
+pub async fn collect_build(mut stream: BuildStream) -> BuildResult {
+    let read = async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(e) => events.push(e),
+                Err(e) => return (events, Err(format!("reading the build stream: {e}"))),
+            }
+        }
+        let result = match events.last() {
+            Some(BuildEvent::Done { image_id, .. }) => Ok(image_id.clone()),
+            Some(BuildEvent::Error { message, .. }) => Err(message.clone()),
+            _ => Err("the build stream ended without a result".to_string()),
+        };
+        (events, result)
+    };
+    tokio::time::timeout(BUILD_TIMEOUT, read).await.expect("build timed out")
+}
+
+/// Read events until a `Status` line contains `needle`; the events so far, that line included.
+pub async fn read_until(stream: &mut BuildStream, needle: &str) -> Vec<BuildEvent> {
+    let read = async {
+        let mut events = Vec::new();
+        loop {
+            let event = stream.next().await.unwrap_or_else(|| panic!("stream ended before {needle:?}: {events:?}"));
+            let event = event.unwrap_or_else(|e| panic!("reading the build stream: {e}; so far {events:?}"));
+            let found = matches!(&event, BuildEvent::Status { text } if text.contains(needle));
+            events.push(event);
+            if found {
+                return events;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), read).await.unwrap_or_else(|_| panic!("no {needle:?} within 60s"))
 }
 
 impl Drop for Daemon {
