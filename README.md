@@ -13,6 +13,7 @@ tug is a container engine and command-line tool for Linux, written in Rust, for 
 - Limit a container's memory, CPU and number of processes.
 - Block risky system calls with Docker's default seccomp profile (`--security-opt seccomp=unconfined` turns it off).
 - Mount host folders into a container.
+- Keep data in named volumes that outlive containers (`tug volume`, `-v name:/path`).
 - Give containers internet access and publish their ports on the host.
 - Keep containers running while the tug daemon restarts.
 - Restart containers automatically with `--restart on-failure`, `always` or `unless-stopped`.
@@ -85,6 +86,8 @@ tug run -d --name web -p 8080:80 nginx
 ```
 
 Remove it with `tug rm -f web`. Run `tug tui` to manage containers in a full-screen view, or `tug --help` to see every command.
+
+As in Docker, `-v name:/path` mounts a named volume, created on first use, and `-v ./dir:/path` or `-v /dir:/path` mounts a host folder. Earlier versions of tug treated every `-v` source as a host path.
 
 ### Build from source
 
